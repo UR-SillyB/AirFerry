@@ -6,6 +6,99 @@ namespace AirFerry.Windows.Tests;
 public class ChunkSpillStoreTests
 {
     [Fact]
+    public void SequentialWritesBudgetOnlyNewBytesNotCumulativeOffset()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"airferry-spill-{Guid.NewGuid():N}");
+        long free = 12;
+        int queries = 0;
+        try
+        {
+            using var store = new ChunkSpillStore(dir, "budget",
+                availableFreeSpace: _ => { queries++; return free; });
+            for (int i = 0; i < 3; i++)
+            {
+                store.Write(i, 4, [1, 2, 3, 4]);
+                free -= 4;
+            }
+            Assert.Equal(12, store.Length());
+            Assert.Equal(3, queries);
+            Assert.Throws<IOException>(() => store.Write(3, 4, [5]));
+            Assert.False(store.HasChunk(3));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SparseHoleAndRewriteBothRequireFullWriteBudget()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"airferry-spill-{Guid.NewGuid():N}");
+        long free = 4;
+        try
+        {
+            using var store = new ChunkSpillStore(dir, "holes", availableFreeSpace: _ => free);
+            // A short final chunk may establish a long logical file with holes.
+            store.Write(100, 4, [9]);
+            Assert.Equal(401, store.Length());
+            free = 3;
+            Assert.Throws<IOException>(() => store.Write(0, 4, [1, 2, 3, 4]));
+            Assert.False(store.HasChunk(0));
+            Assert.Equal(new byte[4], store.ReadRange(0, 4));
+            free = 4;
+            store.Write(0, 4, [1, 2, 3, 4]);
+            free = 0;
+            Assert.Throws<IOException>(() => store.Write(0, 4, [5, 6, 7, 8]));
+            Assert.True(store.HasChunk(0)); // preflight did not touch trusted bytes
+            Assert.Equal(new byte[] { 1, 2, 3, 4 }, store.ReadRange(0, 4));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void FailedRangeCopyPreservesDurablePairAcrossDisposeAndRetry()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"airferry-spill-{Guid.NewGuid():N}");
+        byte[] bytes = [1, 2, 3, 4];
+        try
+        {
+            Af2LedgerStore ledger = Af2LedgerStore.Create(dir, "retry", 1 << 20, [0xAF]);
+            string recoveryId = ledger.RecoveryId;
+            string output = Path.Combine(dir, "output");
+            Directory.CreateDirectory(output); // real, portable create-file failure
+            using (var store = new ChunkSpillStore(dir, "retry"))
+            {
+                store.Write(0, 1 << 20, bytes);
+                ledger.Commit(0);
+                Assert.False(store.CopyRangeToFile(0, bytes.Length, output));
+                Assert.Equal(bytes, store.ReadRange(0, bytes.Length));
+                Assert.Equal(new[] { 0 }, ledger.CompletedIndices);
+            }
+            // Dispose must close, not discard the only backing copy.
+            ledger = Af2LedgerStore.LoadMostRecent(dir)!;
+            Assert.Equal(recoveryId, ledger.RecoveryId);
+            Assert.Equal(new[] { 0 }, ledger.CompletedIndices);
+            using var resumed = new ChunkSpillStore(dir, "retry", deleteExisting: false);
+            resumed.MarkResumed(ledger.CompletedIndices);
+            Directory.Delete(output);
+            Assert.True(resumed.CopyRangeToFile(0, bytes.Length, output));
+            Assert.Equal(bytes, File.ReadAllBytes(output));
+            resumed.Discard();
+            ledger.Discard();
+            Assert.False(File.Exists(Path.Combine(dir, "af2-retry.partial")));
+            Assert.Null(Af2LedgerStore.LoadMostRecent(dir));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ReadAllRewindsTheCachedWriterStream()
     {
         string dir = Path.Combine(Path.GetTempPath(), $"airferry-spill-{Guid.NewGuid():N}");

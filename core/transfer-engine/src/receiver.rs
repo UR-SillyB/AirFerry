@@ -22,7 +22,7 @@ pub struct ReceiverSession {
     frames_corrupt: u64,
     received_symbols: u32,
     session_mismatch_streak: u32,
-    last_chunk: Option<(u32, Vec<u8>)>,
+    last_chunk: Option<u32>,
     completed_chunks: HashMap<u32, Vec<u8>>,
     /// Chunks that ever reached ChunkReady, INCLUDING ones the host released
     /// via [`ReceiverSession::forget_chunk`] — completion is defined by this
@@ -120,7 +120,6 @@ impl ReceiverSession {
         self.frames_seen = self.frames_seen.saturating_add(1);
         self.last_chunk = None;
         if !Self::root_within_host_budget(frame_bytes) {
-            self.frames_corrupt = self.frames_corrupt.saturating_add(1);
             return crate::ingest_status::INGEST_ERROR;
         }
         match self.inner.ingest(frame_bytes) {
@@ -224,12 +223,12 @@ impl ReceiverSession {
             }
             Ok(IngestEvent::ChunkReady { index, raw }) => {
                 self.received_symbols = self.received_symbols.saturating_add(1);
-                if self.completed_chunks.insert(index, raw.clone()).is_none() {
+                if self.completed_chunks.insert(index, raw).is_none() {
                     // A replayed chunk can complete twice after a relock; only
                     // novel completions advance the ledger.
                     self.completed_count = self.completed_count.saturating_add(1);
                 }
-                self.last_chunk = Some((index, raw));
+                self.last_chunk = Some(index);
                 pack(
                     self.is_complete(),
                     true,
@@ -270,7 +269,7 @@ impl ReceiverSession {
     /// Index of the chunk completed by the most recent ChunkReady frame
     /// (None if no chunk completed yet, or after the host released it).
     pub fn last_completed_chunk_index(&self) -> Option<u32> {
-        self.last_chunk.as_ref().map(|(i, _)| *i)
+        self.last_chunk
     }
 
     /// Release a chunk the host has persisted. Completion tracking is
@@ -362,7 +361,7 @@ impl ReceiverSession {
             // decrement. Removing/decrementing here as well made a two-chunk
             // session fall 2 -> 0 when only one poisoned chunk was evicted.
             self.invalidate_chunk(index);
-            if self.last_chunk.as_ref().is_some_and(|(i, _)| *i == index) {
+            if self.last_chunk == Some(index) {
                 self.last_chunk = None;
             }
         }
@@ -378,7 +377,7 @@ impl ReceiverSession {
         let removed_core = self.inner.invalidate_chunk(index);
         if removed_engine || removed_core {
             self.completed_count = self.completed_count.saturating_sub(1);
-            if self.last_chunk.as_ref().is_some_and(|(i, _)| *i == index) {
+            if self.last_chunk == Some(index) {
                 self.last_chunk = None;
             }
         }
@@ -584,6 +583,8 @@ mod tests {
         let mut session = ReceiverSession::new();
         assert_eq!(session.ingest(&frame), crate::ingest_status::INGEST_ERROR);
         assert!(session.inner.root().is_none());
+        assert_eq!(session.progress().frames_corrupt, 0);
+        assert_eq!(session.progress().loss_ratio(), 0.0);
     }
 
     /// Craft a self-consistent CHUNK object whose raw bytes (Y) differ from
@@ -1133,9 +1134,14 @@ mod tests {
         }
         assert!(completed, "chunk must complete");
         assert!(session.is_complete());
+        assert_eq!(session.last_completed_chunk_index(), Some(0));
+        assert_eq!(session.assemble_chunk(0), Some(vec![0x11; 2500]));
         // Host drained + forgot the chunk, then re-verification failed.
-        session.forget_chunk(0);
+        assert!(session.forget_chunk(0));
+        assert!(session.completed_chunks.is_empty());
+        assert!(session.assemble_chunk(0).is_none());
         assert!(session.invalidate_chunk(0));
+        assert_eq!(session.last_completed_chunk_index(), None);
         assert!(!session.is_complete(), "invalidation must drop completion");
         // Re-supply: the sender's next epoch replays the chunk's META +
         // source symbols; completion must be reachable again.

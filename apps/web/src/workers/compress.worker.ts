@@ -71,7 +71,7 @@ export interface PreparedEntry {
    * §9.3 resend-cache stamp for this item — the sender's local cache
    * invalidation key (SPEC §10.2: `(path, size, mtime)`; mtime is a LOCAL
    * cache key, never protocol identity). Files: `size:lastModified`.
-   * Text items have no mtime, so their stamp is `t:size:fnv1a(content)`.
+   * Text (including synthetic .txt files) uses `t:size:blake3:hash`.
    */
   fingerprint: string
 }
@@ -91,17 +91,20 @@ interface PlannedChunk {
 /** Byte source for one item: a lazily-sliced File or an in-memory text. */
 type ItemSource = { file: File } | { bytes: Uint8Array }
 
-/**
- * FNV-1a 32-bit — cheap content stamp for text items (the only input that can
- * change without changing size). Not a security primitive.
- */
-function fnv1a32(bytes: Uint8Array): number {
-  let h = 0x811c9dc5
-  for (let i = 0; i < bytes.length; i++) {
-    h ^= bytes[i]
-    h = Math.imul(h, 0x01000193)
+/** Reuse the loaded BLAKE3 implementation; only generated text needs this
+ * probe-time pass. Slice synthetic Files to avoid a whole-text byte copy. */
+async function textFingerprint(source: ItemSource, size: number): Promise<string> {
+  const hasher = new Blake3Wasm()
+  try {
+    const sliceSize = 1024 * 1024
+    for (let start = 0; start < size; start += sliceSize) {
+      hasher.update(await readSourceRange(source, start, Math.min(sliceSize, size - start)))
+    }
+    const hex = Array.from(hasher.digest(), (b) => b.toString(16).padStart(2, "0")).join("")
+    return `t:${size}:blake3:${hex}`
+  } finally {
+    hasher.free()
   }
-  return h >>> 0
 }
 
 function post(msg: unknown, transfer: Transferable[] = []): void {
@@ -302,7 +305,7 @@ async function runPrepare(
         kind: KIND_UTF8_TEXT,
         path: cleanName,
         size: encoded.byteLength,
-        fingerprint: `t:${encoded.byteLength}:${fnv1a32(encoded)}`,
+        fingerprint: await textFingerprint({ bytes: encoded }, encoded.byteLength),
       })
     } else if (Array.isArray(files) && files.length > 0) {
       const first = files[0].file
@@ -329,10 +332,14 @@ async function runPrepare(
           kind: KIND_FILE,
           path: filePath,
           size: file.size,
-          fingerprint: `${file.size}:${file.lastModified}`,
+          fingerprint: item.generatedText
+            ? await textFingerprint({ file }, file.size)
+            : `${file.size}:${file.lastModified}`,
         })
       }
     }
+
+    if (latestPrepareJob !== jobId) return
 
     // Structural gates BEFORE building any plan: an over-host-cap or >4096-entry
     // selection must fail here, not after materializing a huge chunk layout

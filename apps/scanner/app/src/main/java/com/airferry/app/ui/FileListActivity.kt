@@ -344,26 +344,16 @@ class FileListActivity : ComponentActivity() {
                                         return@TextButton
                                     }
                                     bgExecutor.execute {
-                                        // TransferMaintenance serializes this
-                                        // with recovery staging and the startup
-                                        // purge; re-check recoveryActive INSIDE
-                                        // the lock so a recovery that started
-                                        // right after the toast check is still
-                                        // honored.
-                                        synchronized (com.airferry.app.scan.TransferMaintenance.lock) {
-                                            if (ScanActivity.recoveryActive.get()) {
-                                                runOnUiThread {
-                                                    Toast.makeText(
-                                                        this@FileListActivity,
-                                                        "有传输正在恢复中，请稍后再清理断点",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                }
-                                                return@execute
-                                            }
+                                        val cleared = com.airferry.app.scan.TransferMaintenance.whenIdle {
                                             Af2LedgerStore.discardAllPending(cacheDir)
                                         }
-                                        runOnUiThread { refresh() }
+                                        runOnUiThread {
+                                            if (cleared) refresh() else Toast.makeText(
+                                                this@FileListActivity,
+                                                "扫码会话仍在使用断点，请返回扫码页重扫或结束会话后清理",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
                                     }
                                 },
                                 contentPadding = PaddingValues(0.dp)

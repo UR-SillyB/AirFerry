@@ -248,7 +248,7 @@ class Af2LedgerStoreTest {
     }
 
     @Test
-    fun orphanSweepKeepsOnlyPartialsReferencedByValidLedgers() {
+    fun orphanSweepRetainsPartialsEvenWhenJournalCannotBeParsed() {
         Af2LedgerStore.create(tmp.root, "tid-live", chunkRawSize, root)
         val live = File(tmp.root, "af2-tid-live.partial").apply { writeBytes(byteArrayOf(1)) }
         val orphan = File(tmp.root, "af2-tid-orphan.partial").apply { writeBytes(byteArrayOf(2)) }
@@ -259,7 +259,45 @@ class Af2LedgerStoreTest {
 
         assertTrue(live.exists())
         assertFalse(orphan.exists())
-        assertFalse(badJournal.exists())
-        assertFalse(badPartial.exists())
+        assertTrue(badJournal.exists())
+        assertTrue(badPartial.exists())
+    }
+
+    @Test
+    fun unavailableJournalDoesNotAuthorizeSpillDeletion() {
+        val journal = File(tmp.root, "af2-unreadable.ledger.jsonl")
+        assertTrue(journal.mkdir())
+        val spill = File(tmp.root, "af2-unreadable.partial").apply { writeText("only copy") }
+        assertNull(Af2LedgerStore.loadMostRecent(tmp.root))
+        Af2LedgerStore.sweepOrphanPartials(tmp.root)
+        assertTrue(journal.exists())
+        assertEquals("only copy", spill.readText())
+    }
+
+    @Test
+    fun excludedResumeCandidateDoesNotHideOlderJournalOrDeleteIt() {
+        Af2LedgerStore.create(tmp.root, "older", chunkRawSize, root)
+        Af2LedgerStore.create(tmp.root, "newer", chunkRawSize, root)
+        File(tmp.root, "af2-older.ledger.jsonl").setLastModified(1_000L)
+        val newest = File(tmp.root, "af2-newer.ledger.jsonl")
+        newest.setLastModified(2_000L)
+        val before = newest.readBytes()
+        assertEquals("newer", Af2LedgerStore.loadMostRecent(tmp.root)!!.transferIdHex)
+        assertEquals("older", Af2LedgerStore.loadMostRecent(tmp.root, setOf("newer"))!!.transferIdHex)
+        assertNull(Af2LedgerStore.loadMostRecent(tmp.root, setOf("newer", "older")))
+        assertArrayEquals(before, newest.readBytes())
+    }
+
+    @Test
+    fun listingNeverTruncatesAnInFlightAppend() {
+        val writer = Af2LedgerStore.create(tmp.root, "listing", chunkRawSize, root)
+        writer.commit(1)
+        val journal = File(tmp.root, "af2-listing.ledger.jsonl")
+        journal.appendText("{\"c\":")
+        val before = journal.readBytes()
+        assertEquals(1, Af2LedgerStore.listPendingTransfers(tmp.root).single().completedCount)
+        assertArrayEquals(before, journal.readBytes())
+        journal.appendText("2}\n")
+        assertArrayEquals(intArrayOf(1, 2), Af2LedgerStore.loadMostRecent(tmp.root)!!.completedIndices)
     }
 }

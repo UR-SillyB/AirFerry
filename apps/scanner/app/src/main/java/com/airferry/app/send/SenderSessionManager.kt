@@ -2,6 +2,7 @@ package com.airferry.app.send
 
 import android.content.ContentResolver
 import com.airferry.app.nativelib.NativeBridge
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import java.io.FileInputStream
 import java.nio.channels.FileChannel
@@ -41,6 +42,16 @@ class SenderSessionManager(private val resolver: ContentResolver) {
     @Volatile
     private var destroyed = false
 
+    /**
+     * Cooperative abort for the synchronous prepare pass. It is separate from
+     * [destroyed] because leaving PREPARE retires the session asynchronously:
+     * setting the flag makes the read/hash loop exit at the next slice, while
+     * the JNI call that is already executing is still allowed to finish before
+     * [destroy] closes its handles/channels.
+     */
+    @Volatile
+    private var aborted = false
+
     @Volatile
     var handle: Long = 0
         private set
@@ -76,9 +87,11 @@ class SenderSessionManager(private val resolver: ContentResolver) {
      */
     fun prepare(
         items: List<SendItem>,
+        checkCancellation: () -> Unit = {},
         onProgress: (done: Long, total: Long) -> Unit = { _, _ -> }
     ): Prepared {
-        check(!destroyed) { "sender manager already destroyed" }
+        val checkActive = { throwIfAborted(); checkCancellation() }
+        checkActive()
         val total = validateSendItems(items)
         val kinds = ByteArray(items.size) { items[it].kind.toByte() }
         val paths = Array(items.size) { items[it].displayName }
@@ -86,30 +99,42 @@ class SenderSessionManager(private val resolver: ContentResolver) {
         val planJson = NativeBridge.senderPlanChunks(kinds, paths, sizes, CHUNK_RAW_SIZE)
         val plan = ChunkPlan.parse(planJson)
 
-        val itemHashers = LongArray(items.size) { NativeBridge.blake3Create() }
+        checkActive()
+        val itemHashers = LongArray(items.size)
         val chunkHashes = ByteArray(plan.chunkCount * HASH_BYTES)
         val slice = ByteArray(SLICE_BYTES)
         var done = 0L
         var liveChunkHasher = 0L
         try {
+            for (i in items.indices) {
+                checkActive()
+                itemHashers[i] = NativeBridge.blake3Create()
+            }
             plan.chunks.forEachIndexed { ci, segs ->
+                checkActive()
                 val chunkHasher = NativeBridge.blake3Create()
                 liveChunkHasher = chunkHasher
                 for (seg in segs) {
-                    streamSlice(items, seg, slice) { buf, n ->
-                        NativeBridge.blake3Update(chunkHasher, view(buf, n))
-                        NativeBridge.blake3Update(itemHashers[seg.item], view(buf, n))
+                    streamSlice(items, seg, slice, checkActive) { buf, n ->
+                        checkActive()
+                        val bytes = view(buf, n)
+                        NativeBridge.blake3Update(chunkHasher, bytes)
+                        checkActive()
+                        NativeBridge.blake3Update(itemHashers[seg.item], bytes)
+                        checkActive()
                         done += n
                         onProgress(done, total)
                     }
                 }
                 // digest finalizes AND destroys the native handle
+                checkActive()
                 liveChunkHasher = 0
                 val digest = NativeBridge.blake3Digest(chunkHasher)
                 System.arraycopy(digest, 0, chunkHashes, ci * HASH_BYTES, HASH_BYTES)
             }
             val contentHashes = ByteArray(items.size * HASH_BYTES)
             for (i in items.indices) {
+                checkActive()
                 val digestHandle = itemHashers[i]
                 itemHashers[i] = 0
                 val digest = NativeBridge.blake3Digest(digestHandle)
@@ -132,6 +157,7 @@ class SenderSessionManager(private val resolver: ContentResolver) {
      * max(1, multiQr)) and gates the balanced encoder's p6 escalation.
      */
     fun build(prepared: Prepared, items: List<SendItem>, symbolSize: Int, fps: Int, qrCount: Int, redundancyPct: Int) {
+        throwIfAborted()
         val h = NativeBridge.senderBuildStreamed(
             prepared.kinds, prepared.paths, prepared.sizes,
             prepared.contentHashes, prepared.chunkHashes,
@@ -139,9 +165,9 @@ class SenderSessionManager(private val resolver: ContentResolver) {
         )
         check(h != 0L) { "native sender build returned a null handle" }
         lock.withLock {
-            if (destroyed) {
+            if (destroyed || aborted) {
                 NativeBridge.senderDestroy(h)
-                throw IllegalStateException("sender manager was destroyed during build")
+                throw CancellationException("sender retired during build")
             }
             if (handle != 0L) NativeBridge.senderDestroy(handle)
             handle = h
@@ -242,7 +268,16 @@ class SenderSessionManager(private val resolver: ContentResolver) {
         if (handle == 0L) null else NativeBridge.senderTransferIdHex(handle)
     }
 
+    /**
+     * Ask synchronous preparation to stop promptly without touching native
+     * handles from another thread. Actual retirement remains [destroy]'s job.
+     */
+    fun requestAbort() {
+        aborted = true
+    }
+
     fun destroy() {
+        requestAbort()
         lock.withLock {
             destroyed = true
             if (handle != 0L) {
@@ -253,6 +288,10 @@ class SenderSessionManager(private val resolver: ContentResolver) {
             items = emptyList()
         }
         closePrepChannels()
+    }
+
+    private fun throwIfAborted() {
+        if (aborted || destroyed) throw CancellationException("sender retired")
     }
 
     // ===== byte streaming =====
@@ -266,6 +305,7 @@ class SenderSessionManager(private val resolver: ContentResolver) {
         items: List<SendItem>,
         seg: ChunkSegment,
         slice: ByteArray,
+        checkActive: () -> Unit,
         cb: (buf: ByteArray, n: Int) -> Unit
     ) {
         val item = items[seg.item]
@@ -274,7 +314,7 @@ class SenderSessionManager(private val resolver: ContentResolver) {
             var pos = seg.start.toInt()
             val end = (seg.start + seg.len).toInt()
             while (pos < end) {
-                if (destroyed) throw java.io.IOException("sender manager destroyed during prepare")
+                checkActive()
                 val n = minOf(slice.size, end - pos)
                 System.arraycopy(text, pos, slice, 0, n)
                 cb(slice, n)
@@ -282,25 +322,21 @@ class SenderSessionManager(private val resolver: ContentResolver) {
             }
             return
         }
+        checkActive()
         val opened = prepChannel(seg.item, item)
+        checkActive()
         val channel = opened.channel
         channel.position(seg.start)
-        var remaining = seg.len
-        val nioBuf = java.nio.ByteBuffer.wrap(slice)
-        while (remaining > 0) {
-            if (destroyed) throw java.io.IOException("sender manager destroyed during prepare")
-            nioBuf.clear()
-            nioBuf.limit(minOf(slice.size.toLong(), remaining).toInt())
-            val n = channel.read(nioBuf)
-            if (n < 0) throw java.io.IOException("EOF in ${item.displayName}: ${seg.len - remaining}/${seg.len}")
-            if (n == 0) throw java.io.IOException("zero-byte read in ${item.displayName}")
+        val buffer = java.nio.ByteBuffer.wrap(slice)
+        readChannelSlices(item.displayName, channel, buffer, seg.len, checkActive) { n ->
             cb(slice, n)
-            remaining -= n
+            buffer.clear()
         }
     }
 
     /** Copy [len] bytes of [item] starting at [start] into [dst] at [dstOff]. */
     private fun readInto(item: SendItem, start: Long, dst: ByteArray, dstOff: Int, len: Int): Int {
+        throwIfAborted()
         val text = item.text
         if (text != null) {
             System.arraycopy(text, start.toInt(), dst, dstOff, len)
@@ -308,16 +344,10 @@ class SenderSessionManager(private val resolver: ContentResolver) {
         }
         openItem(item).use { opened ->
             val channel = opened.channel
-            val nioBuf = java.nio.ByteBuffer.wrap(dst, dstOff, len)
             channel.position(start)
-            var read = 0
-            while (read < len) {
-                val n = channel.read(nioBuf)
-                if (n < 0) throw java.io.IOException("EOF in ${item.displayName}: $read/$len")
-                if (n == 0) throw java.io.IOException("zero-byte read in ${item.displayName}")
-                read += n
-            }
-            return read
+            val buffer = java.nio.ByteBuffer.wrap(dst, dstOff, len)
+            readChannelSlices(item.displayName, channel, buffer, len.toLong(), ::throwIfAborted) { _ -> }
+            return len
         }
     }
 
@@ -337,14 +367,14 @@ class SenderSessionManager(private val resolver: ContentResolver) {
      */
     private fun prepChannel(index: Int, item: SendItem): OpenedItem {
         synchronized(prepChannelsLock) {
-            check(!destroyed) { "sender manager already destroyed" }
+            throwIfAborted()
             prepChannels[index]?.let { return it }
         }
         val opened = openItem(item)
         synchronized(prepChannelsLock) {
-            if (destroyed) {
+            if (destroyed || aborted) {
                 opened.close()
-                throw java.io.IOException("sender manager destroyed while opening ${item.displayName}")
+                throw CancellationException("sender retired while opening ${item.displayName}")
             }
             prepChannels[index]?.let { existing ->
                 opened.close()

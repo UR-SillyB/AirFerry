@@ -27,6 +27,7 @@ public sealed class ChunkSpillStore : IDisposable
 {
     private const int MaxChunkCount = 131_072;
     private readonly string _path;
+    private readonly Func<string, long?> _availableFreeSpace;
     private FileStream? _stream;
     /// <summary>
     /// Chunk indices known to hold spilled bytes: written this session or
@@ -36,8 +37,10 @@ public sealed class ChunkSpillStore : IDisposable
     /// </summary>
     private readonly HashSet<int> _knownChunks = new();
 
-    public ChunkSpillStore(string dir, string transferIdHex, bool deleteExisting = true)
+    public ChunkSpillStore(string dir, string transferIdHex, bool deleteExisting = true,
+        Func<string, long?>? availableFreeSpace = null)
     {
+        _availableFreeSpace = availableFreeSpace ?? QueryAvailableFreeSpace;
         Directory.CreateDirectory(dir);
         // The id arrives straight from the native snapshot JSON and is written
         // to BEFORE Af2LedgerStore.Create applies the same check, so
@@ -66,29 +69,14 @@ public sealed class ChunkSpillStore : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(index), "invalid spill chunk");
         }
-        // Free-space preflight: a hostile broadcast can legally declare a
-        // multi-gigabyte transfer (host receive ceiling), and the sparse write
-        // would otherwise fill the disk mid-transfer with a late "disk full"
-        // failure. Fail here, before any byte is touched, so the caller's
-        // existing I/O failure path (pause + rollback) surfaces early.
-        long needed = (long)(index + 1) * chunkRawSize;
-        try
+        // Available space already excludes earlier writes. Budget only this
+        // write, conservatively even for a rewrite. Neither the cumulative end
+        // offset nor end - Length measures allocation: Length includes holes.
+        long needed = bytes.LongLength;
+        if (_availableFreeSpace(_path) is long free && free < needed)
         {
-            string? root = Path.GetPathRoot(Path.GetFullPath(_path));
-            if (root is not null)
-            {
-                DriveInfo drive = new(root);
-                if (drive.AvailableFreeSpace < needed)
-                {
-                    throw new IOException(
-                        $"insufficient space for AF2 spill ({drive.AvailableFreeSpace} free, {needed} needed)");
-                }
-            }
-        }
-        catch (ArgumentException)
-        {
-            // UNC / unmapped roots cannot be queried — fall through to the
-            // write itself and let the filesystem report actual exhaustion.
+            throw new IOException(
+                $"insufficient space for AF2 spill ({free} free, {needed} needed)");
         }
         // A rewrite can partially damage a previously-good range before an
         // I/O/Flush(true) failure is reported. Withdraw the durable bit first;
@@ -104,7 +92,21 @@ public sealed class ChunkSpillStore : IDisposable
         _knownChunks.Add(index);
     }
 
-    /// <summary>Current spill size in bytes (0 when nothing was spilled yet).</summary>
+    private static long? QueryAvailableFreeSpace(string path)
+    {
+        try
+        {
+            string? root = Path.GetPathRoot(Path.GetFullPath(path));
+            return root is null ? null : new DriveInfo(root).AvailableFreeSpace;
+        }
+        catch (ArgumentException)
+        {
+            // UNC / unmapped roots: let the actual write report exhaustion.
+            return null;
+        }
+    }
+
+    /// <summary>Logical spill length, NOT allocated bytes (includes holes).</summary>
     public long Length()
     {
         if (_stream is not null)
@@ -243,12 +245,10 @@ public sealed class ChunkSpillStore : IDisposable
         }
     }
 
-    /// <summary>Close and delete the spill (relocked / consumed / abandoned).</summary>
+    /// <summary>Delete only after successful publication or explicit abandonment.</summary>
     public void Discard()
     {
-        try { _stream?.Dispose(); } catch (IOException) { }
-        _stream = null;
-        _knownChunks.Clear();
+        ClosePreservingBacking();
         try { File.Delete(_path); } catch (IOException) { }
     }
 
@@ -307,5 +307,6 @@ public sealed class ChunkSpillStore : IDisposable
         return buf;
     }
 
-    public void Dispose() => Discard();
+    /// <summary>Release the handle; deleting durable data always requires Discard.</summary>
+    public void Dispose() => ClosePreservingBacking();
 }

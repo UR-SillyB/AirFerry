@@ -20,10 +20,19 @@ import java.io.RandomAccessFile
  * ingest) and the recovery path that runs under the same lock, so a single
  * [RandomAccessFile] needs no extra synchronization.
  */
-class ChunkSpillStore(dir: File, transferIdHex: String) {
+class ChunkSpillStore(
+    dir: File, transferIdHex: String,
+    fresh: Boolean = false,
+    private val freeBytes: (File) -> Long = { it.usableSpace },
+) {
 
     private companion object {
         const val MAX_CHUNK_COUNT = 131_072
+
+        /** Pure budget policy, independently testable without filling a disk.
+         * Negative/unknown `usableSpace` values fail closed. */
+        fun hasWriteBudget(usableSpace: Long, writeBytes: Long): Boolean =
+            writeBytes >= 0 && usableSpace >= writeBytes
     }
 
     private val path: File
@@ -38,29 +47,42 @@ class ChunkSpillStore(dir: File, transferIdHex: String) {
             "invalid AF2 transfer id"
         }
         path = File(dir, "af2-${transferIdHex.ifEmpty { "session" }}.partial")
+        // Only AFTER a replacement ledger header is durable. Old ranges must
+        // not survive a same-TID geometry correction as apparent crash-gap data.
+        if (fresh) RandomAccessFile(path, "rw").use {
+            it.setLength(0)
+            it.fd.sync()
+        }
     }
 
     private var raf: RandomAccessFile? = null
+    private var closed = false
+
+    private fun requireOpen() {
+        check(!closed) { "AF2 spill owner is closed" }
+    }
     /** Sparse-file length cannot prove which ranges are real (holes read as
      * zeroes), so track chunks known durable this session / from §12 resume. */
     private val knownChunks = mutableSetOf<Int>()
 
     /** pwrite one completed chunk at its canonical-stream offset + fsync. */
     fun write(index: Int, chunkRawSize: Int, bytes: ByteArray) {
+        requireOpen()
         require(index in 0 until MAX_CHUNK_COUNT && chunkRawSize > 0 && bytes.isNotEmpty() &&
             bytes.size <= chunkRawSize) {
             "invalid spill chunk"
         }
-        // Free-space preflight: a hostile broadcast can legally declare a
-        // multi-gigabyte transfer (HOST_MAX_RECEIVE_BYTES ceiling), and the
-        // sparse pwrite would otherwise fill the disk mid-transfer with a
-        // late ENOSPC. Fail here, before any byte is touched, so the caller's
-        // existing I/O failure path (pause + rollback) surfaces early.
-        val needed = (index + 1).toLong() * chunkRawSize.toLong()
+        // Free-space preflight only budgets the bytes in THIS write. Using the
+        // canonical end offset treated sparse holes as already allocated and
+        // refused every write whose preceding ranges had not consumed disk yet;
+        // overwriting an existing durable range also does not need the whole
+        // transfer's cumulative length again.
+        val needed = bytes.size.toLong()
         val dir = path.parentFile
-        if (dir != null && dir.usableSpace < needed) {
+        val available = dir?.let(freeBytes) ?: 0L
+        if (!hasWriteBudget(available, needed)) {
             throw IOException(
-                "insufficient space for AF2 spill (${dir.usableSpace} free, $needed needed)"
+                "insufficient space for AF2 spill ($available free, $needed needed)"
             )
         }
         // A rewrite can partially damage a previously-good range before an
@@ -85,6 +107,7 @@ class ChunkSpillStore(dir: File, transferIdHex: String) {
     }
 
     fun markResumed(indices: IntArray) {
+        requireOpen()
         for (index in indices) knownChunks.add(index)
     }
 
@@ -97,6 +120,7 @@ class ChunkSpillStore(dir: File, transferIdHex: String) {
      * back to the in-memory assemble path.
      */
     fun readRange(offset: Long, size: Long): ByteArray? {
+        requireOpen()
         if (offset < 0 || size < 0 || size > Int.MAX_VALUE) return null
         if (!path.isFile && raf == null) return null
         // Open read-write even for reads: the cached handle is shared with
@@ -134,6 +158,7 @@ class ChunkSpillStore(dir: File, transferIdHex: String) {
         destination: File,
         bufferSize: Int = 1024 * 1024,
     ): Boolean {
+        requireOpen()
         if (offset < 0 || size < 0 || bufferSize <= 0) return false
         if (!path.isFile && raf == null) return false
         // Same read-write rationale as [readRange]: the cached handle must
@@ -174,14 +199,22 @@ class ChunkSpillStore(dir: File, transferIdHex: String) {
         }
     }
 
-    /** Close and delete the spill (transfer relocked / consumed / abandoned). */
-    fun discard() {
+    /** Terminal handle-only close. Persistent bytes belong to the next owner. */
+    fun close() {
+        if (closed) return
+        closed = true
         try {
             raf?.close()
-        } catch (_: Exception) {
+        } finally {
+            raf = null
+            knownChunks.clear()
         }
-        raf = null
-        knownChunks.clear()
+    }
+
+    /** Explicit reset / successful publication only, while owning the lease. */
+    fun discard() {
+        if (closed) return // a stale owner must never unlink a successor's file
+        close()
         path.delete()
     }
 }

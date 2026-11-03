@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -35,12 +36,15 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
-import com.airferry.app.send.ChunkPlan
+import com.airferry.app.send.formatSendFailure
 import com.airferry.app.send.QrBatch
 import com.airferry.app.send.SendItem
 import com.airferry.app.send.SenderSessionManager
 import com.airferry.app.send.uniqueSendDisplayName
 import com.airferry.app.send.validateSendItems
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -88,6 +92,7 @@ class SendActivity : ComponentActivity() {
     private lateinit var sender: SenderSessionManager
     private val ui = SendUiState()
     private var frameSeq = 0L
+    private var prepareJob: Job? = null
 
     private val pickFiles =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -112,6 +117,9 @@ class SendActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         sender = SenderSessionManager(contentResolver)
         setContent {
+            BackHandler(enabled = ui.page != Page.SELECT) {
+                if (ui.page == Page.PREPARE) cancelPrepare() else stopPlay()
+            }
             when (ui.page) {
                 Page.SELECT -> SelectPage()
                 Page.PREPARE -> PreparePage()
@@ -131,6 +139,8 @@ class SendActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        prepareJob?.cancel()
+        prepareJob = null
         destroySenderAsync(sender)
         super.onDestroy()
     }
@@ -167,7 +177,7 @@ class SendActivity : ComponentActivity() {
     }
 
     private fun startSend() {
-        if (ui.items.isEmpty()) return
+        if (ui.page != Page.SELECT || ui.items.isEmpty()) return
         val total = try {
             validateSendItems(ui.items)
         } catch (e: IllegalArgumentException) {
@@ -175,41 +185,72 @@ class SendActivity : ComponentActivity() {
             return
         }
         val activeSender = sender
+        val selectedItems = ui.items.toList()
         val preset = PRESETS[ui.presetIndex]
         ui.page = Page.PREPARE
+        ui.errorText = null
         ui.prepDone = 0
         ui.prepTotal = total
-        lifecycleScope.launch(Dispatchers.IO) {
+        // Keep the owner coroutine on Main: cancellation/error cleanup must not
+        // dispatch withContext(Main) from an already-cancelled IO context.
+        prepareJob = lifecycleScope.launch {
+            val ownerJob = coroutineContext[Job]
             try {
-                val prepared = activeSender.prepare(ui.items) { done, total ->
-                    // Throttle state writes: Compose only needs ~10 Hz here.
-                    if (done == total || done - ui.prepDone > 4 * 1024 * 1024) {
-                        ui.prepDone = done
-                        ui.prepTotal = total.coerceAtLeast(1)
+                withContext(Dispatchers.IO) {
+                    val workContext = coroutineContext
+                    var lastProgress = 0L
+                    val prepared = activeSender.prepare(
+                        selectedItems, checkCancellation = { workContext.ensureActive() }
+                    ) { done, bytes ->
+                        if (done == bytes || done - lastProgress > 4 * 1024 * 1024) {
+                            lastProgress = done
+                            launch(Dispatchers.Main) {
+                                if (sender === activeSender && ui.page == Page.PREPARE) {
+                                    ui.prepDone = done
+                                    ui.prepTotal = bytes.coerceAtLeast(1)
+                                }
+                            }
+                        }
                     }
+                    workContext.ensureActive()
+                    activeSender.build(prepared, selectedItems, preset.symbolSize, preset.fps, QR_PER_FRAME, REDUNDANCY_PCT)
+                    workContext.ensureActive()
                 }
-                activeSender.build(prepared, ui.items, preset.symbolSize, preset.fps, QR_PER_FRAME, REDUNDANCY_PCT)
-                withContext(Dispatchers.Main) {
-                    // The user may have backgrounded the app mid-prepare —
-                    // entering play now would stream QRs to an invisible screen.
-                    if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-                        replaceAndDestroySender(activeSender)
-                        ui.page = Page.SELECT
-                        return@withContext
-                    }
-                    ui.page = Page.PLAY
-                    enterPlayMode()
-                    startRenderLoop(preset, activeSender)
-                    startStatsLoop(activeSender)
-                    startPrefetchLoop(activeSender)
+                if (sender !== activeSender || ui.page != Page.PREPARE) return@launch
+                if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    cancelPrepare()
+                    return@launch
                 }
+                ui.page = Page.PLAY
+                enterPlayMode()
+                startRenderLoop(preset, activeSender)
+                startStatsLoop(activeSender)
+                startPrefetchLoop(activeSender)
+            } catch (_: CancellationException) {
+                // Normal cancellation: finally retires an unfinished current
+                // session; never publish an error or touch a replacement's UI.
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    ui.page = Page.SELECT
-                    ui.errorText = e.message ?: e.toString()
+                if (isActive && sender === activeSender && ui.page == Page.PREPARE) {
+                    ui.errorText = formatSendFailure(e.message ?: e.toString())
                 }
+            } finally {
+                if (sender === activeSender && ui.page == Page.PREPARE) {
+                    ui.page = Page.SELECT
+                    replaceAndDestroySender(activeSender)
+                }
+                if (prepareJob === ownerJob) prepareJob = null
             }
         }
+    }
+
+    private fun cancelPrepare() {
+        if (ui.page != Page.PREPARE) return
+        val activeSender = sender
+        activeSender.requestAbort()
+        prepareJob?.cancel()
+        prepareJob = null
+        ui.page = Page.SELECT
+        replaceAndDestroySender(activeSender)
     }
 
     // ===== play =====
@@ -231,7 +272,7 @@ class SendActivity : ComponentActivity() {
     private fun startRenderLoop(preset: SpeedPreset, activeSender: SenderSessionManager) {
         val frameMs = (1000L / preset.fps).coerceAtLeast(8)
         lifecycleScope.launch(Dispatchers.Default) {
-            while (isActive && ui.page == Page.PLAY) {
+            while (isActive && ui.page == Page.PLAY && sender === activeSender) {
                 val t0 = System.nanoTime()
                 try {
                     val batch = activeSender.nextQr(QR_PER_FRAME)
@@ -249,7 +290,7 @@ class SendActivity : ComponentActivity() {
                         // playback is still meant to be running.
                         if (ui.page == Page.PLAY) {
                             stopPlay()
-                            ui.errorText = e.message ?: e.toString()
+                            ui.errorText = formatSendFailure(e.message ?: e.toString())
                         }
                     }
                     break
@@ -276,7 +317,7 @@ class SendActivity : ComponentActivity() {
 
     private fun startStatsLoop(activeSender: SenderSessionManager) {
         lifecycleScope.launch(Dispatchers.Main) {
-            while (isActive && ui.page == Page.PLAY) {
+            while (isActive && ui.page == Page.PLAY && sender === activeSender) {
                 val s = withContext(Dispatchers.Default) { activeSender.stats() }
                 if (s != null && ui.page == Page.PLAY && sender === activeSender) {
                     val mbps = s.throughputBps / (1024.0 * 1024.0)
@@ -292,7 +333,7 @@ class SendActivity : ComponentActivity() {
 
     private fun startPrefetchLoop(activeSender: SenderSessionManager) {
         lifecycleScope.launch(Dispatchers.IO) {
-            while (isActive && ui.page == Page.PLAY) {
+            while (isActive && ui.page == Page.PLAY && sender === activeSender) {
                 try {
                     activeSender.prefetchNextChunk()
                 } catch (_: Exception) {
@@ -330,6 +371,9 @@ class SendActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         if (ui.page == Page.PLAY) stopPlay()
+        // Prepare is pure local CPU/IO whose result is useless off-screen;
+        // cancel it instead of burning the battery on a full hash pass.
+        if (ui.page == Page.PREPARE) cancelPrepare()
     }
 
     // ===== composables =====

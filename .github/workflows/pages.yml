@@ -69,6 +69,12 @@ jobs:
           npm run typecheck
           npm run wasm
 
+      # Behavior tests include the real WASM ownership boundary, so build that
+      # prerequisite first; fail before building or deploying the Pages site.
+      - name: Web behavior test gate
+        working-directory: apps/web
+        run: npm test
+
       # FAST ZXing-C++ → WASM fast path for the web receiver's QR decode worker.
       # Produces apps/web/src/fastzxing/airferry_zxing.{js,wasm} (git-ignored);
       # prepare-wasm.cjs (web prebuild) copies them into public/. Pinned to the

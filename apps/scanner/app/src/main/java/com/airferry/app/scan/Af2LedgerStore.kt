@@ -49,7 +49,7 @@ class Af2LedgerStore private constructor(private val path: File) {
     val completedIndices: IntArray get() = completed.toIntArray()
 
     /** Load an existing ledger for `tid`, or null when none exists. */
-    fun reload(): Boolean {
+    fun reload(repairTail: Boolean = true): Boolean {
         completed.clear()
         transferIdHex = ""
         recoveryId = ""
@@ -127,7 +127,7 @@ class Af2LedgerStore private constructor(private val path: File) {
             if (index !in 0 until MAX_CHUNK_COUNT) return false
             if (key == "c") parsedCompleted.add(index) else parsedCompleted.remove(index)
         }
-        if (!tailTerminated) {
+        if (!tailTerminated && repairTail) {
             // Never append after a crash fragment: `fragment + next JSON`
             // would turn recoverable work into permanent middle corruption.
             // A record is committed only by its trailing newline, so even a
@@ -148,7 +148,7 @@ class Af2LedgerStore private constructor(private val path: File) {
         chunkRawSize = parsedChunkRawSize
         rootFrameBytes = parsedRoot
         completed.addAll(parsedCompleted)
-        headerDurable = true
+        headerDurable = repairTail
         return true
     }
 
@@ -217,7 +217,7 @@ class Af2LedgerStore private constructor(private val path: File) {
             val list = mutableListOf<PendingTransfer>()
             for (f in candidates) {
                 val store = Af2LedgerStore(f)
-                if (store.reload()) {
+                if (store.reload(repairTail = false)) {
                     val tid = store.transferIdHex
                     val spill = File(dir, "af2-$tid.partial")
                     val spillBytes = if (spill.isFile) spill.length() else 0L
@@ -247,10 +247,11 @@ class Af2LedgerStore private constructor(private val path: File) {
         }
 
         /** Resume source: newest valid ledger in `dir` (by mtime), or null. */
-        fun loadMostRecent(dir: File): Af2LedgerStore? {
+        fun loadMostRecent(dir: File, excluded: Set<String> = emptySet()): Af2LedgerStore? {
             val candidates = dir.listFiles { f -> transferIdFromLedgerName(f.name) != null }
                 ?: return null
             for (candidate in candidates.sortedByDescending { it.lastModified() }) {
+                if (transferIdFromLedgerName(candidate.name) in excluded) continue
                 try {
                     val store = Af2LedgerStore(candidate)
                     if (store.reload()) return store
@@ -261,21 +262,15 @@ class Af2LedgerStore private constructor(private val path: File) {
             return null
         }
 
-        /** Remove unrecoverable spill files that have no valid resume journal. */
+        /** Called by the exclusive scanner owner. An unreadable journal is not
+         * proof that its spill is orphaned; retain both for retry/manual cleanup. */
         fun sweepOrphanPartials(dir: File) {
-            val validTids = mutableSetOf<String>()
-            dir.listFiles { f -> transferIdFromLedgerName(f.name) != null }?.forEach { file ->
-                val store = Af2LedgerStore(file)
-                if (store.reload()) {
-                    validTids.add(store.transferIdHex)
-                } else {
-                    file.delete()
-                }
-            }
-            dir.listFiles { f -> f.name.startsWith("af2-") && f.name.endsWith(".partial") }
-                ?.forEach { partial ->
+            val files = dir.listFiles() ?: return
+            val referencedTids = files.mapNotNull { transferIdFromLedgerName(it.name) }.toSet()
+            files.filter { it.name.startsWith("af2-") && it.name.endsWith(".partial") }
+                .forEach { partial ->
                     val tid = partial.name.removePrefix("af2-").removeSuffix(".partial")
-                    if (tid !in validTids) partial.delete()
+                    if (tid !in referencedTids) partial.delete()
                 }
         }
 

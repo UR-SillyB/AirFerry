@@ -36,10 +36,8 @@ object CacheCleanup {
         val shareDirty = prefs.getBoolean(KEY_SHARE_DIRTY, false)
 
         var removed = 0
-        // Serialize with recovery staging / manual 断点清理 (TransferMaintenance):
-        // this runs at app start while a resumed transfer's recovery may
-        // already be streaming from the very files being swept.
-        synchronized (TransferMaintenance.lock) {
+        // Startup may race a scanner acquiring ownership of the same files.
+        TransferMaintenance.whenIdle {
             try {
                 cache.listFiles()?.forEach { f ->
                     if (f.name.startsWith(RECOVERED_PREFIX)) {
@@ -71,9 +69,7 @@ object CacheCleanup {
             } catch (e: Exception) {
                 Log.w(TAG, "purgeOnAppStart failed", e)
             }
-            Unit // synchronized's block is () -> R — pin R = Unit so the
-                 // trailing if-statements above stay statements, not expressions
-        } // synchronized (TransferMaintenance.lock)
+        }
         if (removed > 0) {
             Log.i(TAG, "purged $removed legacy cache entr(y/ies)")
         }

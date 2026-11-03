@@ -72,6 +72,9 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// re-supply exactly those chunks (NOT a failed assembly).
     /// </summary>
     private bool _awaitingChunkResupply;
+    /// <summary>A recovery publication failed while the only recoverable
+    /// spill/ledger remains: stop the pipeline and require user retry/abandon.</summary>
+    private bool _recoveryPausedAfterFailure;
     private int _sessionEpoch;
     private readonly object _lifecycleGate = new();
     private Task<RecoveryOutcome>? _recoveryCoreTask;
@@ -231,6 +234,18 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public void StartScan(ScanSource source)
     {
+        // Retry publication in-place when possible: no fresh camera frames are
+        // needed, and even a native-only fallback keeps its recovered bytes.
+        if (_recoveryPausedAfterFailure && Equals(source, SelectedSource) &&
+            _session is { } retrySession && _pool is { } retryPool)
+        {
+            if (_recoveryCoreTask is not null) return;
+            _recoveryPausedAfterFailure = false;
+            IsScanning = true;
+            _ = RecoverAndStageAsync(retrySession, retryPool, _sessionEpoch,
+                ContinuousMode ? _continuousSaver : null);
+            return;
+        }
         StopScan();
         lock (_lifecycleGate)
         {
@@ -251,6 +266,8 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         ResetLiveMetrics();
         RecoveryStageText = string.Empty;
         _preScanCheckedSession = null;
+        // Explicit (re)start is the user's retry of the preserved §12 resume.
+        _recoveryPausedAfterFailure = false;
 
         try
         {
@@ -266,20 +283,12 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 throw new InvalidOperationException(
                     $"传输引擎 ABI 不兼容（期望 >= {NativeBridge.NativeAbiVersion3}，实际 {nativeAbi}）");
             }
-            // §12 resume attempt BEFORE the first frame is ingested (the
-            // receiver accepts resume only while unlocked). On success the
-            // previous spill + ledger journal stay bound; on failure both are
-            // dropped like any other leftover.
+            // Always reload the newest disk candidate, not a ledger left bound
+            // by StopScan. An older paused transfer must not hide newer work.
+            DetachResumeBacking();
             _session = new ReceiverSession();
             _manifestDecoded = false;
-            if (!TryResumeFromLedger())
-            {
-                _chunkSpill?.Discard();
-                _chunkSpill = null;
-                _af2Ledger?.Discard();
-                _af2Ledger = null;
-                _pendingReverify = null;
-            }
+            TryResumeFromLedger();
             Interlocked.Exchange(ref _recoveryStarted, 0);
             _capture = FrameSourceFactory.Create(source);
             if (!_capture.IsOpen)
@@ -703,19 +712,22 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         {
             return false;
         }
+        // Progress by excluding rejected ids, never by deleting a merely
+        // incompatible candidate: old durable work must not be destroyed just
+        // because the newest ledger is for a different/incompatible transfer.
         var attempted = new HashSet<string>(StringComparer.Ordinal);
         while (true)
         {
-            Af2LedgerStore? ledger = Af2LedgerStore.LoadMostRecent(TempDir);
+            Af2LedgerStore? ledger = Af2LedgerStore.LoadMostRecent(TempDir, attempted);
             if (ledger is null) return false;
-            if (!attempted.Add(ledger.TransferIdHex)) return false;
+            attempted.Add(ledger.TransferIdHex);
             string spillPath = Path.Combine(
                 TempDir, $"af2-{ledger.TransferIdHex}.partial");
             uint[] completed = ledger.CompletedIndices.Select(i => (uint)i).ToArray();
             if (!File.Exists(spillPath) || !session.Resume(ledger.RootFrameBytes, completed))
             {
-                ledger.Discard();
-                try { File.Delete(spillPath); } catch { }
+                // Keep the durable pair: the next app start may be able to use
+                // it, and deleting here is indistinguishable from abandon.
                 continue;
             }
             ReceiverSession.Snapshot resumed = session.GetSnapshot();
@@ -724,8 +736,6 @@ public partial class ScanViewModel : ObservableObject, IDisposable
             {
                 // The ROOT is authoritative. Reset the native lock before
                 // trying an older candidate whose header/storage pair may be valid.
-                ledger.Discard();
-                try { File.Delete(spillPath); } catch { }
                 session.Dispose();
                 session = new ReceiverSession();
                 _session = session;
@@ -817,18 +827,13 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         // no extra synchronization.
         if (s.Relocked)
         {
-            // A foreign Transfer owns the session now, so the old spill's
-            // bytes belong to nobody. The ledger journal follows — its
-            // ROOT/completed set reference the abandoned transfer. The
-            // explicit bit is the only trigger: the historical
-            // `Accepted && ReceivedSymbols == 0` heuristic also matched the
-            // first accepted META of a §12-resumed session (counter still 0),
-            // destroying the resumed spill and making completion impossible.
-            _chunkSpill?.Discard();
-            _chunkSpill = null;
-            _af2Ledger?.Discard();
-            _af2Ledger = null;
-            _pendingReverify = null;
+            // A foreign Transfer owns the session now. Only unbind and close the
+            // old transfer's durable checkpoint: its ledger + spill stay on disk
+            // as an explicit-restart resume candidate. The explicit bit is the
+            // only trigger: the historical `Accepted && ReceivedSymbols == 0`
+            // heuristic also matched the first accepted META of a §12-resumed
+            // session (counter still 0), destroying the resumed spill.
+            DetachResumeBacking();
             // A failed continuous-folder save intentionally leaves the
             // completed receiver armed with _recoveryStarted == 1 so the same
             // completed transfer is not retried every frame. A genuine relock
@@ -845,7 +850,23 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         if (s.ManifestReady)
         {
             _manifestDecoded = true;
-            ReverifyResumedChunks(session);
+            try
+            {
+                ReverifyResumedChunks(session);
+            }
+            catch (Exception ex)
+            {
+                // A ledger/read failure must not leave ingestion running with
+                // partially reverified resume bits. Preserve them for restart.
+                pool.IngestStopped = true;
+                System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+                {
+                    if (epoch != Volatile.Read(ref _sessionEpoch)) return;
+                    IsScanning = false;
+                    StatusText = $"断点校验失败，接收已暂停: {ex.Message}。请重试。";
+                });
+                return false;
+            }
         }
         if (s.ChunkReady)
         {
@@ -958,27 +979,11 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            if (ex is RecoveryPublicationException { DurableStage: false })
-            {
-                // The complete entry could not acquire its retry manifest.
-                // Keep the still-resumable native session + spill/ledger and
-                // let a later frame retry instead of deleting the only copy.
-                pool.IngestStopped = false;
-                Interlocked.Exchange(ref _recoveryStarted, 0);
-            }
-            else
-            {
-                // A durable stage manifest owns publication failures from here;
-                // other verification/assembly errors still need a clean reset.
-                ResetReceiverAfterRecoveryFailure(session, pool, epoch);
-            }
-            if (epoch == Volatile.Read(ref _sessionEpoch))
-            {
-                IsComplete = false;
-                IsRecovering = false;
-                RecoveryStageText = string.Empty;
-                StatusText = $"恢复失败: {ex.Message}";
-            }
+            // Includes ordinary StageEntry/CopyRangeToFile IOExceptions,
+            // failed retry-manifest writes, final verification and publication.
+            // A durable stage is not successful publication. Never consume the
+            // only resume pair, nor retry a disk failure on every decoded frame.
+            PauseAfterRecoveryFailure(session, pool, epoch, ex.Message);
             return;
         }
         finally
@@ -1675,11 +1680,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
             pool.RunExclusive<bool>(() =>
             {
                 session.Destroy();
-                _chunkSpill?.Discard();
-                _chunkSpill = null;
-                _af2Ledger?.Discard();
-                _af2Ledger = null;
-                _pendingReverify = null;
+                DetachResumeBacking();
                 _session = new ReceiverSession();
                 _manifestDecoded = false;
                 Interlocked.Exchange(ref _recoveryStarted, 0);
@@ -1796,12 +1797,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 StatusText = "个别数据块校验失败，等待发送端重供…";
                 return;
             }
-            StatusText = "组装失败";
-            // Nothing was recoverable, but the pool was stopped and the
-            // receiver left "armed": without a reset the next decoded frame
-            // re-triggers the same dead-end recovery forever. Swap in a fresh
-            // receiver and re-arm ingest like the other failure paths.
-            ResetReceiverAfterRecoveryFailure(session, pool, epoch);
+            PauseAfterRecoveryFailure(session, pool, epoch, "组装失败");
             return;
         }
         if (saver is not null && outcome.ContinuousReport is not null)
@@ -1819,45 +1815,41 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 ContinueNextTransfer(session, pool, epoch);
                 return;
             }
-            // Failed folder save: keep the receiver AND the §12 spill/ledger —
-            // the transfer was fully received and they are its only recoverable
-            // copy (an app restart resumes and re-stages from them). Only
-            // re-arm the decode pipeline so the next file still scans; the
-            // material survives until the next transfer relocks.
-            pool.IngestStopped = false;
             RecordContinuousOutcome(saver, outcome.ContinuousReport);
-            ResetScanProgressUi();
+            PauseAfterRecoveryFailure(session, pool, epoch,
+                outcome.ContinuousReport.Error ?? "持续接收保存失败");
             return;
         }
         StatusText = "接收完成";
         TransferCompleted?.Invoke(outcome.Result!);
     }
 
-    private bool ResetReceiverAfterRecoveryFailure(
-        ReceiverSession session, QrDecodePool pool, int epoch)
+    private void PauseAfterRecoveryFailure(
+        ReceiverSession session, QrDecodePool pool, int epoch, string error)
     {
         lock (_lifecycleGate)
         {
             if (epoch != Volatile.Read(ref _sessionEpoch) ||
                 !ReferenceEquals(session, _session) ||
                 !ReferenceEquals(pool, _pool))
-                return false;
-            pool.RunExclusive<bool>(() =>
-            {
-                session.Destroy();
-                _chunkSpill?.Discard();
-                _chunkSpill = null;
-                _af2Ledger?.Discard();
-                _af2Ledger = null;
-                _pendingReverify = null;
-                _session = new ReceiverSession();
-                _manifestDecoded = false;
-                Interlocked.Exchange(ref _recoveryStarted, 0);
-                pool.IngestStopped = false;
-                return true;
-            });
-            return true;
+                return;
+            pool.IngestStopped = true;
+            _recoveryPausedAfterFailure = true;
+            IsComplete = false;
+            IsRecovering = false;
+            IsScanning = false;
+            RecoveryStageText = string.Empty;
+            StatusText = $"恢复失败: {error}。断点已保留，请排除故障后重试。";
         }
+    }
+
+    /// <summary>Unbind without abandoning durable work (relock / receiver swap).</summary>
+    private void DetachResumeBacking()
+    {
+        _chunkSpill?.ClosePreservingBacking();
+        _chunkSpill = null;
+        _af2Ledger = null;
+        _pendingReverify = null;
     }
 
     /// <summary>
@@ -2212,7 +2204,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         ReceivedSymbolsText = p.ReceivedSymbols.ToString();
         LossRatioText = $"{p.LossRatio * 100:F1}%";
 
-        if (!IsRecovering)
+        if (!IsRecovering && !_recoveryPausedAfterFailure)
         {
             var legacy = _session?.GetSnapshot().LegacyPeerFrames ?? 0;
             StatusText = p.Complete

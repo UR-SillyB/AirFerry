@@ -151,13 +151,11 @@ build_sender() {
   info "发送端构建完成 → apps/web/build/"
 }
 
-build_scanner() {
-  info "构建 Android 扫码端 ..."
-  [[ ! -f "$ROOT/apps/scanner/keystore.properties" ]] || chmod 600 "$ROOT/apps/scanner/keystore.properties"
-  [[ ! -f "$SIGNING_DIR/airferry-release.keystore" ]] || chmod 600 "$SIGNING_DIR/airferry-release.keystore"
-
-  # 设置 Android SDK / NDK 环境变量（cargo-ndk 需要 ANDROID_NDK_HOME）。
-  # 优先使用用户已设的值，否则按常见路径自动探测。
+# Only changes this build process's environment. Kept separate for pure tests;
+# never point ANDROID_NDK_HOME at the SDK's ndk/ version-container directory.
+configure_android_environment() {
+  local pinned_ndk="27.0.12077973" # apps/scanner/app/build.gradle.kts ndkVersion
+  local p=""
   local sdk_candidates=(
     "${ANDROID_HOME:-}"
     "${ANDROID_SDK_ROOT:-}"
@@ -165,20 +163,31 @@ build_scanner() {
     "$HOME/Library/Android/sdk"
     "/opt/homebrew/share/android-commandlinetools"
   )
-  local android_home=""
   for p in "${sdk_candidates[@]}"; do
-    if [ -n "$p" ] && [ -d "$p/ndk" ]; then
-      android_home="$p"
+    if [[ -n "$p" && -d "$p" ]]; then
+      export ANDROID_HOME="$p"
       break
     fi
   done
-  if [ -z "$android_home" ]; then
-    error "找不到 Android SDK（需含 ndk/ 子目录）。请设置 ANDROID_HOME 或 ANDROID_NDK_HOME 环境变量。"
-    return 1
+
+  if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+    if [[ ! -f "$ANDROID_NDK_HOME/source.properties" || ! -d "$ANDROID_NDK_HOME/toolchains/llvm" ]]; then
+      printf '%s\n' "ANDROID_NDK_HOME 必须指向有效 NDK 根目录（不是 SDK/ndk 父目录）" >&2
+      return 1
+    fi
+    export ANDROID_NDK_HOME
+  elif [[ -n "${ANDROID_HOME:-}" && -f "$ANDROID_HOME/ndk/$pinned_ndk/source.properties" && -d "$ANDROID_HOME/ndk/$pinned_ndk/toolchains/llvm" ]]; then
+    export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$pinned_ndk"
   fi
-  ANDROID_HOME="$android_home"
-  ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk}"
-  export ANDROID_HOME ANDROID_NDK_HOME
+  # No pinned installation? Leave NDK discovery to cargo-ndk/Gradle, including
+  # local.properties. An explicitly invalid root fails above, never replaced.
+}
+
+build_scanner() {
+  info "构建 Android 扫码端 ..."
+  configure_android_environment
+  [[ ! -f "$ROOT/apps/scanner/keystore.properties" ]] || chmod 600 "$ROOT/apps/scanner/keystore.properties"
+  [[ ! -f "$SIGNING_DIR/airferry-release.keystore" ]] || chmod 600 "$SIGNING_DIR/airferry-release.keystore"
 
   # Rust JNI 库 (libtransfer_engine.so) 由 Gradle 的 compileRustJni task
   # （merge*JniLibFolders 的前置，debug/release 均生效）在 assembleRelease 时

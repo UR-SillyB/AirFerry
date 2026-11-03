@@ -409,10 +409,8 @@ public partial class ScanView : Page
     {
         lock (_stopGate)
         {
-            if (!_vm.IsScanning && _stopTask.IsCompleted)
-            {
-                return Task.CompletedTask;
-            }
+            // A failed recovery is paused (IsScanning=false) but still owns
+            // native state and its spill handle for retry. Always stop on leave.
             if (_stopTask.IsCompleted)
             {
                 // StopScan waits for producer/workers before disposing native
@@ -452,6 +450,8 @@ public partial class ScanView : Page
     private void SyncUiFromViewModel()
     {
         StatusText.Text = _vm.StatusText;
+        SetStopButton(_vm.IsScanning ? "停止" : "重试",
+            _vm.IsScanning ? "\xE71A" : "\xE72C");
         FileSummaryText.Text = _vm.FileSummaryText;
         ProgressText.Text = $"{_vm.ReceivedSymbolsText} / {_vm.TotalSymbolsText}";
         ScanMetricsText.Text = _vm.ScanMetricsText;

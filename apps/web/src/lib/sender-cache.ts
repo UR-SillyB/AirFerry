@@ -6,7 +6,8 @@
  * The cache is ADVISORY by design:
  * - key = SHA-256 over sorted `(kind, path, fingerprint)` + `chunk_raw_size`,
  *   where each item fingerprint is `(size, mtime)` for files and
- *   `(size, fnv1a(content))` for text (see compress.worker.ts). mtime is a
+ *   `(size, blake3(content))` for text, including synthetic .txt files (see
+ *   compress.worker.ts). mtime is a
  *   LOCAL invalidation key — it never enters protocol identity.
  * - a stale hit (content changed without size/mtime changing) produces a
  *   transfer whose receivers fail §13 verification, never a wire crash;

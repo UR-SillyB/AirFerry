@@ -16,14 +16,18 @@ import com.airferry.app.scan.ContentStore
 class AirFerryApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        Thread {
+        // Reserve the barrier synchronously before the first Activity can start.
+        // Scanner acquire cannot overtake this delayed thread; PendingRecoveryStore
+        // stays inside the exclusive pass so it never consumes a live staging file.
+        val startupTask = com.airferry.app.scan.TransferMaintenance.startupTask {
             try {
                 ContentStore.migrateLegacyReceivedIfNeeded(this)
             } catch (_: Exception) {
                 // Non-fatal: list will simply be empty until next receive.
             }
             CacheCleanup.purgeOnAppStart(this)
-        }.apply {
+        }
+        Thread(startupTask).apply {
             name = "af2-startup-maintenance"
             isDaemon = true
         }.start()

@@ -183,7 +183,10 @@ pub unsafe extern "C" fn airferry_receiver_assemble(
         None => return 0,
     };
     let len = data.len();
-    let ptr = Box::into_raw(data.into_boxed_slice()) as *mut u8;
+    let ptr = crate::ffi_handle::register(
+        Box::into_raw(data.into_boxed_slice()) as *mut u8,
+        len,
+    );
     // SAFETY: `out_buf`/`out_len` are caller-provided out-params; writing to
     // them is the documented contract.
     unsafe {
@@ -803,6 +806,41 @@ mod tests {
             assert_eq!(buf[0], b'{');
             assert_eq!(buf[written - 1], 0); // NUL terminator
             airferry_receiver_destroy(h);
+        }
+    }
+
+    #[test]
+    fn assembled_buffer_is_registered_and_released() {
+        let data = vec![0x5A; 3000];
+        let mut sender = af2::Af2Sender::new(
+            vec![(af2::id::KIND_FILE, "buffer.bin".into(), data.clone())],
+            af2::SenderConfig::default(),
+        )
+        .unwrap();
+        let handle = airferry_receiver_create(0, 0);
+        let mut out_buf = std::ptr::null_mut();
+        let mut out_len = 0;
+        let mut assembled = false;
+        // SAFETY: the test owns the receiver and its output parameters; frame
+        // slices remain live throughout each synchronous ingest call.
+        unsafe {
+            for _ in 0..4000 {
+                let frame = sender.next_frame().unwrap();
+                airferry_receiver_ingest(handle, frame.as_ptr(), frame.len());
+                if airferry_receiver_is_complete(handle) != 0
+                    && airferry_receiver_assemble(handle, &mut out_buf, &mut out_len) == 1
+                {
+                    assembled = true;
+                    break;
+                }
+            }
+            airferry_receiver_destroy(handle);
+            assert!(assembled);
+            assert_eq!(out_len, data.len());
+            assert_eq!(std::slice::from_raw_parts(out_buf, out_len), data);
+            assert!(crate::ffi_handle::is_live(out_buf));
+            airferry_buffer_free(out_buf, out_len);
+            assert!(!crate::ffi_handle::is_live(out_buf));
         }
     }
 

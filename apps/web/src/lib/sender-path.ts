@@ -1,4 +1,24 @@
 /** Sender-side AF2 entry path helpers. */
+import type { PendingItem } from "../types"
+
+/** Mixed selections keep text as .txt files, but mark it for content hashing. */
+export function itemsToFiles(items: PendingItem[]): SenderFileItem[] {
+  return items.map((it): SenderFileItem => {
+    if (it.kind === "file") {
+      return { file: it.file, path: it.path ?? senderPathForFile(it.file) }
+    }
+    const name = it.name?.trim() || "文字消息.txt"
+    const finalName = name.toLowerCase().endsWith(".txt") ? name : `${name}.txt`
+    return {
+      file: new File([it.content], finalName, {
+        type: "text/plain;charset=utf-8",
+        lastModified: 0,
+      }),
+      path: finalName,
+      generatedText: true,
+    }
+  })
+}
 
 /**
  * Canonicalize a browser-provided file/relative path before it enters the AF2
@@ -37,6 +57,8 @@ export interface SenderFileItem {
   file: File
   /** Main-thread-resolved sender path (directory picks / drop walks). */
   path?: string
+  /** Synthetic text has no filesystem mtime; the worker hashes its content. */
+  generatedText?: boolean
 }
 
 /**

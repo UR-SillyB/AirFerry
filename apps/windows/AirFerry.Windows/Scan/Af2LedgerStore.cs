@@ -223,7 +223,7 @@ public sealed class Af2LedgerStore
         fs.Flush(flushToDisk: true);
     }
 
-    /// <summary>Delete the journal (transfer finished / relocked away / abandoned).</summary>
+    /// <summary>Delete the journal (published successfully / explicitly abandoned).</summary>
     public void Discard()
     {
         try { File.Delete(_path); } catch (IOException) { }
@@ -297,8 +297,8 @@ public sealed class Af2LedgerStore
         catch { }
     }
 
-    /// <summary>Resume source: the newest valid journal in <paramref name="dir"/>.</summary>
-    public static Af2LedgerStore? LoadMostRecent(string dir)
+    /// <summary>Resume source: the newest valid journal not already excluded.</summary>
+    public static Af2LedgerStore? LoadMostRecent(string dir, ISet<string>? excludedTransferIds = null)
     {
         try
         {
@@ -314,7 +314,12 @@ public sealed class Af2LedgerStore
                 try
                 {
                     var store = new Af2LedgerStore(candidate.FullName);
-                    if (store.Reload()) return store;
+                    if (!store.Reload() ||
+                        excludedTransferIds?.Contains(store.TransferIdHex) == true)
+                    {
+                        continue;
+                    }
+                    return store;
                 }
                 catch
                 {

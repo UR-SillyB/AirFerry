@@ -445,6 +445,22 @@ export class ChunkStore {
     return true
   }
 
+  /** Relock is not delivery or reset: close the exclusive handle and forget
+   * ownership, leaving durable bytes (and any delivery marker) untouched. */
+  detach(): void {
+    this.closeSyncHandle()
+    this.memory.clear()
+    this.memoryBytes = 0
+    this.diskIndices.clear()
+    this.completedIndices.clear()
+    this.opfsFile = null
+    this.opfsDir = null
+    this.transferId = ""
+    this.preserveReleasedBacking = false
+    this.opfsFreeBytes = null
+    this.opfsWritesSinceEstimate = 0
+  }
+
   async discard(): Promise<void> {
     const preserveBacking = this.preserveReleasedBacking
     this.memory.clear()
@@ -542,6 +558,13 @@ export class OpfsJournal {
       throw new Error("AF2_STORAGE_FATAL: 断点日志分块索引无效")
     }
     await this.append({ i: index })
+  }
+
+  /** No open writer survives append/init; unbind without deleting resume data. */
+  detach(): void {
+    this.journalFile = null
+    this.opfsDir = null
+    this.transferId = ""
   }
 
   async discard(): Promise<void> {

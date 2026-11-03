@@ -609,6 +609,13 @@ impl Af2Receiver {
                         // foreign transfer, so it breaks that candidate's run.
                         self.mismatch_streak = 0;
                         self.mismatch_candidate = None;
+                        // A verified Manifest already binds this Transfer's
+                        // identity and geometry; a conflicting ROOT cannot
+                        // correct that lock, regardless of repetition count.
+                        if self.manifest_done {
+                            self.same_transfer_conflict = None;
+                            return Ok(IngestEvent::RootMismatch { streak: 0 });
+                        }
                         let candidate_matches = self.same_transfer_conflict.as_ref().is_some_and(
                             |(candidate, candidate_t, _)| {
                                 candidate == &record && *candidate_t == frame.t
@@ -750,12 +757,9 @@ impl Af2Receiver {
                 if frame.object_id != root.manifest_object_id {
                     return Ok(IngestEvent::MetaRejected);
                 }
-                if let Some(prev) = &self.manifest_meta {
-                    // First valid META froze the layout; later ones must match byte-for-byte.
-                    if prev.encode().ok().as_ref() != record.encode().ok().as_ref() {
-                        return Ok(IngestEvent::Dropped);
-                    }
-                    return Ok(IngestEvent::Dropped); // duplicate
+                // The first valid META freezes the layout until decode finishes.
+                if self.manifest_meta.is_some() {
+                    return Ok(IngestEvent::Dropped);
                 }
                 // Manifest MUST be RAW and its raw_hash == ROOT.manifest_hash.
                 if record.codec_id != CODEC_RAW || record.raw_hash != root.manifest_hash {
@@ -795,9 +799,8 @@ impl Af2Receiver {
                         return Ok(IngestEvent::MetaRejected);
                     }
                 }
-                let record_bytes = record.encode().ok();
                 let active_identical = self.chunk_decoder.as_ref().is_some_and(|slot| {
-                    slot.index == record.object_index && slot.meta.encode().ok() == record_bytes
+                    slot.index == record.object_index && slot.meta == record
                 });
                 // Byte-identical repeats preserve the equations already
                 // collected. A DIFFERENT, self-consistent META for the same
@@ -1468,6 +1471,67 @@ mod tests {
         );
         assert_eq!(rx.ingest(&bc.root_frame).unwrap(), IngestEvent::Relocked);
         assert_eq!(rx.root().unwrap().total_raw_size, data.len() as u64);
+    }
+
+    #[test]
+    fn verified_manifest_rejects_conflicting_same_transfer_roots() {
+        let data = vec![1u8; 1000];
+        let bc = build_broadcast(&data, 1 << 20, 1024);
+        let mut rx = Af2Receiver::new();
+        rx.ingest(&bc.root_frame).unwrap();
+        rx.ingest(&bc.manifest_meta_frame).unwrap();
+        for symbol in &bc.manifest_symbol_frames {
+            rx.ingest(symbol).unwrap();
+        }
+        assert!(rx.manifest_done);
+        rx.ingest(&bc.chunk_meta_frames[0]).unwrap();
+        for symbol in &bc.chunk_symbol_frames {
+            rx.ingest(symbol).unwrap();
+        }
+        assert!(rx.chunk_done.contains(&0));
+        let original_root = rx.root().unwrap().clone();
+
+        let frame = Af2Frame::from_bytes(&bc.root_frame).unwrap();
+        let mut conflicting = original_root.clone();
+        conflicting.total_raw_size -= 1;
+        let conflicting_frame = Af2Frame {
+            body: conflicting.encode().unwrap(),
+            ..frame
+        }
+        .to_bytes()
+        .unwrap();
+        for _ in 0..MISMATCH_RELOCK_THRESHOLD * 2 {
+            assert_eq!(
+                rx.ingest(&conflicting_frame).unwrap(),
+                IngestEvent::RootMismatch { streak: 0 }
+            );
+        }
+        assert_eq!(rx.root(), Some(&original_root));
+        assert!(rx.manifest_done);
+        assert!(rx.chunk_done.contains(&0));
+        assert!(rx.verify_chunk(0, &data));
+        assert!(rx.verify_final_stream(&data).is_ok());
+        assert!(rx.same_transfer_conflict.is_none());
+
+        let rebroadcast = build_broadcast(&data, 1 << 20, 2048);
+        assert_eq!(
+            rx.ingest(&rebroadcast.root_frame).unwrap(),
+            IngestEvent::InstanceSwitched
+        );
+        assert_eq!(rx.symbol_size(), 2048);
+        assert!(rx.manifest_done);
+        assert!(rx.chunk_done.contains(&0));
+        assert!(rx.verify_final_stream(&data).is_ok());
+
+        let other = build_broadcast(&vec![2u8; 1000], 1 << 20, 2048);
+        for streak in 1..MISMATCH_RELOCK_THRESHOLD {
+            assert_eq!(
+                rx.ingest(&other.root_frame).unwrap(),
+                IngestEvent::RootMismatch { streak }
+            );
+        }
+        assert_eq!(rx.ingest(&other.root_frame).unwrap(), IngestEvent::Relocked);
+        assert_eq!(rx.root().unwrap().transfer(), other.tid);
     }
 
     #[test]

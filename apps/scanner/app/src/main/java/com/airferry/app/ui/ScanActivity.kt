@@ -101,6 +101,10 @@ class ScanActivity : ComponentActivity() {
      *  (JNI assemble, CRC, disk writes, bundle unpacking) so it never blocks
      *  the main thread. The work runs under the decode pool's ingest lock. */
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val closing = AtomicBoolean(false)
+    private val receiverReady = AtomicBoolean(false)
+    private val ownership = com.airferry.app.scan.ScannerOwnership()
+    @Volatile private var ownershipToken = 0L
     private var cameraStarted = false
     private var previewView: PreviewView? = null
 
@@ -218,17 +222,8 @@ class ScanActivity : ComponentActivity() {
                 statusText = if (!jniOk) "JNI 加载失败" else idleStatus(),
             )
         }
-        if (jniOk) {
-            // §12 resume attempt must precede the first ingest (the receiver
-            // accepts resume only while unlocked). Runs on the ingest thread
-            // like every other session mutation. ensurePool() first so the
-            // resume runs under the SAME ingest lock the decode workers use —
-            // reading the field here would find null (the pool is otherwise
-            // created by the camera callback) and run resume lock-free while
-            // startCamera() races to create the pool and feed frames.
-            val pool0 = ensurePool()
-            ioExecutor.execute { pool0.runExclusive { tryResumeFromLedger() } }
-        }
+        // Ownership starts in onStart: creating this Activity behind the file
+        // list during process death must not keep background cleanup blocked.
         if (!jniOk) {
             setContent {
                 ErrorScreen(
@@ -502,6 +497,7 @@ class ScanActivity : ComponentActivity() {
     // ===== Camera + session logic =====
 
     private fun bindCameraIfNeeded(previewView: PreviewView) {
+        if (closing.get() || !ownership.isCurrent(ownershipToken)) return
         this.previewView = previewView
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
             PackageManager.PERMISSION_GRANTED
@@ -525,8 +521,11 @@ class ScanActivity : ComponentActivity() {
             // throughput. Single-code senders decode just as well (the multi path
             // returns one result), so there's no need for a user-facing toggle — it
             // worked regardless of the switch position, and only added confusion.
+            val token = ownershipToken
             p = QrDecodePool(
-                onDecoded = { payload, _ -> handleFrameAsync(payload) },
+                onDecoded = { payload, _ ->
+                    if (ownership.isCurrent(token)) handleFrameAsync(payload, token)
+                },
                 multiMode = true,
             ).also { it.start() }
             decodePool = p
@@ -536,8 +535,10 @@ class ScanActivity : ComponentActivity() {
 
     @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
     private fun startCameraWithView(previewView: PreviewView) {
+        val cameraToken = ownershipToken
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
+            if (closing.get() || !ownership.isCurrent(cameraToken)) return@addListener
             try {
                 val cameraProvider = cameraProviderFuture.get()
 
@@ -604,10 +605,7 @@ class ScanActivity : ComponentActivity() {
     }
 
     private var lastUiUpdate = 0L
-    /** Written on the main thread AND from ioExecutor (recovery failure /
-     *  re-archive paths), read on the main thread (onResume) → must be volatile. */
-    @Volatile
-    private var completedHandled = false
+    private var foreground = false
     /** Once recovery completes, stop feeding the native receiver so the
      *  main-thread assemble() (a `&` borrow) can't race a worker ingest (`&mut`). */
     private val ingestStopped = AtomicBoolean(false)
@@ -640,10 +638,8 @@ class ScanActivity : ComponentActivity() {
     )
 
     /**
-     * §12 crash recovery: rebuild the session from the most recent ledger
-     * journal before any frame is ingested (resume() requires an unlocked
-     * receiver). Called once from onCreate. A ledger without its spill file
-     * is worthless — the chunk bytes live there — and is dropped.
+     * Restore the newest usable journal under the scanner lease and ingest
+     * lock. Unavailable candidates remain on disk and do not hide older work.
      */
     private fun tryResumeFromLedger() {
         try {
@@ -654,17 +650,15 @@ class ScanActivity : ComponentActivity() {
         val attempted = mutableSetOf<String>()
         while (true) {
             val led = try {
-                Af2LedgerStore.loadMostRecent(cacheDir)
+                Af2LedgerStore.loadMostRecent(cacheDir, attempted)
             } catch (e: Exception) {
                 Log.w(TAG, "ledger scan failed", e); null
             } ?: return
             if (!attempted.add(led.transferIdHex)) return
             val spillFile = java.io.File(cacheDir, "af2-${led.transferIdHex}.partial")
             if (!spillFile.isFile || !session.resume(led.rootFrameBytes, led.completedIndices)) {
-                // A structurally parseable but semantically invalid ROOT (or a
-                // missing spill) must not mask an older valid resume task.
-                led.discard()
-                spillFile.delete()
+                // A failed resume is not proof that the persisted bytes are
+                // disposable (the bridge or storage may be temporarily unavailable).
                 continue
             }
             val resumed = session.snapshot()
@@ -676,8 +670,6 @@ class ScanActivity : ComponentActivity() {
                 // The ROOT, not the JSON header, owns identity and geometry.
                 // Reset the now-locked native receiver before trying an older
                 // candidate; otherwise every later resume would be rejected.
-                led.discard()
-                spillFile.delete()
                 session.destroy()
                 session = ReceiverSessionManager()
                 continue
@@ -728,12 +720,12 @@ class ScanActivity : ComponentActivity() {
     }
 
     /** Ingest-thread entry (serialized by the pool): heavy work here, post a snapshot. */
-    private fun handleFrameAsync(payload: ByteArray) {
+    private fun handleFrameAsync(payload: ByteArray, token: Long) {
         // After completion, drop further frames: the main thread is (or will be)
         // calling assemble() on the receiver, which must not run concurrently
         // with another ingest. This runs under the pool's ingest lock, so the
         // check+ingest+stop sequence is atomic w.r.t. other workers.
-        if (ingestStopped.get()) return
+        if (closing.get() || !receiverReady.get() || ingestStopped.get()) return
         // ingest() returns a lightweight status (no JSON) so the per-frame path
         // stays cheap; the full progress is fetched only on the throttled UI tick.
         val status = session.ingest(payload) ?: return
@@ -742,16 +734,11 @@ class ScanActivity : ComponentActivity() {
         // native memory stays O(chunk) instead of O(whole object). The same
         // serialized ingest thread drains it, so no extra synchronization.
         if (status.relocked) {
-            // A foreign Transfer now owns the session — the old spill's bytes
-            // belong to nobody. Discard before any drain. The ledger journal
-            // follows: its ROOT/completed set reference the abandoned transfer.
-            // The explicit bit is the only trigger: the historical
-            // `accepted && receivedSymbols == 0` heuristic also matched the
-            // first accepted META of a §12-resumed session (counter still 0),
-            // destroying the resumed spill and making completion impossible.
-            chunkSpill?.discard()
+            // Relock only detaches. Foreign and corrected same-TID geometry
+            // must never inherit the old in-memory completed bits. A fresh
+            // durable header + fresh spill are created at the next chunk.
+            chunkSpill?.close()
             chunkSpill = null
-            ledger?.discard()
             ledger = null
             pendingReverify = null
             manifestDecodedLatch = false
@@ -779,7 +766,7 @@ class ScanActivity : ComponentActivity() {
                         cacheDir, snap.transferIdHex, snap.chunkRawSize, snap.rootFrameBytes
                     ).also { ledger = it }
                     val spill = chunkSpill ?: ChunkSpillStore(
-                        cacheDir, snap.transferIdHex
+                        cacheDir, snap.transferIdHex, fresh = true
                     ).also { chunkSpill = it }
                     spill.write(index, chunkRawSize, bytes)
                     // §12 commit order: chunk bytes are fsync'd into the spill
@@ -861,14 +848,19 @@ class ScanActivity : ComponentActivity() {
             // Block any further ingest before the completion path (assemble +
             // file I/O + Activity start) runs on the main thread.
             ingestStopped.set(true)
-            runOnUiThread { applySnapshot(snapshot, handleCompletion = true) }
+            runOnUiThread {
+                if (ownership.isCurrent(token)) applySnapshot(snapshot, handleCompletion = true)
+            }
         } else {
-            runOnUiThread { applySnapshot(snapshot, handleCompletion = false) }
+            runOnUiThread {
+                if (ownership.isCurrent(token)) applySnapshot(snapshot, handleCompletion = false)
+            }
         }
     }
 
     /** Main-thread only: apply the precomputed snapshot to Compose state. */
     private fun applySnapshot(s: FrameSnapshot, handleCompletion: Boolean) {
+        if (closing.get()) return
         val progress = s.progress
         // Progress bar tracks *received (de-duplicated) symbols*, not decoded
         // symbols. RaptorQ decodes a whole source block at once when it has
@@ -997,96 +989,47 @@ class ScanActivity : ComponentActivity() {
             )
         }
 
-        if (handleCompletion && progress.complete && !completedHandled) {
-            completedHandled = true
-            // Move the heavy recovery work (JNI assemble, CRC over the full
-            // payload, disk writes, bundle unpacking) off the main thread — it
-            // previously ran here synchronously and ANR'd on multi-MB transfers.
-            // ingestStopped (set on the completing worker) already guarantees no
-            // further ingest touches the native session, and we wrap the JNI
-            // access in runExclusive so it cannot race a straggler or destroy().
-            val snapshotFileName = s.fileName
-            // Capture the pool at enqueue time and use THIS captured ref inside
-            // the task — never re-read the `decodePool` field. onDestroy (main
-            // thread) nulls `decodePool` and captures `session` to a local for its
-            // own background destroy via the SAME pool instance. If this task
-            // re-read the field it could (a) take the lock-less `?: work()`
-            // branch once onDestroy has nulled the field, and (b) race destroy()
-            // on the native handle (isInitialized is only a TOCTOU hint, not a
-            // real guard). By pinning the pool here, the recovery and onDestroy's
-            // destroy are GUARANTEED to serialize on the same pool.runExclusive
-            // (ingestLock) — recovery holds the lock while assemble() runs,
-            // destroy blocks on the lock until recovery returns, no
-            // use-after-free, no TOCTOU. recoverAndStage reads the `session`
-            // field, but onDestroy never reassigns it (only destroys in place),
-            // so after destroy the field's isInitialized==false and the guarded
-            // getters no-op → recoverAndStage returns null harmlessly.
-            val poolAtEnqueue = decodePool
-            try {
-                ioExecutor.execute {
-                    // Serialize against the startup purge and the file list's
-                    // manual 断点清理 (TransferMaintenance) — recoveryActive
-                    // alone was a check-then-act. Recovery may hold this lock
-                    // for seconds on large spills; both other takers run on
-                    // background threads, so no main thread ever blocks on it.
-                    synchronized (com.airferry.app.scan.TransferMaintenance.lock) {
-                    // Mark the recovery pass for FileListActivity's 断点清理
-                    // guard: it must not delete the spill/ledger under us.
-                    if (!recoveryActive.compareAndSet(false, true)) return@execute
-                    try {
-                        try {
-                            var intent: Intent? = null
-                            val work = fun() {
-                                intent = recoverAndStage(snapshotFileName)
-                            }
-                            // Always serialize via the captured pool. If the pool was
-                            // already null at enqueue (shouldn't happen mid-scan, but be
-                            // defensive), skip recovery entirely — calling recoverAndStage
-                            // without the lock would race destroy() on the native handle.
-                            poolAtEnqueue?.runExclusive(work)
-                            intent?.let { runOnUiThread { startActivity(it) } }
-                        } catch (e: Exception) {
-                            clearRecoveryStage()
-                            if (e is RecoveryPublicationException && !e.durableStage) {
-                                // Manifest persistence failed, so the complete
-                                // stage has no restart owner. Keep the native
-                                // session + spill/ledger and retry on a later
-                                // frame instead of deleting the only copy.
-                                ingestStopped.set(false)
-                                completedHandled = false
-                            } else {
-                                resetReceiverAfterRecoveryFailure(poolAtEnqueue)
-                            }
-                            runOnUiThread {
-                                Toast.makeText(
-                                    this,
-                                    e.message ?: "保存接收内容失败",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }
-                        } catch (e: OutOfMemoryError) {
-                            // A large recovered payload (e.g. multi-MB text decoded to a
-                            // ~2x String) can transiently exceed the default heap. Do not
-                            // crash the whole scanner — drop to a graceful message. The
-                            // bytes are typically already persisted by this point, so the
-                            // user can reopen the file from the list.
-                            android.util.Log.e("ScanActivity", "recoverAndStage OOM", e)
-                            clearRecoveryStage()
-                            resetReceiverAfterRecoveryFailure(poolAtEnqueue)
-                            runOnUiThread {
-                                Toast.makeText(this, "文件过大，接收内存不足", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    } finally {
-                        recoveryActive.set(false)
-                    }
-                    }
+        if (handleCompletion && progress.complete) {
+            val poolAtEnqueue = decodePool ?: return
+            val ticket = publication.enqueue() ?: return
+            val token = ownershipToken
+            ioExecutor.execute {
+                // A stopped generation may leave before dispatch. Its durable
+                // journal, not an old UI callback, is the next owner's source.
+                if (closing.get() || !ownership.isCurrent(token)) {
+                    publication.fail(ticket, retry = true)
+                    return@execute
                 }
-            } catch (_: java.util.concurrent.RejectedExecutionException) {
-                // onDestroy already shut the executor down (user backed out in
-                // the instant between completion and this dispatch) — execute()
-                // itself throws synchronously, outside the lambda's own catch,
-                // and must not crash the process at teardown.
+                recoveryActive.set(true)
+                try {
+                    var result: Intent? = null
+                    poolAtEnqueue.runExclusive { result = recoverAndStage(s.fileName) }
+                    if (result != null) {
+                        publication.finish(ticket, result!!)
+                        runOnUiThread { showPublishedResult() }
+                    } else {
+                        publication.fail(ticket, retry = true)
+                    }
+                } catch (e: Exception) {
+                    val retry = e is RecoveryPublicationException && !e.durableStage
+                    publication.fail(ticket, retry)
+                    ingestStopped.set(!retry)
+                    clearRecoveryStage()
+                    Log.e(TAG, "recovery failed; breakpoint retained", e)
+                    runOnUiThread {
+                        if (!closing.get() && ownership.isCurrent(token)) {
+                            updateUi { it.copy(statusText = "恢复失败，断点已保留。返回扫码可重试，重扫会放弃当前任务。") }
+                            Toast.makeText(this, e.message ?: "保存接收内容失败", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } catch (e: OutOfMemoryError) {
+                    publication.fail(ticket)
+                    ingestStopped.set(true)
+                    clearRecoveryStage()
+                    Log.e(TAG, "recoverAndStage OOM; breakpoint retained", e)
+                } finally {
+                    recoveryActive.set(false)
+                }
             }
         }
     }
@@ -1143,7 +1086,8 @@ class ScanActivity : ComponentActivity() {
             } catch (_: Exception) {}
         }
         try {
-        val snapshot = session.snapshot()
+        val snapshot = session.snapshot(fresh = true)
+        com.airferry.app.scan.ReceiverSnapshotPolicy.requirePublishable(snapshot)
 
         // Prefer the on-disk chunk spill: every completed chunk was pwrite'd
         // there (and evicted from native memory) as it arrived, so slicing
@@ -1236,7 +1180,6 @@ class ScanActivity : ComponentActivity() {
                 // re-completes once the re-supplied chunks arrive and staging
                 // retries from the still-intact spill.
                 ingestStopped.set(false)
-                completedHandled = false
                 clearRecoveryStage()
                 Log.w(TAG, "spill re-verify failed for chunks $badChunks; awaiting re-supply")
                 return null
@@ -1447,13 +1390,13 @@ class ScanActivity : ComponentActivity() {
             }
         }
 
-        // ── Single file entry (or empty-entry defensive fallback) ──
-        val entry = nonDirEntries.firstOrNull()
-        val fileName = entry?.savePath?.takeIf { it.isNotEmpty() }
-            ?: entry?.path?.takeIf { it.isNotEmpty() }
+        // ── Single file entry; never publish the whole stream without a Manifest ──
+        val entry = nonDirEntries.single()
+        val fileName = entry.savePath.takeIf { it.isNotEmpty() }
+            ?: entry.path.takeIf { it.isNotEmpty() }
             ?: displayName.ifEmpty { "received_file" }
-        val fileOffset = entry?.offset ?: 0L
-        val fileSize = entry?.size ?: snapshot.totalRawSize
+        val fileOffset = entry.offset
+        val fileSize = entry.size
 
         updateRecoveryStage("正在保存文件…")
         val put = putRange(fileOffset, fileSize, fileName, "file")
@@ -1478,35 +1421,6 @@ class ScanActivity : ComponentActivity() {
         }
     }
 
-    /** Recover from any post-decode failure without stranding the scanner in
-     * `completedHandled=true` / `ingestStopped=true`.
-     *
-     * `poolAtEnqueue` is the pool captured when the recovery task was queued
-     * (see the completion path) — re-reading `decodePool` here would take the
-     * lock-less branch once onDestroy nulls the field and race a straggler
-     * worker's ingest on the freshly swapped manager. */
-    private fun resetReceiverAfterRecoveryFailure(poolAtEnqueue: QrDecodePool?) {
-        val swap = {
-            session.destroy()
-            session = ReceiverSessionManager()
-            chunkSpill?.discard()
-            chunkSpill = null
-            ledger?.discard()
-            ledger = null
-            pendingReverify = null
-            manifestDecodedLatch = false
-            ingestStopped.set(false)
-            completedHandled = false
-            lastUiUpdate = 0
-            rateSamples.clear()
-        }
-        try {
-            poolAtEnqueue?.runExclusive(swap) ?: swap()
-        } catch (resetError: Exception) {
-            Log.e(TAG, "failed to reset receiver after recovery error", resetError)
-        }
-    }
-
     private fun idleStatus(): String = "就绪 — 对准二维码…"
 
     /**
@@ -1519,43 +1433,47 @@ class ScanActivity : ComponentActivity() {
      * single-threaded [ioExecutor] so it also stays ordered behind any queued
      * archive work.
      */
-    private fun resetReceiverAsync() {
-        val poolAtEnqueue = decodePool
+    private fun resetReceiverAsync(discard: Boolean) {
+        if (closing.get()) return
+        receiverReady.set(false)
+        val token = ownershipToken
+        val pool = decodePool ?: return
         ioExecutor.execute {
-            val swap = {
+            if (closing.get() || !ownership.isCurrent(token)) return@execute
+            pool.runExclusive {
                 session.destroy()
                 session = ReceiverSessionManager()
-                chunkSpill?.discard()
+                if (discard) {
+                    chunkSpill?.discard()
+                    ledger?.discard()
+                } else {
+                    chunkSpill?.close()
+                }
                 chunkSpill = null
-                ledger?.discard()
                 ledger = null
                 pendingReverify = null
                 manifestDecodedLatch = false
+                publication.reset()
                 ingestStopped.set(false)
-            }
-            try {
-                poolAtEnqueue?.runExclusive(swap) ?: swap()
-            } catch (resetError: Exception) {
-                Log.e(TAG, "failed to reset receiver", resetError)
+                receiverReady.set(ownership.isCurrent(token))
             }
         }
     }
 
     private fun resetSession() {
-        // Swap the receiver under the pool's ingest lock so no worker is mid-ingest
-        // while we destroy the old native handle — asynchronously (see
-        // [resetReceiverAsync]); the UI-visible counters below reset immediately.
-        resetReceiverAsync()
-        completedHandled = false
+        // Only this explicit user action may abandon current persisted data.
+        resetReceiverAsync(discard = true)
+        resetUi()
+    }
+
+    private fun resetUi() {
         lastUiUpdate = 0
         rateSamples.clear()
         decodePerSec = 0
         recentWireBps = 0L
         transferStartMs = 0L
         recoveryStage.value = null
-        updateUi {
-            UiState(jniReady = true, statusText = idleStatus())
-        }
+        updateUi { UiState(jniReady = true, statusText = idleStatus()) }
     }
 
     private fun updateUi(block: (UiState) -> UiState) {
@@ -1566,94 +1484,116 @@ class ScanActivity : ComponentActivity() {
      *  Called from [ioExecutor] during [recoverAndStage] so the user sees the
      *  post-scan pipeline advancing instead of a frozen "完成". */
     private fun updateRecoveryStage(text: String) {
-        runOnUiThread { recoveryStage.value = text }
+        runOnUiThread { if (!closing.get()) recoveryStage.value = text }
     }
 
     /** Clear the recovery-stage status (e.g. right before launching the result
      *  Activity, or on error / reset). */
     private fun clearRecoveryStage() {
-        runOnUiThread { recoveryStage.value = null }
+        runOnUiThread { if (!closing.get()) recoveryStage.value = null }
     }
 
     // slotScreenPos 已移除（火花动画已删除）。
 
     // refreshOverlay / dedupeSparksBySlot 已移除（火花动画已删除）。
+    private val resultLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        // Only an actually published result page returning starts a new scan.
+        // Never discard here: queued/failed recovery is not a publication.
+        if (publication.returnedFromResult()) {
+            resetReceiverAsync(discard = false)
+            resetUi()
+        }
+    }
+
+    private fun showPublishedResult() {
+        if (!foreground || closing.get()) return
+        publication.takeForDisplay()?.let { resultLauncher.launch(it) }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!uiState.value.jniReady || closing.get()) return
+        val token = ownership.start()
+        ownershipToken = token
+        val pool = ensurePool()
+        cameraStarted = false
+        startCamera()
+        ioExecutor.execute {
+            if (!ownership.acquire(token)) return@execute
+            try {
+                pool.runExclusive {
+                    if (!ownership.isCurrent(token)) return@runExclusive
+                    session = ReceiverSessionManager()
+                    publication.reopen()
+                    manifestDecodedLatch = false
+                    if (!publication.blocksIngest()) tryResumeFromLedger()
+                    ingestStopped.set(publication.blocksIngest())
+                    receiverReady.set(ownership.isCurrent(token))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "resume initialization failed; breakpoint retained", e)
+                releaseReceiver(pool)
+                runOnUiThread {
+                    if (ownership.isCurrent(token)) updateUi { it.copy(statusText = "恢复断点失败，请返回后重试") }
+                }
+            }
+            runOnUiThread { showPublishedResult() }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        // If returning from ReceiveDetailActivity after completion, reset for next scan.
-        if (completedHandled) {
-            // Never wait on the ingest lock on the main thread — an in-flight
-            // archive may hold it for tens of seconds (H3). Post the swap to
-            // ioExecutor; reset the UI-visible counters immediately.
-            resetReceiverAsync()
-            completedHandled = false
-            lastUiUpdate = 0
-            rateSamples.clear()
-            decodePerSec = 0
-            recentWireBps = 0L
-            transferStartMs = 0L
-            recoveryStage.value = null
-            updateUi { UiState(jniReady = true, statusText = idleStatus()) }
+        foreground = true
+        showPublishedResult()
+    }
+
+    override fun onPause() {
+        foreground = false
+        super.onPause()
+    }
+
+    override fun onStop() {
+        receiverReady.set(false)
+        ownership.stop()
+        val pool = decodePool
+        decodePool = null
+        cameraStarted = false
+        // This is ordered behind recovery. It releases the lease only AFTER
+        // session and RAF closure. A quick onStart queues acquisition behind it.
+        ioExecutor.execute { releaseReceiver(pool) }
+        super.onStop()
+    }
+
+    private fun releaseReceiver(pool: QrDecodePool?) {
+        ownership.release {
+            pool?.shutdown()
+            val close = {
+                try {
+                    session.destroy()
+                } finally {
+                    chunkSpill?.close()
+                    chunkSpill = null
+                    ledger = null
+                    pendingReverify = null
+                    manifestDecodedLatch = false
+                }
+            }
+            pool?.runExclusive(close) ?: close()
         }
     }
 
     override fun onDestroy() {
+        closing.set(true)
+        receiverReady.set(false)
+        ownership.stop()
         super.onDestroy()
         cameraExecutor.shutdown()
-        // Snapshot the native-session owner and decode pool to locals, then drop
-        // the Activity fields so any post-destroy callback / Activity-recreation
-        // cannot reach them. The actual drain + destroy happens on a detached
-        // daemon thread (below) — NEVER on the main thread. The previous code
-        // called ioExecutor.awaitTermination(30s) here, which for a large
-        // segmented transfer (stream-decompress + SHA over hundreds of MiB on
-        // ioExecutor) blocked the main thread for up to 30 s → guaranteed ANR on
-        // rotation / recents. Mirrors the Windows ScanViewModel 2 s quarantine.
         val pool = decodePool
         decodePool = null
-        val sessionRef = session
-        val spillRef = chunkSpill
-        chunkSpill = null
-        // Discard the journal with the spill, never one without the other:
-        // listPendingTransfers() reports a ledger whose .partial is gone as a
-        // resumable transfer (spillBytes just reads 0), so dropping only the
-        // spill leaves FileListActivity advertising a transfer that can never
-        // resume — and whose bytes this teardown already deleted.
-        val ledgerRef = ledger
-        ledger = null
-        // Drain the IO executor BEFORE tearing down the decode pool: the pending
-        // recovery task holds the pool's ingest lock and touches the native
-        // session, so freeing the handle first would race it. Shutdown lets an
-        // in-flight stage finish (bounded; assemble is the slow part and already
-        // running under ingestStopped, which halted further ingest). The drain
-        // + destroy run on a daemon thread so the main thread is never blocked.
+        ioExecutor.execute { releaseReceiver(pool) }
         ioExecutor.shutdown()
-        // The correctness anchor: the in-flight recovery job and destroy() both
-        // go through pool.runExclusive (ingestLock), so they are mutually
-        // exclusive regardless of timing — no use-after-free even if the await
-        // below is skipped.
-        Thread {
-            try {
-                ioExecutor.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-            // Stop workers, then destroy the (captured) native receiver UNDER
-            // the ingest lock so a straggler that outran shutdown()'s join
-            // timeout can't still be mid-ingest (&mut) when destroy() frees the
-            // handle (use-after-free). destroy() is idempotent.
-            if (pool != null) {
-                pool.shutdown()
-                pool.runExclusive {
-                    sessionRef.destroy()
-                    spillRef?.discard()
-                    ledgerRef?.discard()
-                }
-            } else {
-                sessionRef.destroy()
-                spillRef?.discard()
-                ledgerRef?.discard()
-            }
-        }.apply { isDaemon = true; name = "airferry-destroy" }.start()
     }
 
     companion object {
@@ -1665,6 +1605,7 @@ class ScanActivity : ComponentActivity() {
          * it and discard a fully received transfer.
          */
         val recoveryActive = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val publication = com.airferry.app.scan.ReceivePublication<Intent>()
         /**
          * Sliding window for decode rate + wire throughput shown in the info card.
          * ~3s is responsive enough to feel "live" without jittering every tick.

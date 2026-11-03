@@ -11,7 +11,14 @@ import org.json.JSONObject
  * native state machine, and the packed IngestStatus word / snapshot JSON are
  * the only consumed surfaces.
  */
-class ReceiverSessionManager {
+class ReceiverSessionManager(
+    // Lambdas, not function references: a `NativeBridge::method` default value
+    // resolves the class eagerly and triggers its <clinit> (System.loadLibrary)
+    // in plain JVM unit tests where no native library exists.
+    private val createReceiver: () -> Long = { NativeBridge.receiverCreate(0L, 0L) },
+    private val ingestReceiver: (Long, ByteArray) -> Long = { h, f -> NativeBridge.receiverIngest(h, f) },
+    private val readSnapshot: (Long) -> String? = { h -> NativeBridge.receiverSnapshotJson(h) },
+) {
 
     data class Progress(
         val totalSymbols: Int,
@@ -119,19 +126,25 @@ class ReceiverSessionManager {
 
     val isInitialized: Boolean get() = initialized
 
+    /** ManifestReady is edge-triggered while snapshot reads may share a 150 ms
+     * pre-manifest cache; every stale cache must be retired on that edge. */
+    fun invalidateSnapshot() {
+        cachedSnapshot = null
+    }
+
     fun symbolSizeBytes(): Int = symbolSize
 
     fun ingest(frameBytes: ByteArray): IngestStatus? {
         if (destroyed) return null
         if (!initialized) {
-            handle = NativeBridge.receiverCreate(0L, 0L)
+            handle = createReceiver()
             initialized = handle != 0L
             cachedSnapshot = null
         }
         if (!initialized) return null
-        val status = IngestStatus.unpack(NativeBridge.receiverIngest(handle, frameBytes))
-        if (status != null && status.relocked) {
-            // Relocked in native AF2: invalidate stale snapshot cache
+        val status = IngestStatus.unpack(ingestReceiver(handle, frameBytes))
+        if (status != null && (status.relocked || status.manifestReady || (status.accepted && cachedSnapshot?.snap?.metaConfirmed == false))) {
+            // ROOT lock, Manifest edge and relock all supersede a cached view.
             cachedSnapshot = null
         }
         return status
@@ -167,10 +180,10 @@ class ReceiverSessionManager {
         // the owning Activity has scheduled/done destruction.
         if (destroyed) return false
         if (!initialized) {
-            handle = NativeBridge.receiverCreate(0L, 0L)
+            handle = createReceiver()
             initialized = handle != 0L
-            cachedSnapshot = null
         }
+        cachedSnapshot = null
         val resumed = initialized && NativeBridge.receiverResume(handle, rootFrameBytes, completedIndices)
         if (resumed) cachedSnapshot = null
         return resumed
@@ -211,7 +224,8 @@ class ReceiverSessionManager {
 
     private var cachedSnapshot: SnapshotCache? = null
 
-    fun snapshot(): Snapshot {
+    fun snapshot(fresh: Boolean = false): Snapshot {
+        if (fresh) cachedSnapshot = null
         if (!initialized) return EMPTY_SNAPSHOT
         val now = System.nanoTime()
         cachedSnapshot?.let { c ->
@@ -225,7 +239,7 @@ class ReceiverSessionManager {
             // snapshot JNI round-trip — ~8 JSON builds+parses per 150 ms tick).
             if (now - c.atNs < SNAPSHOT_TTL_NS) return c.snap
         }
-        val json = NativeBridge.receiverSnapshotJson(handle)
+        val json = readSnapshot(handle)
             ?: return cachedSnapshot?.snap ?: EMPTY_SNAPSHOT
         return try {
             val o = JSONObject(json)

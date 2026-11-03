@@ -755,13 +755,14 @@ function OversizeConfirmModal({
         onClick={(e) => e.stopPropagation()}
       >
         <h3 id="oversize-title" className="modal-save-title">
-          {mode === "hard" ? "内容超过协议上限" : "大文件传输确认"}
+          {mode === "hard" ? "内容超过跨端接收预算" : "大文件传输确认"}
         </h3>
         <p className="hint" style={{ marginTop: 8 }}>
           {mode === "hard" ? (
             <>
-              所选内容约 <strong>{totalMiB.toFixed(1)} MiB</strong>，超过 AF2 线格式在
-              8 MiB 分块下的 <strong>{limitMiB} MiB</strong> 寻址上限，无法发送。
+              所选内容约 <strong>{totalMiB.toFixed(1)} MiB</strong>，超过跨端最低宿主接收预算
+              <strong> {limitMiB} MiB（8 GiB）</strong>，当前网页发送端不支持发送。
+              此限制用于兼容各端接收能力，并非 AF2 线格式上限。
             </>
           ) : (
             <>

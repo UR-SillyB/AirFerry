@@ -586,7 +586,10 @@ public sealed class ContinuousSaver
                 u.ValueKind == JsonValueKind.Number
                     ? u.GetInt64()
                     : 0;
-            if (identity is not { Length: 32 } || identity.Any(ch => !Uri.IsHexDigit(ch)))
+            // TransferIdentityOf prefers the 256-bit Content ID once META is
+            // confirmed, but pre-META records may carry the 128-bit Transfer ID.
+            if (identity is not ({ Length: 32 } or { Length: 64 }) ||
+                identity.Any(ch => !Uri.IsHexDigit(ch)))
             {
                 return null;
             }

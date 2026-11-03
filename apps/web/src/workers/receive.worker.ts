@@ -330,9 +330,12 @@ async function ingestBatch(frames: Uint8Array[], jobId: number): Promise<{
       acceptedCount++
     }
     if (relocked) {
-      // A foreign transfer owns the session now: discard old storage and journal
-      await chunkStore.discard()
-      await journal.discard()
+      // A foreign transfer owns the session now, but the old transfer may
+      // resume later. Do not call release(): its marker means UI delivery,
+      // not suspension. Detach closes the exclusive handle without unlinking.
+      chunkStore.detach()
+      journal.detach()
+      pendingResultAckJobId = null
       lastMetaSent = false
       lastPostedFileName = ""
       lastPostedMetaTid = ""

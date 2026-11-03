@@ -29,7 +29,8 @@ import {
 import { createChunkStager, type ChunkStager } from "@/lib/chunk-stager"
 import { SettingsIcon } from "@/components/icons"
 import type { PreparedEntry } from "@/workers/compress.worker"
-import { senderPathForFile, type SenderFileItem } from "@/lib/sender-path"
+import { itemsToFiles } from "@/lib/sender-path"
+import { createPrepareProgressGate, type PrepareProgress } from "@/lib/prepare-progress"
 import "@/assets/app.css"
 
 const iconUrl = new URL("../assets/icon.png", import.meta.url).href
@@ -47,23 +48,6 @@ function createCompressWorker(): Worker {
 
 async function initializeCompressWorker(worker: Worker): Promise<void> {
   worker.postMessage({ type: "wasm-init" })
-}
-
-function itemsToFiles(items: PendingItem[]): SenderFileItem[] {
-  return items.map((it): SenderFileItem => {
-    if (it.kind === "file") {
-      return { file: it.file, path: it.path ?? senderPathForFile(it.file) }
-    }
-    const name = it.name?.trim() ? it.name.trim() : "文字消息.txt"
-    const finalName = name.toLowerCase().endsWith(".txt") ? name : `${name}.txt`
-    return {
-      file: new File([it.content], finalName, {
-        type: "text/plain;charset=utf-8",
-        lastModified: Date.now(),
-      }),
-      path: finalName,
-    }
-  })
 }
 
 /**
@@ -93,6 +77,7 @@ export interface AppState {
   config: TransferConfig
   initializing: boolean
   compressPhase: CompressPhase | null
+  prepareProgress: PrepareProgress | null
   error: string | null
 }
 
@@ -122,6 +107,7 @@ export default function App() {
     config: loadConfig(),
     initializing: false,
     compressPhase: null,
+    prepareProgress: null,
     error: null,
   })
 
@@ -134,6 +120,7 @@ export default function App() {
   const ownedStagerRef = useRef<ChunkStager | null>(null)
   /** Latest probe-phase cache lookup, keyed by prepare jobId. */
   const cachedManifestRef = useRef<{ jobId: number; hex: string } | null>(null)
+  const prepareProgressGate = useRef(createPrepareProgressGate())
   /** One-shot cache bypass used when a cached manifest fails to build. */
   const forceCacheMissJobRef = useRef<number | null>(null)
   // Latest session builder. The worker "done" handler lives in a mount-time
@@ -187,6 +174,7 @@ export default function App() {
         setState((s) => ({
           ...s,
           compressPhase: null,
+          prepareProgress: null,
           error: msg.message || "文件准备失败",
         }))
         return
@@ -196,6 +184,7 @@ export default function App() {
         setState((s) => ({
           ...s,
           compressPhase: "reading",
+          prepareProgress: null,
           error: null,
         }))
         return
@@ -226,6 +215,8 @@ export default function App() {
           } catch {
             /* cache is advisory */
           }
+          if (disposed || workerRef.current !== worker ||
+              epoch.current !== jobId || issuedEpoch.current !== jobId) return
           cachedManifestRef.current = hit
           worker.postMessage({ type: "prepareContinue", jobId, useCache })
         })()
@@ -233,8 +224,11 @@ export default function App() {
       }
 
       if (msg.phase === "progress") {
-        // Streaming prepare pass: per-chunk progress (large transfers can take
-        // a while at disk-read speed); reuse the "reading" phase for the UI.
+        // Worker emits chunk counters; the gate keeps at most one paint per 150 ms
+        // and discards stale/malformed counters before touching React state.
+        const progress = prepareProgressGate.current(msg, epoch.current, issuedEpoch.current)
+        if (!progress) return
+        setState((s) => ({ ...s, prepareProgress: progress }))
         return
       }
 
@@ -257,6 +251,7 @@ export default function App() {
           ...s,
           prepared: payload,
           compressPhase: null,
+          prepareProgress: null,
           error: null,
         }))
         // Files are ready — build the encoder session and jump straight to the
@@ -346,6 +341,7 @@ export default function App() {
       session: null,
       stager: null,
       compressPhase: null,
+      prepareProgress: null,
       error: null,
     }))
   }, [releaseOwnedSession])
@@ -371,6 +367,7 @@ export default function App() {
         page: "select",
         initializing: false,
         compressPhase: "reading",
+        prepareProgress: null,
         error: null,
       }))
       const channelBps = Math.round(
@@ -578,6 +575,7 @@ export default function App() {
       session: null,
       stager: null,
       compressPhase: "reading",
+      prepareProgress: null,
       error: null,
     }))
     // Balanced-encode params captured NOW (from the live config): the worker
@@ -645,7 +643,9 @@ export default function App() {
 
   const busyLabel =
     state.compressPhase === "reading"
-      ? "正在读取文件…"
+      ? state.prepareProgress
+        ? `正在准备文件… ${state.prepareProgress.done}/${state.prepareProgress.total} 块（${Math.floor(state.prepareProgress.done / state.prepareProgress.total * 100)}%）`
+        : "正在读取文件…"
       : state.initializing
       ? "正在准备编码…"
       : null
