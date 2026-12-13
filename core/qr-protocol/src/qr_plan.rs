@@ -167,10 +167,12 @@ impl QrPlan {
         }
         let mut remainder = [0; REMAINDER_BYTES];
         for (chunk, word) in remainder
-            .chunks_exact_mut(8)
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
             .zip([word0, word1, word2, word3])
         {
-            chunk.copy_from_slice(&word.to_le_bytes());
+            *chunk = word.to_le_bytes();
         }
         remainder
     }

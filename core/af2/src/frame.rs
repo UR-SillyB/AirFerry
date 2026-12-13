@@ -128,8 +128,8 @@ fn whiten_compact_payload(short_id: [u8; 8], sbn: u8, esi: u32, payload: &mut [u
     if s == 0 {
         s = 0xA5A5_5A5A;
     }
-    let mut chunks = payload.chunks_exact_mut(4);
-    for c in &mut chunks {
+    let (chunks, rem) = payload.as_chunks_mut::<4>();
+    for c in chunks {
         s ^= s << 13;
         s ^= s >> 17;
         s ^= s << 5;
@@ -139,7 +139,6 @@ fn whiten_compact_payload(short_id: [u8; 8], sbn: u8, esi: u32, payload: &mut [u
         c[2] ^= k[2];
         c[3] ^= k[3];
     }
-    let rem = chunks.into_remainder();
     if !rem.is_empty() {
         s ^= s << 13;
         s ^= s >> 17;

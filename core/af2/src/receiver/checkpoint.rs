@@ -78,7 +78,7 @@ impl Checkpoint {
         }
         let mut serial = 0;
         let mut next = 0;
-        for (i, h) in index.chunks_exact(HEADER).take(pages).enumerate() {
+        for (i, h) in index.as_chunks::<HEADER>().0.iter().take(pages).enumerate() {
             if &h[..4] == b"AFQ1" {
                 let seq = u64::from_le_bytes(h[4..12].try_into().unwrap());
                 if seq > serial {
@@ -112,7 +112,7 @@ impl Checkpoint {
         let Some(hash) = key(&slot.meta, &self.instance) else { return };
         let stride = slot.decoder.meta().symbol_size as usize + 4;
         let mut bytes = Vec::new();
-        for (i, h) in self.index.chunks_exact_mut(HEADER).take(self.pages).enumerate() {
+        for (i, h) in self.index.as_chunks_mut::<HEADER>().0.iter_mut().take(self.pages).enumerate() {
             if &h[..4] != b"AFQ1" || h[12..28] != slot.meta.transfer_id ||
                 h[28..32] != slot.index.to_le_bytes() || h[32..64] != hash {
                 continue;
@@ -218,7 +218,7 @@ impl Checkpoint {
     pub(super) fn reject(&mut self, meta: &ObjectMetaRecord) {
         self.remove(meta.object_index);
         let Some(key) = key(meta, &self.instance) else { return };
-        for (i, h) in self.index.chunks_exact_mut(HEADER).enumerate() {
+        for (i, h) in self.index.as_chunks_mut::<HEADER>().0.iter_mut().enumerate() {
             if h[32..64] == key {
                 h.fill(0);
                 if !self.file.write_at((i * HEADER) as u64, h) {

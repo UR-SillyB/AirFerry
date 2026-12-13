@@ -224,14 +224,7 @@ pub fn parse_hash_table(bytes: &[u8]) -> Result<Vec<[u8; 32]>, String> {
             bytes.len()
         ));
     }
-    Ok(bytes
-        .chunks_exact(32)
-        .map(|c| {
-            let mut d = [0u8; 32];
-            d.copy_from_slice(c);
-            d
-        })
-        .collect())
+    Ok(bytes.as_chunks::<32>().0.to_vec())
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

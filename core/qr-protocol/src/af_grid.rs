@@ -131,9 +131,9 @@ fn rs_encode_parity_var(data: &[u8], nsym: usize) -> Vec<u8> {
     }
     let mut gen = vec![0u8; nsym + 1];
     gen[0] = 1;
-    for i in 0..nsym {
+    for (i, &alpha) in GF_TABLES.0.iter().enumerate().take(nsym) {
         for j in (1..=i + 1).rev() {
-            gen[j] ^= gf_mul(gen[j - 1], GF_TABLES.0[i]);
+            gen[j] ^= gf_mul(gen[j - 1], alpha);
         }
     }
     let mut rem = vec![0u8; nsym];
