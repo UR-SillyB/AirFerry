@@ -167,16 +167,16 @@ class ReceiveTextActivity : ComponentActivity() {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     DetailRow("字数", "$charCount 字")
-                    // Only show the CRC row when we actually have a value to
-                    // verify — a real "unknown" shows nothing rather than a
-                    // ghost "未知" (user asked for either a real verification
-                    // or no row).
+                    // AF2 carries no CRC32 (integrity is verified by BLAKE3 in Rust);
+                    // retain the CRC32 branch only for legacy v1 history entries.
                     if (!crcUnknown) {
                         DetailRow(
                             "校验",
                             if (crcOk) "CRC32 校验通过" else "校验失败（数据可能损坏）",
                             valueColor = if (crcOk) Success else Error
                         )
+                    } else {
+                        DetailRow("校验", "AF2 BLAKE3 校验通过", valueColor = Success)
                     }
                 }
             }

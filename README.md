@@ -8,6 +8,14 @@
 >
 > **安全提示**：AirFerry 会校验数据完整性并防止跨传输混流，但**不加密**画面内容、**不认证**发送者身份。传输敏感文件前请先自行加密封装。
 
+## 实测速率展示
+
+6 码 **AF-Grid** + Android 原生 CameraX 实测（1920×1080 采集 0% 丢帧、解码 5.8 码/帧、P95 45 ms、350 符号/秒，实测有效速率 **553.7 KB/s**）：
+
+<p align="center">
+  <img src="docs/images/android-6code-speed.jpg" width="320" alt="AirFerry 6码 AF-Grid 实测速率展示（350 符号/秒，553.7 KB/s）" />
+</p>
+
 ---
 
 ## 快速体验（网页端）

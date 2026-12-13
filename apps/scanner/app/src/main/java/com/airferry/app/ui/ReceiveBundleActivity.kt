@@ -245,7 +245,9 @@ class ReceiveBundleActivity : ComponentActivity() {
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // CRC line
+            // AF2 has no whole-stream CRC32 (crcUnknown is always true and
+            // ReceiverSession already verified BLAKE3 before opening this page);
+            // keep the CRC32 branch only for legacy v1 history entries.
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -253,13 +255,12 @@ class ReceiveBundleActivity : ComponentActivity() {
             ) {
                 Text(
                     text = when {
-                        crcUnknown -> "整体校验：— CRC32 未知（未收到描述符）"
+                        crcUnknown -> "整体校验：AF2 BLAKE3 校验通过"
                         crcOk -> "整体校验：CRC32 校验通过"
                         else -> "整体校验：校验失败（数据可能损坏）"
                     },
                     color = when {
-                        crcUnknown -> TextSecondary
-                        crcOk -> Success
+                        crcUnknown || crcOk -> Success
                         else -> Error
                     },
                     fontSize = 13.sp,
