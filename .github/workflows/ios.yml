@@ -13,7 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: brew install xcodegen
+      - run: |
+          brew install xcodegen
+          command -v cmake >/dev/null 2>&1 || brew install cmake
       - name: Binary QR parser tests
         run: |
           swiftc apps/ios/AirFerry/QRBytes.swift apps/ios/Tests/main.swift -o /tmp/airferry-ios-tests

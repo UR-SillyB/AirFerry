@@ -39,7 +39,7 @@
 | **浏览器扩展** | 发送 | Chrome / Edge（MV3 / MV2）与 Firefox（MV3 / MV2） |
 | **Android App** | 接收 + 发送 | 原生 CameraX 扫码与屏幕发码，支持单文件/多文件导出与断点续传（Android 10+） |
 | **Windows App** | 接收 | WPF 桌面端，支持摄像头、USB/HDMI 采集卡与屏幕/窗口捕获，支持持续接收模式（Windows 10+） |
-| **iOS App** | 接收 | SwiftUI 原生接收端（iOS 16+，支持 AF2 标准二维码，内存上限 64 MiB） |
+| **iOS App** | 接收 | SwiftUI 原生接收端（iOS 16+，基于 FAST ZXing-C++，支持 AF-Grid 与标准二维码，内存上限 64 MiB） |
 | **Python CLI / 库** | 发送 | 将本地文件离线编码为 MP4 二维码视频 |
 
 ---
@@ -47,7 +47,7 @@
 ## 核心特性
 
 - **零网络单向传输**：发送端只管播、接收端只管扫，无需握手或回传确认；漏帧、乱序或部分遮挡会自动由后续修复码补齐。
-- **AF-Grid 与标准二维码双模**：默认采用高密度 **AF-Grid**（同密度下比标准二维码多约 16.6%–19.8% 容量），也可随时切换为标准二维码；接收端自动识别（iOS 端目前仅支持标准二维码）。
+- **AF-Grid 与标准二维码双模**：默认采用高密度 **AF-Grid**（同密度下比标准二维码多约 16.6%–19.8% 容量），也可随时切换为标准二维码；Web / Android / Windows / iOS 接收端均自动识别。
 - **默认参数优化**：默认开启 **6 码并行（3×2）+ 5% 冗余**，兼顾速度与首轮完成率；6 码模式下建议将接收手机**横屏**对准屏幕，扫码效果更好。
 - **智能压缩与完整性校验**：按分块自动在 RAW / Zstd / XZ 间择优压缩，并通过 BLAKE3 校验确保恢复内容逐字节一致。
 - **多文件、文件夹与文字**：支持多文件与目录层级打包、文件与文字混发，以及纯文本消息一键复制/保存。
@@ -74,7 +74,7 @@
 - **Firefox**：发布的 `.xpi` 未经 Mozilla 签名，可在 Developer / Nightly / ESR 版中将 `about:config` 的 `xpinstall.signatures.required` 设为 `false` 后安装，或在 `about:debugging` 中临时加载。
 
 ### 4. iOS 接收端
-目前需使用 Xcode 从源码编译安装（iOS 16+），详见 [iOS 构建指南](docs/build-ios.md)。在发送端设置中选择**标准二维码**播放，再用 iPhone/iPad 扫码即可。
+目前需使用 Xcode 从源码编译安装（iOS 16+），详见 [iOS 构建指南](docs/build-ios.md)。已集成 FAST ZXing-C++ 与 AF-Grid，可直接使用默认 6 码 AF-Grid 或标准二维码对准屏幕扫码。
 
 ### 5. Python 离线转视频
 适合先将文件渲染为 MP4 视频再离线播放：

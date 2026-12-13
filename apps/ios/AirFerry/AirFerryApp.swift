@@ -24,7 +24,7 @@ struct ReceiveView: View {
                         Button("重置") { camera.stop(reset: true) }.buttonStyle(.bordered)
                     }
                 } header: { Text("离线接收") } footer: {
-                    Text("在发送端选择标准二维码播放，将后置摄像头对准屏幕。当前支持 AF2 协议（单文件、多文件与文字，内存上限 64 MiB，暂不支持 AFGrid）。")
+                    Text("将后置摄像头对准发送端屏幕。支持 AF2 协议与 AF-Grid / 标准二维码自动识别（单文件、多文件与文字，内存上限 64 MiB）。")
                 }
                 Section("已接收文件（\(camera.files.count)）") {
                     if camera.files.isEmpty { Text("接收完成的文件会保存在这里").foregroundStyle(.secondary) }

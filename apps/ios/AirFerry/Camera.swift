@@ -1,11 +1,10 @@
 import AVFoundation
-import Vision
-import CoreImage
 import SwiftUI
 
 final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "airferry.capture")
+    private let decoder = ZxingDecoder()
     private var receiver = Receiver()
     private var configured = false
     private var enabled = false
@@ -49,7 +48,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         queue.async {
             self.enabled = false
             self.session.stopRunning()
-            if reset { self.receiver = Receiver() }
+            if reset {
+                self.receiver = Receiver()
+                self.decoder.resetTracking()
+            }
             self.update(reset ? "已重置，可以接收新文件" : "已暂停，进度保留", running: false)
         }
     }
@@ -60,6 +62,9 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         }
         let input = try AVCaptureDeviceInput(device: device)
         let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        ]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: queue)
         session.beginConfiguration()
@@ -82,14 +87,25 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard enabled, !receiver.finished, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) > 0,
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return }
+        let width = Int32(CVPixelBufferGetWidthOfPlane(pixelBuffer, 0))
+        let height = Int32(CVPixelBufferGetHeightOfPlane(pixelBuffer, 0))
+        let rowStride = Int32(CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0))
+        guard width > 0, height > 0, rowStride >= width else { return }
+        let byteLen = Int(rowStride) * Int(height)
+        let tiles = decoder.decode(
+            yPixels: yBase.assumingMemoryBound(to: UInt8.self),
+            length: byteLen,
+            width: width,
+            height: height,
+            rowStride: rowStride
+        )
         do {
-            try VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:]).perform([request])
-            for result in request.results ?? [] {
-                guard let descriptor = result.barcodeDescriptor as? CIQRCodeDescriptor,
-                      let bytes = QRBytes.decode(descriptor.errorCorrectedPayload, version: descriptor.symbolVersion) else { continue }
-                let (text, url) = try receiver.ingest(bytes)
+            for tile in tiles {
+                let (text, url) = try receiver.ingest(tile.payload)
                 update(text)
                 if url != nil {
                     enabled = false

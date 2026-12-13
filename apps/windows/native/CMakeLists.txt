@@ -14,7 +14,7 @@ set(AIRFERRY_ZXING_CORE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../core/zxing-decod
 include("${AIRFERRY_ZXING_CORE_DIR}/zxing-source.cmake")
 airferry_add_zxing()
 add_library(airferry_zxing SHARED
-    zxing_capi.cpp
+    "${AIRFERRY_ZXING_CORE_DIR}/zxing_capi.cpp"
     dxgi_capture.cpp
     "${AIRFERRY_ZXING_CORE_DIR}/airferry_zxing_core.cpp"
 )

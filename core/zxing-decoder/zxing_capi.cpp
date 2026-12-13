@@ -11,6 +11,12 @@
 #define AIRFERRY_ZXING_EXPORT __attribute__((visibility("default")))
 #endif
 
+namespace {
+// Remember the most recent detected AF-Grid side length on this decoder thread so
+// tracked 6+ tile decodes can skip guessing candidate dimensions.
+thread_local int last_grid_side = 0;
+}  // namespace
+
 extern "C" {
 
 AIRFERRY_ZXING_EXPORT uint32_t airferry_zxing_abi_version()
@@ -48,7 +54,9 @@ AIRFERRY_ZXING_EXPORT int airferry_zxing_decode_multi_y(
                 pixels, pixel_len, width, height, row_stride)
             : AirFerryZxing::DecodeMultiRegions(
                 pixels, pixel_len, width, height, row_stride,
-                hints, hint_count, margin_fraction);
+                hints, hint_count, margin_fraction,
+                hint_count >= 6 ? last_grid_side : 0);
+        last_grid_side = decoded.empty() ? 0 : decoded.front().grid_side;
         const std::vector<uint8_t> packed = AirFerryZxing::PackMultiResults(decoded);
         if (packed.empty()) {
             return 0;

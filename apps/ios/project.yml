@@ -26,7 +26,7 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         SWIFT_OBJC_BRIDGING_HEADER: Native/AirFerry.h
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(PROJECT_DIR)/Native/$(PLATFORM_NAME)']
-        OTHER_LDFLAGS: ['$(inherited)', '-ltransfer_engine', '-liconv', '-lz', '-lbz2', '-lc++']
+        OTHER_LDFLAGS: ['$(inherited)', '-ltransfer_engine', '-lairferry_zxing', '-liconv', '-lz', '-lbz2', '-lc++']
         TARGETED_DEVICE_FAMILY: '1,2'
         SUPPORTS_MACCATALYST: NO
     preBuildScripts:
