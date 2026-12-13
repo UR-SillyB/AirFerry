@@ -106,7 +106,13 @@ __attribute__((used)) void airferry_wasm_free(void* ptr)
 
 __attribute__((used)) uint32_t airferry_wasm_abi_version()
 {
-    return 1;
+    return 2;
+}
+
+__attribute__((used)) int32_t airferry_wasm_track(
+    int32_t* state, size_t words, int32_t op, int32_t count)
+{
+    return AirFerryZxing::TrackTiles(state, words, op, count);
 }
 
 }  // extern "C"

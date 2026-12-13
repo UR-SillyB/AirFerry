@@ -8,13 +8,21 @@
 
 namespace AirFerryZxing {
 
-inline constexpr size_t MaxTrackedCodes = 4;
+inline constexpr size_t MaxTrackedCodes = 16;
+
+// FAST ABI 2. Callers own a zeroed array of TrackingWords int32 values:
+// [count, healthy, misses, partial, shrink, frame, 16 current + 16 input boxes].
+// op 0 = next plan (returns 1 for full), 1/2 = ROI/full result,
+// 3 = rebase hints. Updates return the slot count. Invalid input returns -1.
+inline constexpr size_t TrackingWords = 6 + 8 * MaxTrackedCodes;
+int TrackTiles(int32_t* state, size_t words, int32_t op, int32_t count) noexcept;
 
 using Bbox = std::array<int32_t, 4>;
 
 struct DecodeResult {
     std::vector<uint8_t> payload;
     Bbox bbox;
+    int grid_side = 0; // Worker-local AF-Grid hint only, never serialized.
 };
 
 bool ValidLuminanceGeometry(
@@ -56,7 +64,8 @@ std::vector<DecodeResult> DecodeMultiRegions(
     int32_t row_stride,
     const int32_t* hints,
     size_t hint_count,
-    float margin_fraction);
+    float margin_fraction,
+    int grid_side = 0);
 
 // Wire layout shared by JNI and the Windows C ABI:
 // [u32 count LE][u32 payload_len LE][payload][4*s32 bbox LE]...

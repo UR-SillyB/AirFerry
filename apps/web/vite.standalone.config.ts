@@ -13,6 +13,10 @@ export default defineConfig({
     // differs (scripts/wasm-fingerprint.ts for the threat-model caveat).
     __WASM_TRANSFER_ENGINE_SHA256__: JSON.stringify(transferEngineSha256()),
   },
+  // The single-file sender must not carry the receiver's public/ assets
+  // (airferry_zxing.*, SOURCE.sha256, favicon-receiver.png) — build-standalone.cjs
+  // folds everything it needs into one index.html.
+  publicDir: false,
   build: {
     outDir: "dist-standalone",
     lib: {

@@ -14,11 +14,26 @@ use crate::receiver::ReceiverSession;
 use af2::{plan_chunks as af2_plan_chunks, Af2Sender, PreencodedChunk, SenderConfig, SenderError};
 use wasm_bindgen::prelude::*;
 
-const MAX_UI_QR_COUNT: usize = 4;
-const MAX_SCRATCH_TILES: usize = 4;
-const MAX_QR_SIDE_MODULES: usize = 177;
-const QR_SCRATCH_BYTES: usize =
-    4 + (MAX_SCRATCH_TILES * (4 + MAX_QR_SIDE_MODULES * MAX_QR_SIDE_MODULES));
+use crate::sender_host::{MAX_UI_QR_COUNT, QR_BATCH_MAX_BYTES as QR_SCRATCH_BYTES};
+use qr_protocol::CodeMode;
+
+/// Pure planning. The Web sender only calls this before file hashing.
+#[wasm_bindgen]
+pub fn raw_pass_codes(bytes: f64, manifest_len: usize, symbol_size: usize, chunk_raw_size: u32,
+                      redundancy_pct: u8, first: usize) -> f64 {
+    SenderConfig { symbol_size, chunk_raw_size, redundancy_pct }
+        .raw_pass_codes(bytes as u64, manifest_len, first)
+        .map_or(0.0, |n| n as f64)
+}
+
+/// Adaptive chunk size aligned to transfer size (`1..=8 MiB`).
+#[wasm_bindgen]
+pub fn recommended_chunk_raw_size(total_raw_size: f64) -> u32 {
+    if !total_raw_size.is_finite() || total_raw_size <= 0.0 {
+        return af2::root::recommended_chunk_raw_size(0);
+    }
+    af2::root::recommended_chunk_raw_size(total_raw_size as u64)
+}
 
 #[wasm_bindgen]
 pub struct Blake3Wasm {
@@ -44,6 +59,12 @@ impl Blake3Wasm {
     /// (~1 KiB), never the whole input (§9.3 single-pass preprocessing).
     pub fn update(&mut self, bytes: &[u8]) {
         self.inner.update(bytes);
+    }
+
+    /// Update independent entry and chunk hashers with one JS → WASM copy.
+    pub fn update_pair(&mut self, entry: &mut Blake3Wasm, bytes: &[u8]) {
+        self.inner.update(bytes);
+        entry.inner.update(bytes);
     }
 
     pub fn digest(&self) -> Vec<u8> {
@@ -141,12 +162,7 @@ impl SenderBuilderWasm {
     /// Cache-hit entry geometry. Content hashes are deliberately absent in
     /// the metadata-only probe; the cached Manifest supplies them, while
     /// [`Self::build_streamed_cached`] still binds kind/path/size exactly.
-    pub fn add_cached_meta(
-        &mut self,
-        kind: u8,
-        path: &str,
-        size: f64,
-    ) -> Result<(), JsValue> {
+    pub fn add_cached_meta(&mut self, kind: u8, path: &str, size: f64) -> Result<(), JsValue> {
         self.cached_metas
             .push((kind, path.to_string(), checked_entry_size(size)?));
         Ok(())
@@ -154,8 +170,7 @@ impl SenderBuilderWasm {
 
     /// One BLAKE3-256 per canonical chunk, position-indexed (streamed build).
     pub fn add_chunk_hash(&mut self, chunk_hash: &[u8]) -> Result<(), JsValue> {
-        self.chunk_hashes
-            .push(hash32(chunk_hash, "chunk hash")?);
+        self.chunk_hashes.push(hash32(chunk_hash, "chunk hash")?);
         Ok(())
     }
 
@@ -305,6 +320,7 @@ impl SenderBuilderWasm {
 #[wasm_bindgen]
 pub struct SenderSessionWasm {
     inner: Af2Sender,
+    code_mode: CodeMode,
     qr_scratch: Vec<u8>,
     frames_emitted: u64,
     bytes_emitted: u64,
@@ -313,14 +329,21 @@ pub struct SenderSessionWasm {
 
 #[wasm_bindgen]
 impl SenderSessionWasm {
-    fn from_inner(inner: Af2Sender) -> Self {
+    fn from_inner(mut inner: Af2Sender) -> Self {
+        inner.enable_inline_fec();
         Self {
             inner,
+            code_mode: CodeMode::Qr,
             qr_scratch: vec![0; QR_SCRATCH_BYTES],
             frames_emitted: 0,
             bytes_emitted: 0,
             start_time_ms: js_sys::Date::now(),
         }
+    }
+
+    /// Select optical code mode: `0` = Standard QR (default), `1` = High-Speed AF-Grid.
+    pub fn set_code_mode(&mut self, mode: u8) {
+        self.code_mode = CodeMode::from_host(mode);
     }
 
     pub fn transfer_id_hex(&self) -> String {
@@ -339,15 +362,46 @@ impl SenderSessionWasm {
         hex_lower(self.inner.manifest_bytes())
     }
 
+    // Hot-path counters for worker playback. Do not format JSON or compute
+    // a wall-clock rate on the producer: only the UI knows when frames paint.
+    // f64 preserves exact integer byte offsets throughout AF2's 4 TiB range.
+    pub fn frames_emitted(&self) -> f64 {
+        self.frames_emitted as f64
+    }
+
+    pub fn bytes_emitted(&self) -> f64 {
+        self.bytes_emitted as f64
+    }
+
+    pub fn first_pass_position(&self) -> f64 {
+        self.inner.first_pass_position() as f64
+    }
+
     pub fn stats_json(&self) -> String {
         let now = js_sys::Date::now();
         let elapsed_ms = (now - self.start_time_ms).max(1.0);
         let fps = (self.frames_emitted as f64) / (elapsed_ms / 1000.0);
         let throughput_bps = (self.bytes_emitted as f64) / (elapsed_ms / 1000.0);
         format!(
-            r#"{{"frames":{},"fps":{:.1},"throughput_bps":{:.0},"bytes":{},"elapsed_ms":{:.0}}}"#,
-            self.frames_emitted, fps, throughput_bps, self.bytes_emitted, elapsed_ms
+            r#"{{"frames":{},"fps":{:.1},"throughput_bps":{:.0},"bytes":{},"elapsed_ms":{:.0},"first_pass_bytes":{},"epoch":{},"chunk_index":{}}}"#,
+            self.frames_emitted,
+            fps,
+            throughput_bps,
+            self.bytes_emitted,
+            elapsed_ms,
+            self.inner.first_pass_position(),
+            self.inner.epoch(),
+            self.inner
+                .current_chunk_index()
+                .map_or(-1, |index| index as i32)
         )
+    }
+
+    /// Start a new streamed playback at a zero-based canonical chunk index.
+    pub fn set_start_chunk(&mut self, index: u32) -> Result<(), JsValue> {
+        self.inner
+            .set_start_chunk(index)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub fn next_qr_scratch(&mut self, count: u32) -> Result<u32, JsValue> {
@@ -381,21 +435,13 @@ impl SenderSessionWasm {
             };
             self.frames_emitted = self.frames_emitted.saturating_add(1);
             self.bytes_emitted = self.bytes_emitted.saturating_add(frame_bytes.len() as u64);
-            let matrix = qr_protocol::qr_render::encode(&frame_bytes)
-                .map_err(|e| JsValue::from_str(&format!("qr encode failed: {e:?}")))?;
-            let need = 4 + matrix.modules.len();
-            if pos + need > self.qr_scratch.len() {
+            if pos + 4 > self.qr_scratch.len() {
                 return Err(JsValue::from_str("internal QR scratch buffer overflow"));
             }
-            self.qr_scratch[pos..pos + 4].copy_from_slice(&(matrix.size as u32).to_le_bytes());
-            pos += 4;
-            for (dst, &dark) in self.qr_scratch[pos..pos + matrix.modules.len()]
-                .iter_mut()
-                .zip(matrix.modules.iter())
-            {
-                *dst = dark as u8;
-            }
-            pos += matrix.modules.len();
+            let size = self.code_mode.encode_into(&frame_bytes, &mut self.qr_scratch[pos + 4..])
+                .map_err(|e| JsValue::from_str(&format!("optical encode failed: {e:?}")))?;
+            self.qr_scratch[pos..pos + 4].copy_from_slice(&(size as u32).to_le_bytes());
+            pos += 4 + size * size;
             produced += 1;
         }
         self.qr_scratch[..4].copy_from_slice(&produced.to_le_bytes());
@@ -457,6 +503,10 @@ impl SenderSessionWasm {
             .unwrap_or(-1)
     }
 
+    pub fn next_chunk_index(&self) -> u32 {
+        self.inner.next_chunk_index()
+    }
+
     /// 1-based broadcast epoch. Paired with `current_chunk_index` this
     /// uniquely identifies the active window (a single-chunk transfer keeps
     /// the same chunk index across every epoch wrap).
@@ -469,6 +519,54 @@ impl SenderSessionWasm {
     pub fn is_staged(&self, index: u32) -> bool {
         self.inner.is_staged(index)
     }
+}
+
+struct WorkerScratch(js_sys::Function);
+
+impl WorkerScratch {
+    fn exchange(&self, offset: u64, bytes: &js_sys::Uint8Array, write: bool) -> bool {
+        self.0
+            .call3(
+                &JsValue::NULL,
+                &JsValue::from_f64(offset as f64),
+                bytes,
+                &JsValue::from_bool(write),
+            )
+            .ok()
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    }
+}
+
+impl af2::receiver::SymbolScratch for WorkerScratch {
+    fn read_at(&mut self, offset: u64, data: &mut [u8]) -> bool {
+        let buf = js_sys::Uint8Array::new_with_length(data.len() as u32);
+        if !self.exchange(offset, &buf, false) || buf.length() as usize != data.len() {
+            return false;
+        }
+        buf.copy_to(data);
+        true
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> bool {
+        self.exchange(offset, &js_sys::Uint8Array::from(data), true)
+    }
+}
+
+impl af2::receiver::EquationStore for WorkerScratch {
+    // Empty transfers are control operations, never data.
+    fn sync(&mut self) -> bool {
+        self.exchange(1, &js_sys::Uint8Array::new_with_length(0), true)
+    }
+    fn reset(&mut self) -> bool {
+        self.exchange(0, &js_sys::Uint8Array::new_with_length(0), true)
+    }
+}
+
+#[wasm_bindgen]
+pub fn cache_budget(remaining: f64, free: f64) -> Vec<u32> {
+    let plan = crate::receiver::cache_plan(remaining as u64, free as u64);
+    vec![plan.journal as u32, plan.scratch as u32]
 }
 
 #[wasm_bindgen]
@@ -491,6 +589,37 @@ impl ReceiverSessionWasm {
         }
     }
 
+    /// Synchronous OPFS I/O on the receiver worker. No direct WASM memory
+    /// views cross the callback and a failed exchange is just a cache miss.
+    pub fn set_symbol_scratch(&mut self, exchange: js_sys::Function) {
+        self.inner
+            .set_symbol_scratch(Box::new(WorkerScratch(exchange)));
+    }
+
+    pub fn set_capped_scratch(&mut self, exchange: js_sys::Function, cap: u32) {
+        self.inner.set_scratch_budget(Box::new(WorkerScratch(exchange)), u64::from(cap));
+    }
+
+    pub fn set_equation_store(&mut self, exchange: js_sys::Function, cap: u32) -> bool {
+        self.inner.set_equation_store(Box::new(WorkerScratch(exchange)), u64::from(cap))
+    }
+
+    pub fn detach_storage(&mut self) {
+        self.inner.detach_storage();
+    }
+
+    pub fn flush_equations(&mut self) {
+        self.inner.flush_equations();
+    }
+
+    pub fn discard_equations(&mut self) -> bool {
+        self.inner.discard_equations()
+    }
+
+    pub fn progress_json(&self) -> String {
+        crate::progress::progress_json(&self.inner.progress())
+    }
+
     /// Ingest a frame. Returns the unified packed `u64` ingest status word as
     /// a JavaScript `BigInt` (SPEC §16, identical to JNI and C-ABI layout).
     pub fn ingest(&mut self, frame_bytes: &[u8]) -> u64 {
@@ -500,6 +629,13 @@ impl ReceiverSessionWasm {
     /// True once all chunks of the transfer have been verified and staged.
     pub fn is_complete(&self) -> bool {
         self.inner.is_complete()
+    }
+
+    /// Packed for one allocation-free UI sample: low 32 bits are useful
+    /// symbols, high 32 bits are the signed first missing index (-1 if none).
+    pub fn live_progress(&self) -> u64 {
+        let p = self.inner.progress();
+        ((p.first_missing_chunk as u64) << 32) | u64::from(p.useful_symbols)
     }
 
     /// Index of the chunk completed by the most recent ChunkReady frame, or
@@ -515,6 +651,11 @@ impl ReceiverSessionWasm {
     /// Bytes of a completed chunk currently in memory (or empty if evicted).
     pub fn assemble_chunk(&mut self, index: u32) -> Vec<u8> {
         self.inner.assemble_chunk(index).unwrap_or_default()
+    }
+
+    /// Remove and return a completed chunk in one call (avoids a duplicate clone).
+    pub fn take_chunk(&mut self, index: u32) -> Vec<u8> {
+        self.inner.take_chunk(index).unwrap_or_default()
     }
 
     /// Release chunk memory once persisted to host storage (OPFS / IndexedDB).
@@ -584,7 +725,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     if s.len() > max_hex_len {
         return Err(format!("manifest hex exceeds {} characters", max_hex_len));
     }
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("odd hex length".into());
     }
     let mut out = Vec::with_capacity(s.len() / 2);

@@ -11,6 +11,8 @@ package com.airferry.app.scan
  * side of the JNI boundary.
  */
 object ZxingDecoder {
+    external fun track(state: IntArray, operation: Int, count: Int): Int
+
     init {
         System.loadLibrary("airferry_zxing")
     }
@@ -101,41 +103,37 @@ object ZxingDecoder {
      * [decodeMultiYTracked] into individual {payload, bbox} pairs. Each record
      * is `[u32 len_LE][len bytes][4×s32 bbox]`. Returns empty for null/short input.
      */
-    fun parseMulti(buf: ByteArray?): List<MultiResult> {
+    fun parseMulti(buf: ByteArray?): List<MultiResult> = PackedCodes.parse(buf)
+}
+
+// Keep the JNI wire reader independent of library loading so local JVM tests
+// exercise the same byte conversions as the camera workers.
+internal object PackedCodes {
+    fun parse(buf: ByteArray?): List<ZxingDecoder.MultiResult> {
         if (buf == null || buf.size < 4) return emptyList()
-        val count = u32le(buf, 0)
-        // u32le yields a signed Int: a native-compromised 0xFFFFFFFF reads as
-        // -1 and would make ArrayList(negative) throw. Clamp to 0..64.
-        val out = ArrayList<MultiResult>(count.coerceIn(0, 64))
+        val count = intLE(buf, 0)
+        if (count !in 1..16) return emptyList()
+        val out = ArrayList<ZxingDecoder.MultiResult>(count)
         var pos = 4
-        var i = 0
-        while (i < count && pos + 4 <= buf.size) {
-            val len = u32le(buf, pos)
+        repeat(count) {
+            if (buf.size - pos < 20) return out
+            val len = intLE(buf, pos)
             pos += 4
-            if (len <= 0 || pos + len > buf.size) break
+            if (len <= 0 || len > buf.size - pos - 16) return out
             val payload = buf.copyOfRange(pos, pos + len)
             pos += len
-            if (pos + 16 > buf.size) break  // need 4×s32 bbox
-            val bbox = intArrayOf(
-                s32le(buf, pos), s32le(buf, pos + 4),
-                s32le(buf, pos + 8), s32le(buf, pos + 12),
-            )
+            val bbox = IntArray(4) { intLE(buf, pos + it * 4) }
             pos += 16
-            out.add(MultiResult(payload, bbox))
-            i++
+            out.add(ZxingDecoder.MultiResult(payload, bbox))
         }
         return out
     }
 
-    private fun s32le(b: ByteArray, o: Int): Int =
-        (b[o].toInt()) or
-            (b[o + 1].toInt() shl 8) or
-            (b[o + 2].toInt() shl 16) or
-            (b[o + 3].toInt() shl 24)
-
-    private fun u32le(b: ByteArray, o: Int): Int =
+    // Only bit 31 carries the sign. Sign-extending the low byte turns
+    // x=960 (C0 03 00 00) into -64, invalidating the next frame's crop.
+    private fun intLE(b: ByteArray, o: Int): Int =
         (b[o].toInt() and 0xFF) or
             ((b[o + 1].toInt() and 0xFF) shl 8) or
             ((b[o + 2].toInt() and 0xFF) shl 16) or
-            ((b[o + 3].toInt() and 0xFF) shl 24)
+            (b[o + 3].toInt() shl 24)
 }

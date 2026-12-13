@@ -52,6 +52,8 @@
                 <Grid>
                     <!-- Live camera preview (updated via WriteableBitmap in code-behind). -->
                     <Image x:Name="PreviewImage" Stretch="Uniform" />
+                    <!-- Tracked tile bounding boxes overlaid over the camera/screen preview. -->
+                    <Canvas x:Name="TileOverlayCanvas" IsHitTestVisible="False" />
                     <!-- Circular progress ring overlaid in the center. -->
                     <Canvas x:Name="ProgressCanvas"
                             Width="180" Height="180"

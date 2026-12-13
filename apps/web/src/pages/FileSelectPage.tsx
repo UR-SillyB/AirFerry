@@ -22,12 +22,17 @@ import {
 } from "@/components/icons"
 import { normalizeDraftFilename } from "@/storage/textDrafts"
 import { senderPathForFile, uniqueSenderPath } from "@/lib/sender-path"
-import { MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB, LARGE_TRANSFER_BYTES, type PendingItem } from "@/types"
+import {
+  MAX_ORIGINAL_BYTES, LARGE_TRANSFER_BYTES, recommendedChunkBytes, sendLimitBytes, validPlaybackStart,
+  type PendingItem, type PlaybackStart, type ReceiverTarget, type TransferConfig
+} from "@/types"
 
 interface Props {
+  worker: Worker | null
   items: PendingItem[]
   onItemsChange: (items: PendingItem[]) => void
-  onPlay: () => void
+  onPlay: (start?: PlaybackStart) => void
+  config: TransferConfig
   /** Non-null while the parent is preparing files / initializing the encoder. */
   busyLabel: string | null
 }
@@ -171,7 +176,7 @@ function isFileDrag(dataTransfer: DataTransfer | null): boolean {
   return Array.from(dataTransfer.types).includes("Files")
 }
 
-export function FileSelectPage({ items, onItemsChange, onPlay, busyLabel }: Props) {
+export function FileSelectPage({ worker, items, onItemsChange, onPlay, busyLabel, config }: Props) {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const folderInputRef = useRef<HTMLInputElement | null>(null)
   const dragDepthRef = useRef(0)
@@ -186,6 +191,7 @@ export function FileSelectPage({ items, onItemsChange, onPlay, busyLabel }: Prop
   const [listCollapsed, setListCollapsed] = useState(true)
   /** Large/hard-cap transfer dialog mode (null = hidden). */
   const [oversizeConfirm, setOversizeConfirm] = useState<"soft" | "hard" | null>(null)
+  const [firstChunkInput, setFirstChunkInput] = useState("1")
 
   useEffect(() => {
     mountedRef.current = true
@@ -436,15 +442,22 @@ export function FileSelectPage({ items, onItemsChange, onPlay, busyLabel }: Prop
           : "播放")
   /** Total original bytes of the selected items (pre-compression). */
   const selectedBytes = totalSize(items)
-  /**
-   * Preparation is fully streamed (one chunk in memory at a time), but the
-   * hard limit follows the smallest bundled receiver budget (Web: 8 GiB).
-   * Larger-than-LARGE_TRANSFER_BYTES sends still work — they just take a long
-   * time, so confirm before committing the user to the duration.
-   */
+  const selectedChunkBytes = recommendedChunkBytes(selectedBytes)
+  const selectedChunks = selectedBytes > 0 ? Math.ceil(selectedBytes / selectedChunkBytes) : 0
+  const parsedFirstChunk = Number(firstChunkInput)
+  const startChunkValid =
+    selectedChunks <= 1 ||
+    (Number.isInteger(parsedFirstChunk) && parsedFirstChunk >= 1 && parsedFirstChunk <= selectedChunks)
+
+  useEffect(() => {
+    setFirstChunkInput("1")
+  }, [selectedChunks])
+
+  // Universal playback stays at 8 GiB. Larger files require an explicit
+  // native target in the per-transfer dialog before preparation.
   const handleSendClick = useCallback(() => {
     const total = totalSize(itemsRef.current)
-    if (total > MAX_ORIGINAL_BYTES) {
+    if (total > sendLimitBytes("windows")) {
       setOversizeConfirm("hard")
       return
     }
@@ -452,8 +465,11 @@ export function FileSelectPage({ items, onItemsChange, onPlay, busyLabel }: Prop
       setOversizeConfirm("soft")
       return
     }
-    onPlay()
-  }, [onPlay])
+    const firstChunk = selectedChunks > 1 && Number.isInteger(parsedFirstChunk) && parsedFirstChunk >= 1
+      ? parsedFirstChunk - 1
+      : 0
+    onPlay(firstChunk > 0 ? { target: "universal", firstChunk } : undefined)
+  }, [onPlay, selectedChunks, parsedFirstChunk])
 
   return (
     <div className="page">
@@ -595,10 +611,27 @@ export function FileSelectPage({ items, onItemsChange, onPlay, busyLabel }: Prop
         </>
       )}
 
+      {selectedChunks > 1 && selectedBytes <= LARGE_TRANSFER_BYTES && (
+        <div className="field" style={{ marginTop: "0.75rem" }}>
+          <label htmlFor="select-first-chunk">
+            起始分块（1–{selectedChunks}）
+          </label>
+          <input
+            type="number"
+            id="select-first-chunk"
+            min={1}
+            max={selectedChunks}
+            step={1}
+            value={firstChunkInput}
+            onChange={(e) => setFirstChunkInput(e.target.value)}
+          />
+        </div>
+      )}
+
       <button
         type="button"
         className="btn primary page-cta"
-        disabled={!canSend}
+        disabled={!canSend || !startChunkValid}
         onClick={handleSendClick}
       >
         {sendLabel}
@@ -610,13 +643,18 @@ export function FileSelectPage({ items, onItemsChange, onPlay, busyLabel }: Prop
 
       {oversizeConfirm && (
         <OversizeConfirmModal
+          key={selectedBytes}
+          worker={worker}
           mode={oversizeConfirm}
-          totalMiB={selectedBytes / (1024 * 1024)}
-          limitMiB={MAX_ORIGINAL_MIB}
+          totalBytes={selectedBytes}
+          entryBytes={items.reduce((n, item) => n + 60 + utf8Bytes(
+            item.kind === "file" ? item.path || item.file.webkitRelativePath || item.file.name : item.name
+          ), 0)}
+          config={config}
           onCancel={() => setOversizeConfirm(null)}
-          onConfirm={() => {
+          onConfirm={(start) => {
             setOversizeConfirm(null)
-            onPlay()
+            onPlay(start)
           }}
         />
       )}
@@ -687,7 +725,7 @@ function AddTextModal({
           style={{ display: "block", marginTop: 12, marginBottom: 6 }}
           htmlFor="text-item-name"
         >
-          保存为文件名（收端展示/落盘名）
+          文件名
         </label>
         <div className="text-draft-filename-field">
           <input
@@ -726,18 +764,42 @@ function AddTextModal({
 }
 
 function OversizeConfirmModal({
-  mode,
-  totalMiB,
-  limitMiB,
-  onCancel,
-  onConfirm,
+  worker, mode, totalBytes, entryBytes, config, onCancel, onConfirm
 }: {
+  worker: Worker | null
   mode: "soft" | "hard"
-  totalMiB: number
-  limitMiB: number
+  totalBytes: number
+  entryBytes: number
+  config: TransferConfig
   onCancel: () => void
-  onConfirm: () => void
+  onConfirm: (start: PlaybackStart) => void
 }) {
+  const [target, setTarget] = useState<ReceiverTarget>("universal")
+  const [number, setNumber] = useState("1")
+  const chunkBytes = recommendedChunkBytes(totalBytes)
+  const chunks = Math.ceil(totalBytes / chunkBytes)
+  const [protection, setProtection] = useState(0)
+  const redundancyPct = protection || config.redundancyPct
+  const start = { target, firstChunk: Number(number) - 1, redundancyPct }
+  const valid = validPlaybackStart(totalBytes, start, chunkBytes)
+  const size = (totalBytes / 1024 ** 3).toFixed(2)
+  const fps = config.fps || 60
+  const [codes, setCodes] = useState<number | null>(null)
+  const { firstChunk } = start
+  const { symbolSize, multiQr } = config
+  useEffect(() => {
+    if (!worker || mode === "hard" || !Number.isInteger(firstChunk) || firstChunk < 0 || firstChunk >= chunks) {
+      setCodes(0)
+      return
+    }
+    setCodes(null)
+    const { port1, port2 } = new MessageChannel()
+    port1.onmessage = e => setCodes(e.data)
+    worker.postMessage({ type: "passEstimate", port: port2, totalBytes, entryBytes, symbolSize, redundancyPct, firstChunk, chunkRawSize: chunkBytes }, [port2])
+    return () => port1.close()
+  }, [worker, mode, totalBytes, entryBytes, symbolSize, redundancyPct, firstChunk, chunks, chunkBytes])
+  const hours = (codes || 0) / (3600 * fps * multiQr)
+  const duration = hours >= 1 ? `${hours.toFixed(1)} 小时` : `${Math.ceil(hours * 60)} 分钟`
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onCancel()
@@ -749,36 +811,60 @@ function OversizeConfirmModal({
   return (
     <div className="modal-backdrop" role="presentation" onClick={onCancel}>
       <div
-        className="modal-card"
+        className="modal-card modal-transfer"
         role="alertdialog"
         aria-labelledby="oversize-title"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 id="oversize-title" className="modal-save-title">
-          {mode === "hard" ? "内容超过跨端接收预算" : "大文件传输确认"}
+          {mode === "hard" ? "超过接收端容量上限" : "大文件传输"}
         </h3>
-        <p className="hint" style={{ marginTop: 8 }}>
-          {mode === "hard" ? (
-            <>
-              所选内容约 <strong>{totalMiB.toFixed(1)} MiB</strong>，超过跨端最低宿主接收预算
-              <strong> {limitMiB} MiB（8 GiB）</strong>，当前网页发送端不支持发送。
-              此限制用于兼容各端接收能力，并非 AF2 线格式上限。
-            </>
-          ) : (
-            <>
-              所选内容约 <strong>{totalMiB.toFixed(1)} MiB</strong>。发送流程已完全流式化
-              （内存占用与文件大小无关），但在典型光学吞吐（~0.5–2 MB/s）下预计需要
-              <strong> 较长时间</strong>（可能数十分钟到数小时）。
-            </>
-          )}
-        </p>
+        {mode === "hard" ? (
+          <p className="hint">已选 {size} GiB，超过 Windows 接收端的 128 GiB 上限。请分批选择文件，或先拆分单个大文件。</p>
+        ) : (
+          <>
+            <p className="hint">
+              {size} GiB，共 {chunks} 块。按每秒 {fps} 帧、每屏 {config.multiQr} 码估算，
+              {codes === null ? "正在估算首轮时间…" : codes > 0
+                ? <>未压缩首轮约需 <strong>{duration}</strong>，包含控制帧和分组补发。</>
+                : "暂时无法估算首轮时间。"}实际用时受压缩率、帧率和漏扫影响。
+            </p>
+            {totalBytes > MAX_ORIGINAL_BYTES && (
+              <div className="field">
+                <label htmlFor="receiver-target">本次接收设备</label>
+                <select id="receiver-target" value={target} onChange={e => setTarget(e.target.value as ReceiverTarget)}>
+                  <option value="universal" disabled>超过网页接收上限，请选择原生端</option>
+                  {totalBytes <= sendLimitBytes("android") && <option value="android">Android 应用（最多 16 GiB）</option>}
+                  <option value="windows">Windows 应用（最多 128 GiB）</option>
+                </select>
+                <p className="hint">网页接收端仅支持 8 GiB。请确认接收设备有足够空间保存临时分块和最终文件。</p>
+              </div>
+            )}
+            <div className="field">
+              <label htmlFor="first-chunk">从第几块开始播放（1–{chunks}）</label>
+              <input type="number" id="first-chunk" min={1} max={chunks} step={1}
+                value={number} onChange={e => setNumber(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="pass-protection">本次传输冗余</label>
+              <select id="pass-protection" value={protection} onChange={e => setProtection(Number(e.target.value))}>
+                <option value={0}>沿用设置（{config.redundancyPct}%）</option>
+                <option value={5}>极速（5% 冗余）</option>
+                <option value={15}>15% 冗余</option>
+                <option value={25}>25% 冗余</option>
+                <option value={40}>40% 冗余</option>
+              </select>
+            </div>
+          </>
+        )}
         <div className="modal-actions-row">
-          <button type="button" className="btn primary" onClick={onCancel}>
+          <button type="button" className="btn secondary" onClick={onCancel}>
             {mode === "hard" ? "知道了" : "取消"}
           </button>
           {mode === "soft" && (
-            <button type="button" className="btn" onClick={onConfirm}>
-              继续传输
+            <button type="button" className="btn primary" disabled={!valid} onClick={() => onConfirm(start)}>
+              开始传输
             </button>
           )}
         </div>

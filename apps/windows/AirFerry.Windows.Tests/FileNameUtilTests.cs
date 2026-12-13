@@ -1,3 +1,4 @@
+using System.Reflection;
 using AirFerry.Windows.Bundle;
 using Xunit;
 
@@ -249,5 +250,45 @@ public class FileNameUtilTests
         Assert.Null(FileNameUtil.DecodeUtf8Strict(big));
         Assert.False(FileNameUtil.FitsTextUi(big.LongLength));
         Assert.True(FileNameUtil.FitsTextUi(FileNameUtil.MaxTextUiBytes));
+    }
+
+    [Fact]
+    public void PathOccupied_LongPath_RethrowsPathTooLong_InsteadOfTreatingItAsOccupied()
+    {
+        // P2-2 regression: PathOccupied's catch-all used to swallow
+        // PathTooLongException as "occupied", so UniqueTarget's "(N)" suffix
+        // loop spun 10,000 times (every candidate equally too long) and
+        // reported the misleading "目标目录同名文件过多" instead of failing
+        // immediately with the real cause. File.GetAttributes raises
+        // PathTooLongException for over-long paths on every platform (the
+        // test host has no longPathAware manifest on Windows; Unix maps
+        // ENAMETOOLONG), and the helper must propagate it, not mask it.
+        // Probed via reflection so the assertion does not depend on the
+        // (platform-specific) path-length behaviour of Path.GetFullPath /
+        // IsWithin along the UniqueTarget route.
+        MethodInfo probe = typeof(FileNameUtil).GetMethod(
+            "PathOccupied", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        string sandbox = Path.Combine(Path.GetTempPath(), "AirFerry.FileNameUtilTests",
+            Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sandbox);
+        try
+        {
+            // Sanity: the private helper is reachable and a plain absent path
+            // still reads as free.
+            Assert.False((bool)probe.Invoke(null, [Path.Combine(sandbox, "absent.txt")])!);
+
+            // 5000 chars per component exceeds NAME_MAX (255) on Unix and
+            // PATH_MAX everywhere; the path need not exist — the length check
+            // happens before name resolution.
+            string overLong = Path.Combine(Path.GetTempPath(), new string('a', 5000), "x.txt");
+            TargetInvocationException wrapped = Assert.Throws<TargetInvocationException>(
+                () => probe.Invoke(null, [overLong]));
+            Assert.IsType<PathTooLongException>(wrapped.InnerException);
+        }
+        finally
+        {
+            Directory.Delete(sandbox, recursive: true);
+        }
     }
 }

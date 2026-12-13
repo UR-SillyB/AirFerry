@@ -1,6 +1,6 @@
 # 前端与网页端构建说明 (Web & Extension Targets Build)
 
-> 浏览器扩展、Web 发送端、Web 接收端与单文件版统一收敛于 `apps/web`：单一 `package.json`、单一事实源，零跨目录别名。本文覆盖这 7 个目标的完整构建链路；Android 见 [build-android.md](build-android.md)，Windows 见 [build-windows.md](build-windows.md)。
+> 浏览器扩展、Web 发送端、Web 接收端与两个单文件版统一收敛于 `apps/web`：单一 `package.json`、单一事实源，零跨目录别名。本文覆盖这 8 个目标（4 扩展 + 网页发送/接收 + 发送/接收单文件版）的完整构建链路；Android 见 [build-android.md](build-android.md)，Windows 见 [build-windows.md](build-windows.md)。
 
 ## 前置条件
 
@@ -35,7 +35,7 @@ npm run wasm
 ./scripts/build-fastzxing.sh --use-cache # 复用缓存（日常）
 ```
 
-产物 `airferry_zxing.js/.wasm` 输出到 `apps/web/src/fastzxing/`（权威位置），再由 `prepare-wasm.cjs` 拷入 `apps/web/public/` 供接收端运行时 fetch。**产物缺失即构建失败**（`emcc` 不在 PATH 时 `build-all.sh web` 会直接报错退出并提示安装 Emscripten 3.1.64+）。源码归档固定 commit 并校验 SHA-256；`--use-cache` 只读复用现有源码目录，不会让 FetchContent 删除或更新它。
+产物 `airferry_zxing.js/.wasm` 输出到 `apps/web/src/fastzxing/`（权威位置）；2.0 的接收端经 Vite import 直接打包（`@/fastzxing/...` + `?url`，hashed 进 `dist-receiver/assets/`），**不再拷入 `public/`**（prepare-wasm.cjs 只校验指纹并清理 public/ 里的历史遗留拷贝）。**产物缺失即构建失败**（`emcc` 不在 PATH 时 `build-all.sh web` 会直接报错退出并提示安装 Emscripten 3.1.64+）。源码归档固定 commit 并校验 SHA-256；`--use-cache` 只读复用现有源码目录（Android `.cxx` 缓存里的 zxing-src，通用 find 探测、不硬编码哈希路径），不会让 FetchContent 删除或更新它。
 
 ## 构建浏览器扩展（Vite）
 
@@ -53,7 +53,7 @@ npm run build:ext
 | `chrome-mv3-prod` | Chrome / Edge（MV3，Chrome 88+ / Edge 88+） |
 | `chrome-mv2-prod` | Chrome / Edge（MV2 遗留，旧版浏览器，最低 Chrome 87） |
 | `firefox-mv3-prod` | Firefox（MV3，Firefox 116+） |
-| `firefox-mv2-prod` | Firefox（MV2 遗留，Firefox 91+） |
+| `firefox-mv2-prod` | Firefox（MV2 遗留，最低 Firefox 114） |
 
 ### 单独构建某个目标
 
@@ -92,7 +92,8 @@ npm run dev:receiver   # 接收端本地开发
 npm run build          # 发送端静态站点 → dist/（index.html 单入口）
 npm run build:receiver # 接收端静态站点 → dist-receiver/（receiver.html 单入口）
 npm run build:standalone # 发送端单文件版 → dist-standalone/index.html
-npm run build:all      # 构建全部 7 个目标（4 扩展 + 3 网页）
+npm run build:receiver:standalone # 接收端单文件版 → dist-receiver-standalone/index.html
+npm run build:all      # 构建全部 8 个目标（4 扩展 + 4 网页，已包含 build:receiver:standalone）
 npm run preview        # 本地预览构建产物
 ```
 
@@ -100,7 +101,7 @@ npm run preview        # 本地预览构建产物
 
 每个 build 命令都有对应 `prebuild` 钩子（`scripts/prepare-wasm.cjs`）：
 1. 校验 `apps/web/wasm-pkg/` 的 JS + WASM 完整（缺失则报错并提示先跑 `cd apps/web && npm run wasm`）；
-2. 把 FAST ZXing 产物（`airferry_zxing.js/.wasm`）从 `apps/web/src/fastzxing/` 拷到 `public/`（缺失即失败，FAST-only）。
+2. 校验 FAST ZXing 产物指纹（`src/fastzxing/airferry_zxing.js/.wasm`，Vite import 打包，缺失即失败 FAST-only），并清理 `public/` 里的历史遗留拷贝。
 
 > 说明：压缩/解压在 Rust 核心内完成（`transfer-engine` WASM），前端不再单独携带 zstd WASM。
 
@@ -122,10 +123,15 @@ apps/web/dist-receiver/            # 接收端（airferry-receiver-web-v{VER}.zi
 ├── favicon-receiver.png
 └── assets/
     ├── receiver-*.js / *.css      # 接收端主应用（ReceivePage + worker 编排）
-    ├── qr-decode.worker-*.js      # QR 解码 worker 池
+    ├── qr-decode.worker-*.js      # QR 解码 worker 池（FAST ZXing glue 内联）
     ├── receive.worker-*.js        # 串行 ingest worker
-    ├── airferry_zxing-*.js/.wasm  # FAST ZXing 快路径（Y 平面解码，唯一后端）
+    ├── yplane.worker-*.js         # Y 平面提取 worker
+    ├── airferry_zxing-*.wasm      # FAST ZXing-C++ 解码后端（Vite hashed 产物，唯一后端）
     └── transfer_engine_bg-*.wasm
+
+apps/web/dist-receiver-standalone/ # 接收端单文件版（airferry-receiver-web-standalone-v{VER}.html）
+└── index.html                     # 自包含单文件：WASM/FAST ZXing/worker 全部内联，
+                                   # Chromium file:// 双击即用（详见下文「单文件版」）
 ```
 
 ### 部署
@@ -156,10 +162,10 @@ node scripts/serve-https.mjs dist-receiver .cert/selfsigned.crt .cert/selfsigned
 | 维度 | 浏览器扩展 | 网页端 |
 |------|-----------|--------|
 | 入口 | 点图标 → `background/index.ts` 开新标签页（`options.html`） | 直接访问网页 URL（`index.html` / `receiver.html`） |
-| 构建 | `npm run build:ext`（Vite + 扩展流水线） | `npm run build` / `build:receiver` / `build:standalone`（Vite 纯 SPA） |
+| 构建 | `npm run build:ext`（Vite + 扩展流水线） | `npm run build` / `build:receiver` / `build:standalone` / `build:receiver:standalone`（Vite 纯 SPA） |
 | 业务源码 | `apps/web/src/`（单一事实源） | `apps/web/src/`（同一份） |
 | Rust WASM | `npm run wasm` → `apps/web/wasm-pkg/`（`@airferry-wasm` alias） | 同一 `apps/web/wasm-pkg/` |
-| 部署形态 | `.crx`/`.xpi`/`.zip` 扩展包 | 纯静态网站（`dist/`、`dist-receiver/`、`dist-standalone/`） |
+| 部署形态 | `.crx`/`.xpi`/`.zip` 扩展包 | 纯静态网站（`dist/`、`dist-receiver/`、`dist-standalone/`、`dist-receiver-standalone/`） |
 | 扩展 API | `chrome.runtime.getURL` 等 | `typeof chrome` 判断后走网页 fallback（`document.baseURI`） |
 
 环境自适应由 `typeof chrome !== "undefined"` 判断：扩展走 `chrome.runtime.getURL`，网页走 `new URL(..., document.baseURI)`（子路径部署正确）。网页接收端的 receive worker 在 post `init` 前 `await` 预加载 Rust WASM 并 post `wasm-init`（worker 消息 FIFO 保证先于 assemble）。
@@ -168,12 +174,25 @@ node scripts/serve-https.mjs dist-receiver .cert/selfsigned.crt .cert/selfsigned
 
 普通 `dist/` 需要静态服务器（ES module 脚本在 `file://` 下被禁）。**单文件版**把所有资源内联进一个 `index.html`，**双击即可在 `file://` 下运行**。
 
+### 发送端单文件版
+
 ```bash
 cd apps/web
-npm run build:standalone    # 产出自包含单文件 dist-standalone/index.html（约 2MB）
+npm run build:standalone    # 产出自包含单文件 dist-standalone/index.html（约 2 MB）
 ```
 
-两阶段构建：① `vite build --config vite.standalone.config.ts`（IIFE bundle + worker 单独 ES chunk + WASM 资源）；② `node scripts/build-standalone.cjs` 后处理内联全部 JS/CSS/worker/WASM（zstd + transfer_engine）。
+两阶段构建：① `vite build --config vite.standalone.config.ts`（IIFE bundle + worker 单独 chunk + WASM 资源）；② `node scripts/build-standalone.cjs` 后处理剥离死 `data:application/wasm` 字面量并内联全部 JS/CSS/worker/WASM（transfer_engine 全文仅保留 1 份；2.0 压缩/解压全在该 WASM 内，无独立 zstd 负载）。
+
+### 接收端单文件版
+
+```bash
+cd apps/web
+npm run build:receiver:standalone   # 产出自包含单文件 dist-receiver-standalone/index.html（约 3 MB）
+```
+
+两阶段构建与发送端同构：① `vite build --config vite.receiver-standalone.config.ts`（IIFE 主包 + 3 个 classic IIFE worker）；② `node scripts/build-receiver-standalone.cjs` 剥离死 WASM data-URL 并内联全部 JS/CSS/worker 与二进制负载，且**每个二进制恰好出现一次**（`AGFzbQE` 魔数门禁 = 2）：transfer_engine WASM base64 只内联进 `__RECEIVE_WORKER_CODE__`，FAST ZXing glue 已静态打包进 QR worker、WASM 只内联进 `__QR_WORKER_CODE__`（2.0 为 FAST-only，已无 zxing_reader/wasm-zstd 负载）。3 个 worker 全部以 classic Blob URL 启动，兼容 Chrome 87–158+ `file://`（避免 Chrome 158+ 拒绝 `file://` 下的 module Blob worker），永不 fetch 同级文件。
+
+**Chromium 下 `file://` 是安全上下文**（对齐 main `ce7644c` 的结论）：接收端单文件版在 Chromium（Chrome/Edge）双击打开时，`getUserMedia` 摄像头与 classic Blob Worker 都可用，**无需任何服务器即可扫码收文件**（注意 `file://` 下无 OPFS，内存回退上限为 64 MiB，识别到 ROOT 时即提前预检提示）。Firefox/Safari 或普通非安全 `http://` 页面无实时摄像头权限时，可直接点击「导入录像」离线解帧恢复，或改用多文件版部署到 HTTPS/localhost。
 
 ### file:// 下的三大障碍及解法
 
@@ -187,20 +206,21 @@ npm run build:standalone    # 产出自包含单文件 dist-standalone/index.htm
 
 ### 与普通版的区别
 
-| 维度 | 普通版（`npm run build`） | 单文件版（`npm run build:standalone`） |
+| 维度 | 普通版（`npm run build`） | 单文件版（`npm run build:standalone` / `build:receiver:standalone`） |
 |------|--------------------------|---------------------------------------|
-| 产物 | `dist/` 多文件 | 单个 `dist-standalone/index.html`（约 2MB） |
-| 运行 | 需静态服务器 | **file:// 双击即用** |
+| 产物 | `dist/` / `dist-receiver/` 多文件 | 单个 `dist-standalone/index.html`（约 2 MB）/ `dist-receiver-standalone/index.html`（约 3 MB） |
+| 运行 | 需静态服务器 | **file:// 双击即用**（接收端摄像头需 Chromium，见上文） |
 | WASM | 外部文件，运行时 fetch | base64 内联 |
-| Worker | ES module worker | Blob URL classic worker |
+| Worker | ES module worker | Blob URL worker |
 
 ## 打包发布产物
 
-构建 + 打包由根目录一键脚本完成，版本号取自 `apps/web/package.json`：
+构建 + 打包由根目录一键脚本完成，**版本号取自根 `Cargo.toml` 的 `[workspace.package].version`（唯一事实源）**，由 `scripts/version.mjs` 读取；其他版本位点（web package/lockfile、scanner gradle、windows csproj、versionCodes 表）由 `node scripts/version.mjs check` 门禁校验同步：
 
 ```bash
 ./scripts/build-all.sh release   # 构建 + 打包到 dist/（含 crx/xpi 签名）
 ./scripts/build-all.sh dist      # 仅打包（各端产物已构建好）
+node scripts/verify-dist.mjs     # 打包后必跑：产物内容级门禁
 ```
 
 产物（`dist/`，均 git-ignored，通过 GitHub Release 分发）：
@@ -211,6 +231,10 @@ npm run build:standalone    # 产出自包含单文件 dist-standalone/index.htm
 | `airferry-sender-chrome-mv2-v<VER>.crx` / `.zip` | Chrome/Edge MV2 |
 | `airferry-sender-firefox-mv3-v<VER>.xpi` | Firefox MV3（zip→xpi，未经 Mozilla 签名） |
 | `airferry-sender-firefox-mv2-v<VER>.xpi` | Firefox MV2 |
+| `airferry-sender-web-v<VER>.zip` | 网页发送端静态站点（排除接收端专用的 airferry_zxing.* / SOURCE.sha256） |
+| `airferry-receiver-web-v<VER>.zip` | 网页接收端静态站点（含 FAST ZXing 解码后端，需部署到 HTTPS/localhost） |
+| `airferry-sender-web-standalone-v<VER>.html` | 发送端单文件版（file:// 双击即用） |
+| `airferry-receiver-web-standalone-v<VER>.html` | 接收端单文件版（Chromium file:// 双击即用） |
 | `.airferry-signing/airferry-extension.pem` | Chrome 固定签名私钥（不是发布产物；须预先配置，git-ignored；脚本核对公钥指纹） |
 
 **Chrome crx 签名机制**：脚本调用 Chrome `--pack-extension-key` 使用

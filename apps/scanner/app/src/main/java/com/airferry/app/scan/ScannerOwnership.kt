@@ -57,9 +57,18 @@ internal class ReceivePublication<T> {
         result = value
         state = State.Published
     }
-    @Synchronized fun fail(id: Long, retry: Boolean = false) {
-        if (id == ticket && state == State.Queued) state = if (retry) State.Idle else State.Failed
+    /** Returns true ONLY when [id] still matched the current ticket and the
+     *  state actually transitioned out of `Queued`. A 重扫 ([reset]) bumps
+     *  the ticket, so a stale recovery task's `fail` reports false instead of
+     *  silently no-oping — callers must not settle ingest/UI on a ticket they
+     *  no longer own. */
+    @Synchronized fun fail(id: Long, retry: Boolean = false): Boolean {
+        if (id != ticket || state != State.Queued) return false
+        state = if (retry) State.Idle else State.Failed
+        return true
     }
+    /** True while [id] is still the live, unsettled (Queued) ticket. */
+    @Synchronized fun isOwned(id: Long): Boolean = id == ticket && state == State.Queued
     @Synchronized fun takeForDisplay(): T? {
         if (state != State.Published) return null
         state = State.Showing

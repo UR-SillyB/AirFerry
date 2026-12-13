@@ -90,6 +90,14 @@ public sealed class ContinuousSaver
     /// <summary>Cap on persisted records; the oldest by updatedAt are evicted.</summary>
     private const int MaxIndexEntries = 4096;
 
+    /// <summary>
+    /// Cap on the in-memory digest→path map (A8): an unbounded continuous
+    /// receive session would otherwise grow <see cref="_saved"/> forever.
+    /// Eviction drops only the in-memory HINT — the persisted index and the
+    /// on-disk bundle markers still verify duplicates after a re-hash.
+    /// </summary>
+    private const int MaxSavedRecords = 8192;
+
     /// <summary>Where a digest was previously saved, for re-verified skips.</summary>
     private sealed record SavedRecord(string Path, bool IsBundle);
 
@@ -109,6 +117,15 @@ public sealed class ContinuousSaver
     private readonly record struct TripleKey(string Name, long Size, uint Crc32);
 
     private readonly string _dir;
+    /// <summary>
+    /// Guards the dedup maps (<see cref="_saved"/>, <see cref="_transferIdentity"/>,
+    /// <see cref="_byTriple"/>, <see cref="_entries"/>). The class is
+    /// single-threaded per SAVE, but the A2 pre-scan duplicate check runs on
+    /// a background thread concurrently with the recovery pipeline's saves.
+    /// </summary>
+    private readonly object _dedupGate = new();
+    /// <summary>Digest insertion order backing <see cref="MaxSavedRecords"/> eviction.</summary>
+    private readonly Queue<string> _savedOrder = new();
     private readonly Dictionary<string, SavedRecord> _saved = new(StringComparer.Ordinal);
     /// <summary>Transfer identity (session/root id) → saved content digest.</summary>
     private readonly Dictionary<string, string> _transferIdentity = new(StringComparer.Ordinal);
@@ -134,21 +151,24 @@ public sealed class ContinuousSaver
         {
             return;
         }
-        if (!_saved.TryGetValue(digest, out SavedRecord? record))
+        lock (_dedupGate)
         {
-            return;
+            if (!_saved.TryGetValue(digest, out SavedRecord? record))
+            {
+                return;
+            }
+            string savedName = Path.GetFileName(record.Path);
+            if (string.IsNullOrEmpty(savedName))
+            {
+                return;
+            }
+            AddEntry(new IndexEntry(
+                probe.Identity, digest, record.IsBundle ? "bundle" : "file",
+                savedName, probe.Name, probe.Size, probe.Crc32,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+            EvictOverflow();
+            PersistIndex();
         }
-        string savedName = Path.GetFileName(record.Path);
-        if (string.IsNullOrEmpty(savedName))
-        {
-            return;
-        }
-        AddEntry(new IndexEntry(
-            probe.Identity, digest, record.IsBundle ? "bundle" : "file",
-            savedName, probe.Name, probe.Size, probe.Crc32,
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
-        EvictOverflow();
-        PersistIndex();
     }
 
     /// <summary>
@@ -167,29 +187,45 @@ public sealed class ContinuousSaver
     /// </summary>
     public bool ShouldSkipTransfer(TransferProbe probe)
     {
-        if (_transferIdentity.TryGetValue(probe.Identity, out string? digest) &&
-            VerifyDigest(digest))
+        // Snapshot the candidate (digest, record) pairs under the dedup gate;
+        // the (slow) whole-file SHA-256 re-verification runs OUTSIDE the lock
+        // so a concurrent save is never blocked behind a multi-GB hash pass.
+        (string Digest, SavedRecord Record)? identityCandidate = null;
+        (string Digest, SavedRecord Record)? rootCandidate = null;
+        (string Digest, SavedRecord Record)? tripleCandidate = null;
+        lock (_dedupGate)
+        {
+            if (_transferIdentity.TryGetValue(probe.Identity, out string? identityDigest) &&
+                _saved.TryGetValue(identityDigest, out SavedRecord? identityRec))
+            {
+                identityCandidate = (identityDigest, identityRec);
+            }
+            if (probe.RootSha256Hex is { Length: 64 } rootSha &&
+                _saved.TryGetValue(rootSha, out SavedRecord? rootRec))
+            {
+                rootCandidate = (rootSha, rootRec);
+            }
+            if (probe.Crc32 is uint crc &&
+                _byTriple.TryGetValue(
+                    new TripleKey(probe.Name, probe.Size, crc),
+                    out string? tripleDigest) &&
+                _saved.TryGetValue(tripleDigest, out SavedRecord? tripleRec))
+            {
+                tripleCandidate = (tripleDigest, tripleRec);
+            }
+        }
+        // Three levels, strongest first: ① identity ② root hash ③ triple.
+        // A failed re-verification falls through to the next level.
+        if (identityCandidate is { } a && VerifySavedRecord(a.Record, a.Digest))
         {
             return true;
         }
-        if (probe.RootSha256Hex is { Length: 64 } rootSha &&
-            VerifyDigest(rootSha))
+        if (rootCandidate is { } b && VerifySavedRecord(b.Record, b.Digest))
         {
             return true;
         }
-        if (probe.Crc32 is uint crc &&
-            _byTriple.TryGetValue(
-                new TripleKey(probe.Name, probe.Size, crc), out string? tripleDigest) &&
-            VerifyDigest(tripleDigest))
-        {
-            return true;
-        }
-        return false;
+        return tripleCandidate is { } c && VerifySavedRecord(c.Record, c.Digest);
     }
-
-    private bool VerifyDigest(string digest) =>
-        _saved.TryGetValue(digest, out SavedRecord? record) &&
-        VerifySavedRecord(record, digest);
 
     public ContinuousSaver(string targetDir)
     {
@@ -212,22 +248,22 @@ public sealed class ContinuousSaver
     {
         using Stream input = file.OpenRead();
         string hash = Convert.ToHexString(SHA256.HashData(input)).ToLowerInvariant();
-        if (_saved.TryGetValue(hash, out SavedRecord? seen) &&
-            VerifySavedRecord(seen, hash))
+        SavedRecord? seen = LookupSaved(hash);
+        if (seen is not null && VerifySavedRecord(seen, hash))
         {
             return Skip(file.Name, file.Size, hash);
         }
-        _saved.Remove(hash);
+        ForgetSaved(hash);
         string? target = ResolveTarget(file.Name, file.Size, hash);
         if (target is null)
         {
-            _saved[hash] = new SavedRecord(
+            RememberSaved(hash, new SavedRecord(
                 Path.Combine(_dir, FileNameUtil.Sanitize(file.Name)),
-                IsBundle: false);
+                IsBundle: false));
             return Skip(file.Name, file.Size, hash);
         }
         WriteAtomic(target, file);
-        _saved[hash] = new SavedRecord(target, IsBundle: false);
+        RememberSaved(hash, new SavedRecord(target, IsBundle: false));
         return new ContinuousSaveReport(
             ContinuousSaveStatus.Saved, target, Path.GetFileName(target), file.Size, hash);
     }
@@ -262,19 +298,19 @@ public sealed class ContinuousSaver
             : title!;
         long total = files.Sum(f => f.Size);
         string digest = BundleDigest(files);
-        if (_saved.TryGetValue(digest, out SavedRecord? seen) &&
-            VerifySavedRecord(seen, digest))
+        SavedRecord? seen = LookupSaved(digest);
+        if (seen is not null && VerifySavedRecord(seen, digest))
         {
             return Skip(name, total, digest);
         }
-        _saved.Remove(digest); // stale record — the folder no longer matches
+        ForgetSaved(digest); // stale record — the folder no longer matches
         // Cross-restart replay: a previous run's bundle folder still carries
         // its digest marker — skip only if every manifest member is still
         // intact on disk; otherwise save a fresh copy so the user can recover
         // what they deleted or edited.
         if (FindIntactBundleDir(digest) is { } existingDir)
         {
-            _saved[digest] = new SavedRecord(existingDir, IsBundle: true);
+            RememberSaved(digest, new SavedRecord(existingDir, IsBundle: true));
             return Skip(name, total, digest);
         }
         string safe = FileNameUtil.Sanitize(name);
@@ -303,7 +339,7 @@ public sealed class ContinuousSaver
             TryDeleteDir(stagingDir);
             throw;
         }
-        _saved[digest] = new SavedRecord(finalDir, IsBundle: true);
+        RememberSaved(digest, new SavedRecord(finalDir, IsBundle: true));
         return new ContinuousSaveReport(
             ContinuousSaveStatus.Saved, finalDir, safe, total, digest,
             BundleDirName: Path.GetFileName(finalDir));
@@ -329,19 +365,19 @@ public sealed class ContinuousSaver
             throw new ArgumentException("Invalid SHA-256 hash", nameof(sha256Hex));
         }
         long size = new FileInfo(sourcePath).Length; // throws if the file vanished
-        if (_saved.TryGetValue(hash, out SavedRecord? seen) &&
-            VerifySavedRecord(seen, hash))
+        SavedRecord? seen = LookupSaved(hash);
+        if (seen is not null && VerifySavedRecord(seen, hash))
         {
             return Skip(displayName, size, hash);
         }
-        _saved.Remove(hash);
+        ForgetSaved(hash);
         string? target = ResolveTarget(displayName, size, hash);
         if (target is null)
         {
             // Same name + same content already in the folder (previous run).
-            _saved[hash] = new SavedRecord(
+            RememberSaved(hash, new SavedRecord(
                 Path.Combine(_dir, FileNameUtil.Sanitize(displayName)),
-                IsBundle: false);
+                IsBundle: false));
             return Skip(displayName, size, hash);
         }
         string? targetDir = Path.GetDirectoryName(target);
@@ -374,7 +410,7 @@ public sealed class ContinuousSaver
         {
             if (File.Exists(temp)) File.Delete(temp);
         }
-        _saved[hash] = new SavedRecord(target, IsBundle: false);
+        RememberSaved(hash, new SavedRecord(target, IsBundle: false));
         return new ContinuousSaveReport(
             ContinuousSaveStatus.Saved, target, Path.GetFileName(target), size, hash);
     }
@@ -383,23 +419,23 @@ public sealed class ContinuousSaver
     {
         string hash = ContentStoreSha256(bytes);
         long size = bytes.LongLength;
-        if (_saved.TryGetValue(hash, out SavedRecord? seen) &&
-            VerifySavedRecord(seen, hash))
+        SavedRecord? seen = LookupSaved(hash);
+        if (seen is not null && VerifySavedRecord(seen, hash))
         {
             return Skip(displayName, size, hash);
         }
-        _saved.Remove(hash);
+        ForgetSaved(hash);
         string? target = ResolveTarget(displayName, size, hash);
         if (target is null)
         {
             // Same name + same content already in the folder (previous run).
-            _saved[hash] = new SavedRecord(
+            RememberSaved(hash, new SavedRecord(
                 Path.Combine(_dir, FileNameUtil.Sanitize(displayName)),
-                IsBundle: false);
+                IsBundle: false));
             return Skip(displayName, size, hash);
         }
         WriteBytesAtomic(target, bytes, overwriteExisting: false);
-        _saved[hash] = new SavedRecord(target, IsBundle: false);
+        RememberSaved(hash, new SavedRecord(target, IsBundle: false));
         return new ContinuousSaveReport(
             ContinuousSaveStatus.Saved, target, Path.GetFileName(target), size, hash);
     }
@@ -559,10 +595,14 @@ public sealed class ContinuousSaver
         catch
         {
             // Corrupt/unreadable index mid-parse — drop partial state.
-            _entries.Clear();
-            _transferIdentity.Clear();
-            _byTriple.Clear();
-            _saved.Clear();
+            lock (_dedupGate)
+            {
+                _entries.Clear();
+                _transferIdentity.Clear();
+                _byTriple.Clear();
+                _saved.Clear();
+                _savedOrder.Clear();
+            }
         }
     }
 
@@ -623,14 +663,73 @@ public sealed class ContinuousSaver
 
     private void AddEntry(IndexEntry entry)
     {
-        _entries.RemoveAll(e => e.Identity == entry.Identity);
-        _entries.Add(entry);
-        _transferIdentity[entry.Identity] = entry.Digest;
-        _saved[entry.Digest] = new SavedRecord(
-            Path.Combine(_dir, entry.SavedName), entry.Kind == "bundle");
-        if (entry.Crc32 is uint crc)
+        lock (_dedupGate)
         {
-            _byTriple[new TripleKey(entry.Name, entry.Size, crc)] = entry.Digest;
+            _entries.RemoveAll(e => e.Identity == entry.Identity);
+            _entries.Add(entry);
+            _transferIdentity[entry.Identity] = entry.Digest;
+            RememberSaved(entry.Digest, new SavedRecord(
+                Path.Combine(_dir, entry.SavedName), entry.Kind == "bundle"));
+            if (entry.Crc32 is uint crc)
+            {
+                _byTriple[new TripleKey(entry.Name, entry.Size, crc)] = entry.Digest;
+            }
+        }
+    }
+
+    private SavedRecord? LookupSaved(string digest)
+    {
+        lock (_dedupGate)
+        {
+            return _saved.TryGetValue(digest, out SavedRecord? record) ? record : null;
+        }
+    }
+
+    private void ForgetSaved(string digest)
+    {
+        lock (_dedupGate)
+        {
+            _saved.Remove(digest);
+        }
+    }
+
+    /// <summary>
+    /// Record a digest→path hint under the dedup gate, enforcing the
+    /// <see cref="MaxSavedRecords"/> bound (A8): the oldest remembered digest
+    /// is evicted first. Eviction only drops the in-memory HINT — the
+    /// persisted index and the on-disk bundle markers keep dedup working
+    /// (they re-verify against the folder's actual bytes on every hit).
+    /// </summary>
+    private void RememberSaved(string digest, SavedRecord record)
+    {
+        lock (_dedupGate)
+        {
+            _saved[digest] = record;
+            _savedOrder.Enqueue(digest);
+            if (_savedOrder.Count > 2 * MaxSavedRecords)
+            {
+                // Re-remembering a digest (stale removal + re-add) leaves
+                // duplicate queue entries; prune them so the queue itself
+                // cannot grow without bound on a marathon session.
+                _savedOrder.Clear();
+                foreach (KeyValuePair<string, SavedRecord> kvp in _saved)
+                {
+                    _savedOrder.Enqueue(kvp.Key);
+                }
+            }
+            while (_saved.Count > MaxSavedRecords)
+            {
+                string victim;
+                do
+                {
+                    if (_savedOrder.Count == 0)
+                    {
+                        return;
+                    }
+                    victim = _savedOrder.Dequeue();
+                } while (!_saved.ContainsKey(victim));
+                _saved.Remove(victim);
+            }
         }
     }
 
@@ -653,8 +752,9 @@ public sealed class ContinuousSaver
             {
                 _byTriple.Remove(new TripleKey(victim.Name, victim.Size, crc));
             }
-            // _saved keeps the digest record: it costs nothing and is always
-            // re-verified against the folder's actual bytes before use.
+            // _saved keeps the digest hint (bounded by MaxSavedRecords via
+            // RememberSaved): it costs nothing and is always re-verified
+            // against the folder's actual bytes before use.
         }
     }
 

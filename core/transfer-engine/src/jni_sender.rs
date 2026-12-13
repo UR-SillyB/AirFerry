@@ -58,11 +58,14 @@ fn read_metas(
         return None;
     }
     // Bound n BEFORE any with_capacity/iteration derived from it (the wire
-    // Manifest itself caps at af2::manifest::MAX_ENTRIES — 4096).
+    // Manifest itself caps at af2::manifest::MAX_ENTRIES — 16384).
     if n > af2::manifest::MAX_ENTRIES {
         throw(
             env,
-            &format!("sender meta arrays exceed the entry cap: {n} > {}", af2::manifest::MAX_ENTRIES),
+            &format!(
+                "sender meta arrays exceed the entry cap: {n} > {}",
+                af2::manifest::MAX_ENTRIES
+            ),
         );
         return None;
     }
@@ -161,6 +164,41 @@ pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_blake3Update
     };
     let hasher = unsafe { &mut *(handle as *mut af2::id::Blake3Hasher) };
     hasher.update(&data);
+}
+
+/// Feed one buffer into two independent hashers (entry + chunk) in a single JNI copy.
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_blake3UpdatePair(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_a: jlong,
+    handle_b: jlong,
+    bytes: JByteArray,
+) {
+    if !crate::ffi_handle::is_live(handle_a as *const af2::id::Blake3Hasher)
+        || !crate::ffi_handle::is_live(handle_b as *const af2::id::Blake3Hasher)
+    {
+        throw(&mut env, "blake3UpdatePair on unknown handle");
+        return;
+    }
+    let data = match env.convert_byte_array(&bytes) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let a = unsafe { &mut *(handle_a as *mut af2::id::Blake3Hasher) };
+    let b = unsafe { &mut *(handle_b as *mut af2::id::Blake3Hasher) };
+    a.update(&data);
+    b.update(&data);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_recommendedChunkRawSize(
+    _env: JNIEnv,
+    _class: JClass,
+    total_raw_size: jlong,
+) -> jint {
+    let clamped = u64::try_from(total_raw_size.max(0)).unwrap_or(0);
+    af2::root::recommended_chunk_raw_size(clamped) as jint
 }
 
 /// Finalize and DESTROY the hasher. Returns the 32-byte digest, or null.
@@ -309,6 +347,20 @@ pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderDestro
 /// with a pending exception: `AF2_CHUNK_NOT_STAGED:<index>` when the playlist
 /// hit an unstaged chunk (stage it and retry), otherwise a failure message.
 #[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderSetCodeMode(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    mode: jint,
+) {
+    let Some(session) = session_mut(handle) else {
+        throw(&mut env, "senderSetCodeMode on null handle");
+        return;
+    };
+    session.set_code_mode(mode.clamp(0, 1) as u8);
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderNextQr(
     mut env: JNIEnv,
     _class: JClass,
@@ -411,6 +463,16 @@ pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderCurren
     }
 }
 
+/// Physical successor for staging, including a partial recovery pass.
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderNextChunkIndex(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jint {
+    session_mut(handle).map_or(-1, |s| s.next_chunk_index() as jint)
+}
+
 /// 1-based broadcast epoch (0 on null handle).
 #[no_mangle]
 pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderEpoch(
@@ -451,6 +513,34 @@ pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderStatsJ
     match session_mut(handle) {
         Some(s) => string_or_null(&mut env, &s.stats_json()),
         None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderSetStartChunk(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    index: jint,
+) -> jboolean {
+    if index < 0 {
+        return 0;
+    }
+    match session_mut(handle) {
+        Some(s) => s.set_start_chunk(index as u32).is_ok() as jboolean,
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_senderFirstPassPosition(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jlong {
+    match session_mut(handle) {
+        Some(s) => i64::try_from(s.first_pass_position()).unwrap_or(i64::MAX),
+        None => 0,
     }
 }
 

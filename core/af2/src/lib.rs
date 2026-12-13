@@ -22,7 +22,9 @@ pub mod root;
 pub mod sender;
 pub mod tlv;
 
-pub use frame::{Af2Frame, FrameError, FrameType, HEADER_SIZE, MAX_ESI, MAX_SBN};
+pub use frame::{
+    Af2Frame, FrameError, FrameType, HEADER_SIZE, MAX_ESI, MAX_SBN, MAX_SOURCE_BLOCKS,
+};
 pub use id::{
     content_id, empty_hash, hash, object_id, transfer_id, EntryIdInput, ROLE_CHUNK, ROLE_MANIFEST,
 };

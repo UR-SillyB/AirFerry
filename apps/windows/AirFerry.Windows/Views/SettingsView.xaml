@@ -63,42 +63,8 @@
             </Grid>
         </hc:Card>
 
-        <!-- Default redundancy. -->
-        <hc:Card Grid.Row="2" Margin="0,0,0,12">
-            <StackPanel Margin="20">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column="0">
-                        <TextBlock Text="默认冗余率"
-                                   FontSize="15" FontWeight="SemiBold"
-                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                        <TextBlock Text="扫码中断后恢复所需的额外帧比例"
-                                   FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                   Margin="0,2,0,0" />
-                    </StackPanel>
-                    <TextBlock Grid.Column="1"
-                               x:Name="RedundancyText"
-                               Text="5%"
-                               FontSize="22" FontWeight="Bold"
-                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                               VerticalAlignment="Center" />
-                </Grid>
-                <Slider x:Name="RedundancySlider"
-                        Minimum="5" Maximum="50"
-                        TickFrequency="5" TickPlacement="BottomRight"
-                        IsSnapToTickEnabled="True"
-                        Value="5"
-                        Margin="0,8,0,0"
-                        ValueChanged="Redundancy_Changed" />
-            </StackPanel>
-        </hc:Card>
-
         <!-- About. -->
-        <hc:Card Grid.Row="3">
+        <hc:Card Grid.Row="2">
             <StackPanel Margin="20">
                 <TextBlock Text="关于 AirFerry"
                            FontSize="15" FontWeight="SemiBold"

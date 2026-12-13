@@ -185,7 +185,7 @@
 
         <!-- Refresh only changes hardware enumeration; screen capture remains a list source. -->
         <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,16,0,0">
-            <Button Click="Refresh_Click">
+            <Button x:Name="RefreshButton" Click="Refresh_Click">
                 <StackPanel Orientation="Horizontal">
                     <TextBlock Style="{StaticResource GlyphIcon}" Text="&#xE72C;" />
                     <TextBlock Text="刷新设备列表" Margin="7,0,0,0" VerticalAlignment="Center" />

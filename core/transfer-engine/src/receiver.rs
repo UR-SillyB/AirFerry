@@ -14,9 +14,33 @@ const HOST_MAX_RECEIVE_BYTES: u64 = 16 << 30;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 const HOST_MAX_RECEIVE_BYTES: u64 = 128 << 30;
 
+pub struct CachePlan {
+    pub journal: u64,
+    pub scratch: u64,
+}
+
+/// Reserve space for the user's data first. Leave 16 MiB for ledgers and
+/// filesystem overhead; optional caches may only use the remaining quota.
+pub fn cache_plan(remaining: u64, free: u64) -> CachePlan {
+    let spare = free.saturating_sub(remaining).saturating_sub(16 << 20);
+    let journal = if spare >= 1 << 20 {
+        spare.min(af2::receiver::MAX_CHECKPOINT_BYTES).min(remaining.saturating_add(1 << 20))
+    } else { 0 };
+    CachePlan {
+        journal,
+        scratch: (spare - journal).min(512 << 20).min(remaining.saturating_add(1 << 20)),
+    }
+}
+
 /// A receiver session driven by AF2.
 pub struct ReceiverSession {
     inner: Af2Receiver,
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "jni", feature = "cffi")))]
+    native_storage: Option<(std::path::PathBuf, u64)>,
+    // Native preflight includes remaining spill data and a second copy for
+    // publication. A missing estimate is never treated as an empty disk.
+    missing_bytes: u64,
+    staging_space_low: bool,
     frames_seen: u64,
     frames_duplicate: u64,
     frames_corrupt: u64,
@@ -85,20 +109,47 @@ impl Default for ReceiverSession {
 
 impl ReceiverSession {
     fn root_within_host_budget(frame_bytes: &[u8]) -> bool {
+        // Fast-path reject non-ROOT/non-ControlBundle frames by the fixed 4-byte
+        // wire prefix before doing any CRC32 or full frame parse.
+        if frame_bytes.len() < af2::HEADER_SIZE + 4
+            || frame_bytes[0] != b'A'
+            || frame_bytes[1] != b'F'
+            || frame_bytes[2] != 2
+            || (frame_bytes[3] != af2::frame::FRAME_TYPE_ROOT
+                && frame_bytes[3] != af2::frame::FRAME_TYPE_CONTROL_BUNDLE)
+        {
+            return true;
+        }
         let Ok(frame) = af2::Af2Frame::from_bytes(frame_bytes) else {
             return true;
         };
-        if frame.frame_type != af2::FrameType::Root {
-            return true;
+        match frame.frame_type {
+            af2::FrameType::Root => af2::root::RootRecord::parse(&frame.body)
+                .map(|root| root.total_raw_size <= HOST_MAX_RECEIVE_BYTES)
+                .unwrap_or(true),
+            af2::FrameType::ControlBundle => af2::frame::parse_control_bundle(&frame.body)
+                .map(|records| {
+                    records.into_iter().all(|(kind, rec)| {
+                        if kind != af2::frame::FRAME_TYPE_ROOT {
+                            return true;
+                        }
+                        af2::root::RootRecord::parse(rec)
+                            .map(|root| root.total_raw_size <= HOST_MAX_RECEIVE_BYTES)
+                            .unwrap_or(true)
+                    })
+                })
+                .unwrap_or(true),
+            _ => true,
         }
-        af2::root::RootRecord::parse(&frame.body)
-            .map(|root| root.total_raw_size <= HOST_MAX_RECEIVE_BYTES)
-            .unwrap_or(true)
     }
 
     pub fn new() -> Self {
         Self {
             inner: Af2Receiver::new(),
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "jni", feature = "cffi")))]
+            native_storage: None,
+            missing_bytes: 0,
+            staging_space_low: false,
             frames_seen: 0,
             frames_duplicate: 0,
             frames_corrupt: 0,
@@ -115,6 +166,70 @@ impl ReceiverSession {
         Self::new()
     }
 
+    pub fn set_symbol_scratch(&mut self, file: af2::receiver::ScratchBackend) {
+        self.inner.set_symbol_scratch(file);
+    }
+
+    pub fn set_scratch_budget(&mut self, file: af2::receiver::ScratchBackend, limit: u64) {
+        self.inner.set_scratch_budget(file, limit);
+    }
+
+    pub fn set_equation_store(&mut self, file: af2::receiver::EquationBackend, limit: u64) -> bool {
+        self.inner.set_equation_store(file, limit)
+    }
+
+    pub fn detach_storage(&mut self) {
+        self.inner.detach_storage();
+    }
+
+    pub fn flush_equations(&mut self) {
+        self.inner.flush_equations();
+    }
+
+    pub fn discard_equations(&mut self) -> bool {
+        self.inner.discard_equations()
+    }
+
+    /// Directory is supplied by the application, never by the wire or Manifest.
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "jni", feature = "cffi")))]
+    pub fn configure_storage(&mut self, dir: std::path::PathBuf, free: u64) -> bool {
+        if !dir.is_absolute() || !dir.is_dir() || self.inner.root().is_some() {
+            return false;
+        }
+        self.native_storage = Some((dir, free));
+        true
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "jni", feature = "cffi")))]
+    fn open_native_storage(&mut self) {
+        let Some((dir, free)) = &self.native_storage else { return; };
+        self.inner.detach_storage();
+        let Some(root) = self.inner.root() else { return; };
+        let path = dir.join(format!("af2-{}.afq", hex_lower(&root.transfer())));
+        let remaining = root.total_raw_size.saturating_sub(self.inner.progress_bytes().0);
+        let publish = root.total_raw_size;
+        self.missing_bytes = remaining.saturating_sub(*free);
+        self.staging_space_low = remaining.saturating_add(publish) > *free;
+        // Budget only NEW bytes. The old ring already occupies quota, so a
+        // near-full disk can still read and overwrite existing pages.
+        let previous = path.symlink_metadata().ok().filter(|m| m.is_file())
+            .map_or(0, |m| m.len().min(af2::receiver::MAX_CHECKPOINT_BYTES));
+        if self.is_complete() && previous == 0 { return; }
+        let mut plan = cache_plan(remaining, free.saturating_sub(publish));
+        plan.journal = plan.journal.max(previous);
+        if plan.scratch > 0 {
+            if let Ok(file) = tempfile::tempfile_in(dir) {
+                self.inner.set_scratch_budget(Box::new(file), plan.scratch);
+            }
+        }
+        if plan.journal == 0 || path.is_symlink() { return; }
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true)
+            .create(true).truncate(false).open(path) else { return; };
+        if file.try_lock().is_ok() {
+            self.set_equation_store(Box::new(file), plan.journal);
+        }
+    }
+
     /// Ingest a frame. Returns packed status word via [`crate::ingest_status::pack`].
     pub fn ingest(&mut self, frame_bytes: &[u8]) -> u64 {
         self.frames_seen = self.frames_seen.saturating_add(1);
@@ -122,7 +237,15 @@ impl ReceiverSession {
         if !Self::root_within_host_budget(frame_bytes) {
             return crate::ingest_status::INGEST_ERROR;
         }
-        match self.inner.ingest(frame_bytes) {
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "jni", feature = "cffi")))]
+        let was_idle = self.inner.root().is_none();
+        let event = self.inner.ingest(frame_bytes);
+        // A CONTROL_BUNDLE can return MetaBound on the very first ROOT.
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "jni", feature = "cffi")))]
+        if (was_idle && self.inner.root().is_some()) || matches!(event, Ok(IngestEvent::Relocked)) {
+            self.open_native_storage();
+        }
+        match event {
             Ok(IngestEvent::RootLocked) => {
                 self.session_mismatch_streak = 0;
                 pack(
@@ -238,6 +361,36 @@ impl ReceiverSession {
                     self.received_symbols,
                 )
             }
+            Ok(IngestEvent::InlineComplete {
+                index,
+                raw,
+                relocked,
+            }) => {
+                self.session_mismatch_streak = 0;
+                if relocked {
+                    self.received_symbols = 0;
+                    self.completed_chunks.clear();
+                    self.completed_count = 0;
+                    self.final_verifier = None;
+                }
+                self.received_symbols = self.received_symbols.saturating_add(1);
+                if self.completed_chunks.insert(index, raw).is_none() {
+                    self.completed_count = self.completed_count.saturating_add(1);
+                }
+                self.last_chunk = Some(index);
+                let mut status = pack(
+                    self.is_complete(),
+                    true,
+                    true,
+                    true,
+                    0,
+                    self.received_symbols,
+                );
+                if relocked {
+                    status |= crate::ingest_status::RELOCKED_BIT;
+                }
+                status
+            }
             Ok(IngestEvent::MetaRejected | IngestEvent::ChunkRejected | IngestEvent::Dropped) => {
                 // A duplicate genuine ROOT is surfaced by the core as Dropped,
                 // but it also clears the foreign-ROOT debounce candidate.
@@ -330,6 +483,8 @@ impl ReceiverSession {
         if !Self::root_within_host_budget(root_frame_bytes) {
             return false;
         }
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "jni", feature = "cffi")))]
+        let was_idle = self.inner.root().is_none();
         match self.inner.resume(root_frame_bytes, completed) {
             Ok(accepted) => {
                 self.final_verifier = None;
@@ -339,6 +494,8 @@ impl ReceiverSession {
                 // to an already-live receiver, so replacing the total would
                 // erase chunks that beat the host's async resume task.
                 self.completed_count = self.completed_count.saturating_add(accepted as u32);
+                #[cfg(all(not(target_arch = "wasm32"), any(feature = "jni", feature = "cffi")))]
+                if was_idle { self.open_native_storage(); }
                 true
             }
             Err(_) => false,
@@ -393,17 +550,23 @@ impl ReceiverSession {
                 // same T ⇒ byte-identical to the wire frame that locked the
                 // session). Hosts persist it in their §12 ledger and feed it
                 // back through `resume` after a restart.
-                let root_frame_hex = af2::Af2Frame {
-                    frame_type: af2::FrameType::Root,
-                    object_id: r.transfer(),
-                    sbn: 0,
-                    esi: 0,
-                    body: r.encode().unwrap_or_default(),
-                    t: self.inner.symbol_size(),
-                }
-                .to_bytes()
-                .map(|b| hex_lower(&b))
-                .unwrap_or_default();
+                let root_frame_hex = r
+                    .encode()
+                    .ok()
+                    .and_then(|body| {
+                        af2::Af2Frame {
+                            frame_type: af2::FrameType::Root,
+                            object_id: r.transfer(),
+                            sbn: 0,
+                            esi: 0,
+                            body,
+                            t: self.inner.control_symbol_size(),
+                        }
+                        .to_bytes()
+                        .ok()
+                    })
+                    .map(|b| hex_lower(&b))
+                    .unwrap_or_default();
                 let mut entries_json = String::from("[");
                 if let Some(m) = self.inner.manifest() {
                     // §7.2 save-time sanitization: hosts materialize with
@@ -460,7 +623,10 @@ impl ReceiverSession {
                 )
             }
             None => {
-                r#"{"schema_version":2,"meta_confirmed":false,"transfer_id_hex":"","content_id_hex":"","root_frame_hex":"","total_raw_size":0,"entry_count":0,"chunk_count":0,"chunk_raw_size":0,"symbol_size":0,"legacy_peer_frames":0,"entries":[]}"#.to_string()
+                format!(
+                    r#"{{"schema_version":2,"meta_confirmed":false,"transfer_id_hex":"","content_id_hex":"","root_frame_hex":"","total_raw_size":0,"entry_count":0,"chunk_count":0,"chunk_raw_size":0,"symbol_size":0,"legacy_peer_frames":{},"entries":[]}}"#,
+                    self.inner.legacy_peer_frames()
+                )
             }
         }
     }
@@ -475,21 +641,16 @@ impl ReceiverSession {
             let s = self.inner.symbol_size();
             (if s == 0 { 1024 } else { s }) as u32
         };
-        let est_symbols = |chunks: u32| -> u32 {
-            root.map(|r| {
-                u32::try_from(
-                    (u64::from(chunks) * u64::from(r.chunk_raw_size)).div_ceil(u64::from(t)),
-                )
-                .unwrap_or(u32::MAX)
-            })
-            .unwrap_or(0)
-        };
-        let total_symbols = root
-            .map(|r| u32::try_from(r.total_raw_size.div_ceil(u64::from(t))).unwrap_or(u32::MAX))
-            .unwrap_or(0);
-        let decoded_symbols = est_symbols(self.completed_count).min(total_symbols);
+        let estimate = |bytes: u64| u32::try_from(bytes.div_ceil(u64::from(t))).unwrap_or(u32::MAX);
+        let total_symbols = root.map(|r| estimate(r.total_raw_size)).unwrap_or(0);
+        let (done, useful) = self.inner.progress_bytes();
         crate::Progress {
-            decoded_symbols,
+            storage: self.inner.storage_status(),
+            missing_bytes: self.missing_bytes,
+            staging_space_low: self.staging_space_low,
+            decoded_symbols: estimate(done),
+            useful_symbols: estimate(useful),
+            first_missing_chunk: self.inner.first_missing_chunk().map_or(-1, |i| i as i32),
             total_symbols,
             symbol_size: t,
             received_symbols: self.received_symbols,
@@ -500,11 +661,29 @@ impl ReceiverSession {
             total_blocks: root.map(|r| r.chunk_count).unwrap_or(0),
             meta_confirmed: root.is_some(),
             session_mismatch_streak: self.session_mismatch_streak,
+            observed_sender_chunk: self
+                .inner
+                .observed_sender_chunk()
+                .and_then(|i| i32::try_from(i).ok())
+                .unwrap_or(-1),
+            sender_epoch: self.inner.sender_epoch().map_or(0, u32::from),
+            sender_chunks_remaining: self
+                .inner
+                .sender_chunks_remaining()
+                .map_or(-1, i32::from),
         }
     }
 
     pub fn assemble_chunk(&mut self, index: u32) -> Option<Vec<u8>> {
         self.completed_chunks.get(&index).cloned()
+    }
+
+    /// Remove and return a completed chunk in one call (avoiding an extra clone
+    /// when offloading persistence to a background commit worker). Completion
+    /// ledger state (`completed_count` / `chunk_done`) is preserved identically
+    /// to `assemble_chunk` + `forget_chunk`.
+    pub fn take_chunk(&mut self, index: u32) -> Option<Vec<u8>> {
+        self.completed_chunks.remove(&index)
     }
 
     /// Reassemble all chunks in order into the full canonical stream.
@@ -651,6 +830,31 @@ mod tests {
         (meta_frame, symbols)
     }
 
+    fn incompressible(len: usize, mut seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.push((seed >> 33) as u8);
+        }
+        out
+    }
+
+    fn snapshot_root_bytes(session: &ReceiverSession) -> Vec<u8> {
+        let snap = session.snapshot_json();
+        let hex = snap
+            .split("\"root_frame_hex\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_default();
+        assert!(!hex.is_empty());
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
     #[test]
     fn resumed_session_first_meta_is_not_relock() {
         // Regression (§12): after resume() the received-symbol counter is 0, so
@@ -670,13 +874,14 @@ mod tests {
             },
         )
         .unwrap();
-        let root = sender.next_frame().unwrap(); // bootstrap ROOT
+        let first = sender.next_frame().unwrap(); // bootstrap ROOT / CONTROL_BUNDLE
 
         // Fresh lock: accepted, no relock bit.
         let mut session = ReceiverSession::new();
-        let word = session.ingest(&root);
+        let word = session.ingest(&first);
         assert!(word & (1 << 1) != 0, "fresh ROOT locks + accepts");
         assert_eq!(word & crate::ingest_status::RELOCKED_BIT, 0);
+        let root = snapshot_root_bytes(&session);
 
         // §12 resume into a fresh session with one ledger bit.
         let mut resumed = ReceiverSession::new();
@@ -721,7 +926,7 @@ mod tests {
         // A genuinely foreign transfer must set the bit — after the ≥3-frame
         // mismatch debounce (a single foreign ROOT only counts a streak).
         let mut foreign = Af2Sender::new(
-            vec![(KIND_FILE, "z.bin".to_string(), vec![0x5Au8; 3000])],
+            vec![(KIND_FILE, "z.bin".to_string(), incompressible(4096, 1))],
             SenderConfig {
                 chunk_raw_size: 1 << 20,
                 ..SenderConfig::default()
@@ -809,8 +1014,8 @@ mod tests {
 
     #[test]
     fn manifest_ready_evicts_and_resupplies_poisoned_chunk() {
-        let x = vec![0x58u8; 3000];
-        let y = vec![0x59u8; 3000];
+        let x = incompressible(4096, 11);
+        let y = incompressible(4096, 22);
         let mut sender = Af2Sender::new(
             vec![(KIND_FILE, "x.bin".to_string(), x.clone())],
             SenderConfig::default(),
@@ -940,13 +1145,13 @@ mod tests {
         // snapshot carries no entry table, so staging can only fail. Keeping
         // the feed alive delivers the Manifest (recurring META + interleave
         // symbols), completion persists, and staging then succeeds.
-        let data = vec![0x5Au8; 3000];
+        let data = incompressible(4096, 33);
         let mut sender = Af2Sender::new(
             vec![(KIND_FILE, "race.bin".to_string(), data.clone())],
             SenderConfig::default(),
         )
         .unwrap();
-        let root_frame = sender.next_frame().unwrap(); // bootstrap ROOT
+        let root_frame = sender.next_frame().unwrap(); // bootstrap ROOT / bundle
 
         // §12 resume with every chunk already committed: complete, no manifest.
         let mut session = ReceiverSession::new();
@@ -988,14 +1193,45 @@ mod tests {
     }
 
     #[test]
+    fn sparse_resume_counts_short_tail_and_reopens_first_gap() {
+        let config = SenderConfig {
+            chunk_raw_size: 1 << 20,
+            symbol_size: 1024,
+            redundancy_pct: 5,
+        };
+        let mut sender = Af2Sender::new(
+            vec![(KIND_FILE, "r.bin".to_owned(), vec![7; (2 << 20) + 1])],
+            config,
+        )
+        .unwrap();
+        let root = sender.next_frame().unwrap();
+        let mut session = ReceiverSession::new();
+        assert_eq!(session.progress().first_missing_chunk, -1);
+        assert!(session.resume(&root, &[2, 2, 3]));
+        let p = session.progress();
+        assert_eq!(
+            (p.decoded_symbols, p.useful_symbols, p.first_missing_chunk),
+            (1, 1, 0)
+        );
+        assert!(session.resume(&root, &[0]));
+        let p = session.progress();
+        assert_eq!((p.decoded_symbols, p.first_missing_chunk), (1025, 1));
+        assert!(session.resume(&root, &[1]));
+        assert_eq!(session.progress().first_missing_chunk, -1);
+        assert!(session.invalidate_chunk(0));
+        assert_eq!(session.progress().first_missing_chunk, 0);
+        assert!(!session.progress().is_complete());
+    }
+
+    #[test]
     fn resume_restores_completion_state() {
-        let data = vec![0x77u8; 2500];
+        let data = incompressible(4096, 44);
         let mut sender = Af2Sender::new(
             vec![(KIND_FILE, "r.bin".to_string(), data)],
             SenderConfig::default(),
         )
         .unwrap();
-        let root_frame = sender.next_frame().unwrap(); // bootstrap ROOT
+        let root_frame = sender.next_frame().unwrap(); // bootstrap ROOT / bundle
         let mut session = ReceiverSession::new();
         assert!(session.resume(&root_frame, &[0]));
         assert!(session.is_complete(), "ledger says 1/1");
@@ -1013,7 +1249,7 @@ mod tests {
 
     #[test]
     fn failed_resume_preserves_active_final_verifier() {
-        let data = vec![0x77u8; 2500];
+        let data = incompressible(4096, 55);
         let mut sender = Af2Sender::new(
             vec![(KIND_FILE, "verify.bin".to_string(), data.clone())],
             SenderConfig::default(),
@@ -1047,7 +1283,7 @@ mod tests {
 
     #[test]
     fn late_resume_does_not_erase_live_completion_count() {
-        let data = vec![0x42u8; 2500];
+        let data = incompressible(4096, 66);
         let mut sender = Af2Sender::new(
             vec![(KIND_FILE, "late.bin".to_string(), data.clone())],
             SenderConfig::default(),
@@ -1078,10 +1314,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_diagnostic_is_available_before_root_lock() {
+        let mut session = ReceiverSession::new();
+        // Short 2-byte "ET" must NOT trigger false legacy peer warnings.
+        session.ingest(b"ET");
+        let snapshot_short = session.snapshot_json();
+        assert!(snapshot_short.contains(r#""legacy_peer_frames":0"#));
+
+        // A valid AF1 v1 frame header ("ET\x01", >= 64 bytes) increments legacy_peer_frames.
+        let mut legacy_v1 = [0u8; 64];
+        legacy_v1[..3].copy_from_slice(b"ET\x01");
+        session.ingest(&legacy_v1);
+        let snapshot = session.snapshot_json();
+        assert!(snapshot.contains(r#""meta_confirmed":false"#));
+        assert!(snapshot.contains(r#""legacy_peer_frames":1"#));
+    }
+
+    #[test]
     fn snapshot_root_frame_hex_round_trips_into_resume() {
         // The ledger persists the snapshot's canonical ROOT re-encode; feeding
-        // it back through resume() must lock byte-identically.
-        let data = vec![0x66u8; 2500];
+        // it back through resume() must lock cleanly.
+        let data = incompressible(4096, 77);
         let mut sender = Af2Sender::new(
             vec![(KIND_FILE, "hex.bin".to_string(), data)],
             SenderConfig::default(),
@@ -1090,24 +1343,12 @@ mod tests {
         let root_frame = sender.next_frame().unwrap();
         let mut session = ReceiverSession::new();
         session.ingest(&root_frame);
-        let snap = session.snapshot_json();
-        assert!(snap.contains("\"root_frame_hex\":\""));
-        let hex = snap
-            .split("\"root_frame_hex\":\"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .unwrap_or_default();
-        assert!(!hex.is_empty());
-        let decoded: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
-        assert_eq!(
-            decoded, root_frame,
-            "canonical re-encode must be byte-identical"
-        );
+        let decoded = snapshot_root_bytes(&session);
+        let parsed = af2::Af2Frame::from_bytes(&decoded).unwrap();
+        assert_eq!(parsed.frame_type, af2::FrameType::Root);
         let mut resumed = ReceiverSession::new();
         assert!(resumed.resume(&decoded, &[]));
+        assert_eq!(snapshot_root_bytes(&resumed), decoded);
     }
 
     #[test]
@@ -1115,9 +1356,9 @@ mod tests {
         // The host-side spill re-verification failure path: invalidate must
         // drop completion so a re-supplied chunk can complete again (the
         // pre-fix engine kept completed_count, wedging completion true).
-        let data = vec![0x11u8; 2500];
+        let data = incompressible(4096, 88);
         let mut sender = Af2Sender::new(
-            vec![(KIND_FILE, "inv.bin".to_string(), data)],
+            vec![(KIND_FILE, "inv.bin".to_string(), data.clone())],
             SenderConfig::default(),
         )
         .unwrap();
@@ -1135,7 +1376,7 @@ mod tests {
         assert!(completed, "chunk must complete");
         assert!(session.is_complete());
         assert_eq!(session.last_completed_chunk_index(), Some(0));
-        assert_eq!(session.assemble_chunk(0), Some(vec![0x11; 2500]));
+        assert_eq!(session.assemble_chunk(0), Some(data));
         // Host drained + forgot the chunk, then re-verification failed.
         assert!(session.forget_chunk(0));
         assert!(session.completed_chunks.is_empty());
@@ -1155,5 +1396,24 @@ mod tests {
             }
         }
         assert!(recompleted);
+    }
+
+    #[test]
+    fn inline_small_completes_session_in_one_frame() {
+        let data = b"instant 1-frame transfer via INLINE_SMALL".to_vec();
+        let mut sender = Af2Sender::new(
+            vec![(KIND_FILE, "tiny.txt".to_string(), data.clone())],
+            SenderConfig::default(),
+        )
+        .unwrap();
+        let frame = sender.next_frame().unwrap();
+        let mut session = ReceiverSession::new();
+        let word = session.ingest(&frame);
+        let (complete, accepted, manifest_ready, chunk_ready) = bits(word);
+        assert!(complete && accepted && manifest_ready && chunk_ready);
+        assert_eq!(session.last_completed_chunk_index(), Some(0));
+        let stream = session.assemble_all().unwrap();
+        assert_eq!(stream, data);
+        assert!(session.verify_final_stream(&stream));
     }
 }

@@ -15,6 +15,85 @@ export interface SyncHandleLike {
   getSize(): number
 }
 
+const SYMBOL_FILE = "af2-symbols.tmp"
+const SYMBOL_LIMIT = 512 * 1024 * 1024
+
+const EQUATIONS_RE = /^af2-[0-9a-f]{32}[.]afq$/
+const EQUATIONS_MAX_AGE = 7 * 24 * 3600 * 1000
+const EQUATIONS_LIMIT = 65 * 1024 * 1024 // Protocol ring <=64 MiB plus its index.
+
+/** Never share sync handles. A failed optional cache can safely be dropped.
+ * The volatile scratch file is always truncated. AFQ1 survives worker death. */
+async function openCache(
+  dir: FileSystemDirectoryHandle | null, name: string, limit: number, persistent: boolean
+) {
+  if (!dir || !Number.isSafeInteger(limit) || limit < 0 || (!persistent && !limit)) return null
+  let handle: (SyncHandleLike & { truncate(size: number): void }) | undefined
+  const close = () => {
+    if (!persistent) {
+      try { handle?.truncate(0) } catch {}
+    }
+    try { handle?.close() } catch {}
+    handle = undefined
+  }
+  try {
+    const file = await dir.getFileHandle(name, { create: limit > 0 })
+    const sync = await file.createSyncAccessHandle()
+    handle = sync
+    if (!persistent) sync.truncate(0)
+    const capacity = persistent ? Math.min(EQUATIONS_LIMIT, Math.max(limit, sync.getSize())) : limit
+    if (!capacity) {
+      close()
+      return null
+    }
+    return {
+      capacity, close,
+      exchange(at: number, data: Uint8Array, write: boolean): boolean {
+        if (!handle || !Number.isSafeInteger(at) || at < 0 || at + data.byteLength > capacity) return false
+        try {
+          if (persistent && write && !data.byteLength) {
+            // AFQ1 control operations from the Rust worker bridge.
+            if (at === 0) handle.truncate(0)
+            else if (at !== 1) return false
+            handle.flush()
+            return true
+          }
+          const n = write ? handle.write(data, { at }) : handle.read(data, { at })
+          // Short reads are normal for a fresh header or a torn page. Keep
+          // the handle open to allow later good pages and new writes.
+          if (persistent || n === data.byteLength) return n === data.byteLength
+        } catch {}
+        close()
+        return false
+      },
+    }
+  } catch {
+    close()
+    return null
+  }
+}
+
+export async function openSymbolScratch(
+  dir: FileSystemDirectoryHandle | null,
+  rawBytes: number,
+  storage?: Pick<StorageManager, "estimate">,
+  capacity = SYMBOL_LIMIT,
+) {
+  try {
+    const estimate = await storage?.estimate?.()
+    if (estimate?.quota != null && estimate.quota - (estimate.usage ?? 0) < rawBytes + capacity) return null
+    return openCache(dir, SYMBOL_FILE, Math.min(SYMBOL_LIMIT, capacity), false)
+  } catch { return null }
+}
+
+export async function openEquationStore(
+  dir: FileSystemDirectoryHandle | null, transferId: string, limit: number,
+) {
+  const name = "af2-" + transferId + ".afq"
+  if (!EQUATIONS_RE.test(name)) return null
+  return openCache(dir, name, Math.min(EQUATIONS_LIMIT, limit), true)
+}
+
 export type ChunkStorage = "disk" | "memory"
 
 const MAX_MEMORY_FALLBACK_BYTES = 64 * 1024 * 1024
@@ -88,6 +167,8 @@ export class ChunkStore {
       this.completedIndices.clear()
       this.preserveReleasedBacking = false
       this.opfsFile = null
+      this.opfsFreeBytes = null
+      this.opfsWritesSinceEstimate = 0
       this.opfsDir = dir
       this.transferId = transferIdHex
     }
@@ -95,25 +176,56 @@ export class ChunkStore {
     if (!dir || !transferIdHex) return
     try {
       const fileName = `af2-${transferIdHex}.partial`
+      this.opfsFile = create
+        ? await dir.getFileHandle(fileName, { create: true })
+        : await dir.getFileHandle(fileName)
+      // Do not erase the delivery marker or invalidate a resumed journal if
+      // another tab owns this backing. A lock failure is not a missing file.
+      const backing = this.opfsFile as FileSystemFileHandle & {
+        createSyncAccessHandle?: () => Promise<SyncHandleLike>
+      }
+      if (typeof backing.createSyncAccessHandle === "function") {
+        this.syncHandle = await backing.createSyncAccessHandle()
+      } else if (!create) {
+        throw new Error("当前浏览器无法读取断点文件")
+      }
       releasedBackingAt.delete(fileName)
       // A (re)activated transfer owns this backing again. Remove a prior
       // delivery marker so a later orphan sweep cannot mistake live receive
       // storage for a grace-period download.
       try { await dir.removeEntry(`af2-${transferIdHex}${RELEASE_MARKER_SUFFIX}`) } catch {}
-      this.opfsFile = create
-        ? await dir.getFileHandle(fileName, { create: true })
-        : await dir.getFileHandle(fileName)
-      // createSyncAccessHandle is exclusive and Worker-only. Acquire it once
-      // per transfer and keep it until discard/relock.
-      if (typeof (this.opfsFile as any).createSyncAccessHandle === "function") {
-        this.syncHandle = await (this.opfsFile as any).createSyncAccessHandle()
-      }
       this.opfsFreeBytes = await this.estimateOpfsFreeBytes()
       this.opfsWritesSinceEstimate = 0
-    } catch {
-      this.opfsFile = null
-      this.syncHandle = null
+    } catch (error) {
+      const missing = !this.opfsFile && error instanceof Error && error.name === "NotFoundError"
+      if (this.opfsFile || (!create && !missing)) {
+        this.detach()
+        throw new Error(`AF2_STORAGE_FATAL: 无法独占打开临时文件，请关闭其他接收页后重试。已保留断点。${String(error)}`)
+      }
     }
+  }
+
+  /** Probe real worker-side sync access immediately after lock. Only count
+   * growth on resume, including when the last chunk was received first. */
+  async preflight(dir: FileSystemDirectoryHandle | null, tid: string, total: number) {
+    if (!Number.isSafeInteger(total) || total <= 0 || !/^[0-9a-f]{32}$/.test(tid)) {
+      throw new Error("AF2_STORAGE_FATAL: 传输标识或文件大小无效")
+    }
+    await this.init(dir, tid)
+    if (!this.syncHandle) {
+      if (total > MAX_MEMORY_FALLBACK_BYTES) {
+        throw new Error("AF2_STORAGE_FATAL: 此环境无法使用 OPFS，文件超过 64 MiB 内存上限。请在本机 localhost、HTTPS 或 Android / Windows 客户端接收。")
+      }
+      return null
+    }
+    let remaining: number
+    try { remaining = Math.max(0, total - this.syncHandle.getSize()) }
+    catch { throw new Error("AF2_STORAGE_FATAL: 临时文件已不可访问，已保留断点") }
+    if (this.opfsFreeBytes !== null && remaining > this.opfsFreeBytes) {
+      const need = Math.ceil((remaining - this.opfsFreeBytes) / 1048576)
+      throw new Error("AF2_STORAGE_FATAL: 浏览器存储配额不足，至少还需 " + need + " MiB。请释放空间后重试。")
+    }
+    return { remaining, free: this.opfsFreeBytes }
   }
 
   private async estimateOpfsFreeBytes(): Promise<number | null> {
@@ -161,7 +273,17 @@ export class ChunkStore {
       // Free-space preflight against the last quota estimate (refreshed every
       // 64 durable writes): fail early with the fatal channel instead of an
       // opaque QuotaExceededError mid-transfer.
-      if (this.opfsFreeBytes !== null && bytes.byteLength > this.opfsFreeBytes) {
+      // Rewriting a bad chunk or filling an already extended sparse range
+      // does not grow the file. Do not charge the same bytes a second time.
+      let growth = 0
+      if (this.opfsFreeBytes !== null) {
+        try {
+          growth = Math.min(bytes.byteLength, Math.max(0, at + bytes.byteLength - this.syncHandle.getSize()))
+        } catch {
+          throw new Error("AF2_STORAGE_FATAL: 临时文件已不可访问，已保留断点")
+        }
+      }
+      if (this.opfsFreeBytes !== null && growth > this.opfsFreeBytes) {
         throw new Error("AF2_STORAGE_FATAL: OPFS 存储空间不足")
       }
       try {
@@ -176,12 +298,13 @@ export class ChunkStore {
         this.memory.delete(index)
         this.completedIndices.add(index)
         if (this.opfsFreeBytes !== null) {
-          this.opfsFreeBytes = Math.max(0, this.opfsFreeBytes - bytes.byteLength)
+          this.opfsFreeBytes = Math.max(0, this.opfsFreeBytes - growth)
         }
         if (++this.opfsWritesSinceEstimate >= 64) {
           this.opfsWritesSinceEstimate = 0
+          const handle = this.syncHandle
           void this.estimateOpfsFreeBytes().then((free) => {
-            if (free !== null) this.opfsFreeBytes = free
+            if (free !== null && handle === this.syncHandle) this.opfsFreeBytes = free
           })
         }
         return "disk"
@@ -246,8 +369,8 @@ export class ChunkStore {
         const target = out.subarray(copied, copied + toCopy)
         const read = this.syncHandle.read(target, { at: currentOffset })
         if (read !== toCopy) return null
-      } catch {
-        return null
+      } catch (error) {
+        throw new Error(`AF2_STORAGE_FATAL: 读取断点文件失败，已保留断点。${String(error)}`)
       }
       copied += toCopy
     }
@@ -390,6 +513,13 @@ export class ChunkStore {
     }
   }
 
+  /** A transient lock failure must not turn every journal bit into a hash failure. */
+  requireDurableReads(): void {
+    if (this.opfsFile && this.diskIndices.size && !this.syncHandle) {
+      throw new Error("AF2_STORAGE_FATAL: 无法重新打开断点文件，请稍后重试")
+    }
+  }
+
   markResumed(indices: number[]): void {
     for (const i of indices) {
       this.completedIndices.add(i)
@@ -495,6 +625,15 @@ export class OpfsJournal {
   private opfsDir: FileSystemDirectoryHandle | null = null
   private transferId = ""
   private journalFile: FileSystemFileHandle | null = null
+  /**
+   * Exclusive sync handle held while bound (worker-only API). Appends then
+   * are a single O(1) `write(line, { at: getSize() })` + flush instead of
+   * re-writing the WHOLE ledger per chunk via createWritable (the old
+   * append path was O(n) per commit → O(n²) write amplification over a
+   * long transfer). Environments/mocks without createSyncAccessHandle keep
+   * the createWritable fallback.
+   */
+  private syncHandle: SyncHandleLike | null = null
 
   /** Create a fresh ledger exactly once for a transfer. Repeated init calls
    * append to the already-bound file rather than truncating it. */
@@ -510,6 +649,7 @@ export class OpfsJournal {
       throw new Error("AF2_STORAGE_FATAL: 断点日志头字段无效")
     }
 
+    this.closeSyncHandle()
     this.opfsDir = dir
     this.transferId = transferIdHex
     this.journalFile = null
@@ -523,8 +663,12 @@ export class OpfsJournal {
       await w.write(header)
       await w.close()
       w = null
+      // Header is durable — switch appends over to the O(1) sync path when
+      // the engine supports it.
+      await this.acquireSyncHandle()
     } catch (err) {
       try { await w?.abort?.() } catch {}
+      this.closeSyncHandle()
       this.journalFile = null
       throw new Error(`AF2_STORAGE_FATAL: 断点日志初始化失败: ${String(err)}`)
     }
@@ -534,16 +678,40 @@ export class OpfsJournal {
   async openExisting(dir: FileSystemDirectoryHandle | null, transferIdHex: string): Promise<void> {
     if (this.transferId === transferIdHex && this.opfsDir === dir && this.journalFile) return
 
+    this.closeSyncHandle()
     this.opfsDir = dir
     this.transferId = transferIdHex
     this.journalFile = null
     if (!dir || !transferIdHex) return
     try {
       this.journalFile = await dir.getFileHandle(`af2-${transferIdHex}.ledger.jsonl`)
+      await this.acquireSyncHandle()
     } catch (err) {
       this.journalFile = null
       throw new Error(`AF2_STORAGE_FATAL: 无法打开断点日志: ${String(err)}`)
     }
+  }
+
+  private async acquireSyncHandle(): Promise<void> {
+    this.syncHandle = null
+    if (!this.journalFile) return
+    const fh = this.journalFile as any
+    if (typeof fh.createSyncAccessHandle !== "function") return
+    try {
+      this.syncHandle = await fh.createSyncAccessHandle()
+    } catch {
+      // Exclusive-handle contention or an engine restriction: the
+      // createWritable fallback below stays correct, just slower.
+      this.syncHandle = null
+    }
+  }
+
+  private closeSyncHandle(): void {
+    if (!this.syncHandle) return
+    try {
+      this.syncHandle.close()
+    } catch {}
+    this.syncHandle = null
   }
 
   async commit(index: number): Promise<void> {
@@ -562,12 +730,14 @@ export class OpfsJournal {
 
   /** No open writer survives append/init; unbind without deleting resume data. */
   detach(): void {
+    this.closeSyncHandle()
     this.journalFile = null
     this.opfsDir = null
     this.transferId = ""
   }
 
   async discard(): Promise<void> {
+    this.closeSyncHandle()
     if (this.opfsDir && this.transferId) {
       try {
         await this.opfsDir.removeEntry(`af2-${this.transferId}.ledger.jsonl`)
@@ -589,12 +759,32 @@ export class OpfsJournal {
     if (!this.journalFile) {
       throw new Error("AF2_STORAGE_FATAL: 断点日志尚未持久化")
     }
+    const line = JSON.stringify(record) + "\n"
+    const lineBytes = new TextEncoder().encode(line)
+    if (this.syncHandle) {
+      // O(1) append: one positioned write at the current end + flush. No
+      // whole-file rewrite, no getFile() snapshot race.
+      try {
+        const size = this.syncHandle.getSize()
+        if (size < 0 || size > MAX_LEDGER_BYTES - lineBytes.byteLength) {
+          throw new Error("断点日志超过安全上限")
+        }
+        const written = this.syncHandle.write(lineBytes, { at: size })
+        if (written !== lineBytes.byteLength) {
+          throw new Error(`short journal write: ${written}/${lineBytes.byteLength}`)
+        }
+        this.syncHandle.flush()
+      } catch (err) {
+        throw new Error(`AF2_STORAGE_FATAL: 断点日志写入失败: ${String(err)}`)
+      }
+      return
+    }
+    // Fallback for engines without createSyncAccessHandle (and the test
+    // mocks that predate it): rewrite-with-seek append. O(n) per commit.
     let w: any = null
     try {
       const size = (await this.journalFile.getFile()).size
-      const line = JSON.stringify(record) + "\n"
-      const lineBytes = new TextEncoder().encode(line).byteLength
-      if (size < 0 || size > MAX_LEDGER_BYTES - lineBytes) {
+      if (size < 0 || size > MAX_LEDGER_BYTES - lineBytes.byteLength) {
         throw new Error("断点日志超过安全上限")
       }
       w = await (this.journalFile as any).createWritable({ keepExistingData: true })
@@ -778,6 +968,24 @@ export async function sweepOrphanPartials(
     }> = []
     for await (const [name, handle] of (dir as any).entries()) {
       if (typeof name !== "string" || handle.kind !== "file") continue
+      if (EQUATIONS_RE.test(name)) {
+        try {
+          const f = await handle.getFile()
+          if (!f.size || (f.lastModified > 0 && Date.now() - f.lastModified > EQUATIONS_MAX_AGE)) {
+            // OPFS refuses removal if a live receiver owns the exclusive handle.
+            await dir.removeEntry(name)
+          }
+        } catch {}
+        continue
+      }
+      if (name === SYMBOL_FILE) {
+        // Locked handles belong to live workers. Never unlink their file.
+        try {
+          const sync = await handle.createSyncAccessHandle()
+          try { sync.truncate(0) } finally { sync.close() }
+        } catch {}
+        continue
+      }
       const ledgerMatch = LEDGER_NAME_RE.exec(name)
       const markerMatch = RELEASE_MARKER_NAME_RE.exec(name)
       const partialMatch = PARTIAL_NAME_RE.exec(name)

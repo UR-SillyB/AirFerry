@@ -712,3 +712,12 @@
   .camera-video { height: clamp(400px, 56vh, 720px); }
   .modal-content.history-modal { max-width: 640px; }
 }
+
+.source-select { overflow-y: auto; justify-content: safe center; }
+.source-option:disabled { opacity: .58; cursor: not-allowed; }
+.scan-state { width: 100%; font-size: 13px; color: var(--color-text-secondary); line-height: 1.6; }
+.scan-advice { color: var(--color-text); }
+@media (max-width: 520px), (max-height: 680px) {
+  .source-select { padding: 10px; gap: 8px; }
+  .source-option { padding: 9px 12px; }
+}

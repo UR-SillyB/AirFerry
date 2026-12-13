@@ -15,10 +15,14 @@ include("${AIRFERRY_ZXING_CORE_DIR}/zxing-source.cmake")
 airferry_add_zxing()
 add_library(airferry_zxing SHARED
     zxing_capi.cpp
+    dxgi_capture.cpp
     "${AIRFERRY_ZXING_CORE_DIR}/airferry_zxing_core.cpp"
 )
 target_include_directories(airferry_zxing PRIVATE "${AIRFERRY_ZXING_CORE_DIR}")
 target_link_libraries(airferry_zxing PRIVATE ZXing::ZXing)
+if(WIN32)
+    target_link_libraries(airferry_zxing PRIVATE d3d11 dxgi)
+endif()
 
 if(MSVC)
     target_compile_options(airferry_zxing PRIVATE /O2 /EHsc)

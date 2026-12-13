@@ -36,6 +36,33 @@ pub const CODEC_RAW: u8 = 0;
 pub const CODEC_ZSTD: u8 = 1;
 pub const CODEC_XZ: u8 = 2;
 
+/// Optional chunk `OBJECT_META` TLV (`0x0201`): 4-byte sender sweep progress
+/// (`epoch: u16 BE || remaining_chunks_in_sweep: u16 BE`).
+pub const META_TLV_SWEEP_INFO: u16 = 0x0201;
+
+pub fn encode_sweep_info_tlv(epoch: u32, remaining_chunks: u32) -> crate::tlv::Tlv {
+    let ep = u16::try_from(epoch).unwrap_or(u16::MAX);
+    let rem = u16::try_from(remaining_chunks).unwrap_or(u16::MAX);
+    let mut value = Vec::with_capacity(4);
+    value.extend_from_slice(&ep.to_be_bytes());
+    value.extend_from_slice(&rem.to_be_bytes());
+    crate::tlv::Tlv {
+        type_id: META_TLV_SWEEP_INFO,
+        value,
+    }
+}
+
+pub fn parse_sweep_info(extensions: &[crate::tlv::Tlv]) -> Option<(u16, u16)> {
+    let tlv = extensions.iter().find(|t| t.type_id == META_TLV_SWEEP_INFO)?;
+    if tlv.value.len() != 4 {
+        return None;
+    }
+    Some((
+        u16::from_be_bytes([tlv.value[0], tlv.value[1]]),
+        u16::from_be_bytes([tlv.value[2], tlv.value[3]]),
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectMetaRecord {
     pub role: u8,
@@ -90,6 +117,42 @@ impl ObjectMetaRecord {
         )
     }
 
+    /// True when two META records describe the exact same coded object
+    /// (ignoring optional live-sweep telemetry TLVs such as `0x0201`).
+    pub fn same_coding_identity(&self, other: &Self) -> bool {
+        if self.role != other.role
+            || self.transfer_id != other.transfer_id
+            || self.object_index != other.object_index
+            || self.codec_id != other.codec_id
+            || self.fec_id != other.fec_id
+            || self.oti != other.oti
+            || self.raw_hash != other.raw_hash
+            || self.encoded_hash != other.encoded_hash
+        {
+            return false;
+        }
+        let mut a = self.extensions.iter().filter(|t| t.type_id != META_TLV_SWEEP_INFO);
+        let mut b = other.extensions.iter().filter(|t| t.type_id != META_TLV_SWEEP_INFO);
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return true,
+                (Some(x), Some(y)) if x == y => continue,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Canonical coding bytes without optional telemetry TLVs (stable across
+    /// epochs for equation-journal and scratch matching).
+    pub fn encode_canonical(&self) -> Result<Vec<u8>, MetaError> {
+        if !self.extensions.iter().any(|t| t.type_id == META_TLV_SWEEP_INFO) {
+            return self.encode();
+        }
+        let mut copy = self.clone();
+        copy.extensions.retain(|t| t.type_id != META_TLV_SWEEP_INFO);
+        copy.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, MetaError> {
         if self.role != ROLE_MANIFEST && self.role != ROLE_CHUNK {
             return Err(MetaError::BadRole(self.role));
@@ -100,7 +163,10 @@ impl ObjectMetaRecord {
         if ![CODEC_RAW, CODEC_ZSTD, CODEC_XZ].contains(&self.codec_id) {
             return Err(MetaError::BadCodec(self.codec_id));
         }
-        if self.role == ROLE_MANIFEST && self.codec_id != CODEC_RAW {
+        if self.role == ROLE_MANIFEST
+            && self.codec_id != CODEC_RAW
+            && self.codec_id != CODEC_ZSTD
+        {
             return Err(MetaError::ManifestNotRaw(self.codec_id));
         }
         let ext = crate::tlv::encode_tlvs(&self.extensions)?;
@@ -217,9 +283,10 @@ mod tests {
 
     #[test]
     fn rejects_violations() {
+        assert!(sample(ROLE_MANIFEST, CODEC_ZSTD).encode().is_ok());
         assert!(matches!(
-            sample(ROLE_MANIFEST, CODEC_ZSTD).encode(),
-            Err(MetaError::ManifestNotRaw(1))
+            sample(ROLE_MANIFEST, CODEC_XZ).encode(),
+            Err(MetaError::ManifestNotRaw(2))
         ));
         let mut m = sample(ROLE_CHUNK, CODEC_ZSTD);
         m.fec_id = 2;

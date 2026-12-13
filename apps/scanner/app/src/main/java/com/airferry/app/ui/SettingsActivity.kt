@@ -1,6 +1,7 @@
 package com.airferry.app.ui
 
 import android.os.Bundle
+import com.airferry.app.BuildConfig
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -30,7 +31,7 @@ class SettingsActivity : ComponentActivity() {
     @Composable
     private fun SettingsScreen() {
         val prefs = remember { getSharedPreferences("airferry", MODE_PRIVATE) }
-        var redundancy by remember { mutableFloatStateOf(prefs.getInt("default_redundancy", 5).toFloat()) }
+        var redundancy by remember { mutableFloatStateOf(prefs.getInt("default_redundancy", BuildConfig.PHONE_PARITY).toFloat()) }
 
         // 折叠内屏/平板：内容列限宽居中，safeDrawing insets 避开系统栏/挖孔。
         Box(

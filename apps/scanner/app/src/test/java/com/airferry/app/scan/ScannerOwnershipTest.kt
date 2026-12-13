@@ -62,4 +62,42 @@ class ScannerOwnershipTest {
         assertTrue(publication.blocksIngest())
         assertNull(publication.enqueue())
     }
+
+    @Test
+    fun failReportsOwnershipAndSettlesOnlyTheMatchingQueuedTicket() {
+        val publication = ReceivePublication<String>()
+        val ticket = publication.enqueue()!!
+        assertTrue(publication.isOwned(ticket))
+        assertTrue(publication.fail(ticket)) // matched Queued -> transitioned
+        assertFalse(publication.fail(ticket)) // already settled: not a fresh owner
+        assertFalse(publication.isOwned(ticket))
+
+        publication.reopen()
+        val next = publication.enqueue()!!
+        assertNotEquals(ticket, next)
+        assertTrue(publication.fail(next, retry = true)) // Queued -> Idle
+        assertEquals(ReceivePublication.State.Idle, publication.state)
+        assertFalse(publication.fail(next)) // no longer Queued
+    }
+
+    @Test
+    fun staleFailAfterResetIsRejectedAndLeavesTheFreshSessionAlone() {
+        val publication = ReceivePublication<String>()
+        val ticket = publication.enqueue()!!
+        // 重扫 while the recovery ticket is still in flight: reset invalidates
+        // the ticket without settling it.
+        publication.reset()
+        assertFalse(publication.isOwned(ticket))
+        // The stale recovery task's fail must report "not mine" …
+        assertFalse(publication.fail(ticket))
+        // … and must not disturb the fresh Idle state (ingest stays open).
+        assertEquals(ReceivePublication.State.Idle, publication.state)
+        assertFalse(publication.blocksIngest())
+        // A newer completion still owns the publication and settles normally.
+        val next = publication.enqueue()!!
+        assertNotEquals(ticket, next)
+        assertTrue(publication.isOwned(next))
+        assertTrue(publication.fail(next))
+        assertEquals(ReceivePublication.State.Failed, publication.state)
+    }
 }

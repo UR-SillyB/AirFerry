@@ -48,6 +48,9 @@ wasm-bindgen = { version = "=0.2.92", optional = true }
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "0.21", optional = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { version = "3", optional = true }
+
 [features]
 default = []
 # The wasm bindings return hand-rolled JSON strings (escape_json_str), so this
@@ -55,9 +58,6 @@ default = []
 wasm = ["dep:wasm-bindgen"]
 # JNI bindings for Android. `pub mod jni` is additionally gated on
 # target_os = "android" in lib.rs.
-jni = ["dep:jni"]
-# Plain C ABI export (`#[no_mangle] extern "C"`) for the Windows client's
-# P/Invoke. An empty feature: it only switches the `cffi` module in,
-# adds no new dependency, and relies on the already-declared `cdylib` crate-type
-# to emit `transfer_engine.dll` on Windows targets.
-cffi = []
+jni = ["dep:jni", "dep:tempfile"]
+# Windows P/Invoke with optional disk-backed symbol storage.
+cffi = ["dep:tempfile"]

@@ -1,4 +1,5 @@
 import java.util.Properties
+import groovy.json.JsonSlurper
 
 plugins {
     id("com.android.application")
@@ -19,6 +20,10 @@ val releaseSigningReady = releaseSigningKeys.all {
     !keystoreProperties.getProperty(it).isNullOrBlank()
 } && keystoreProperties.getProperty("storeFile")?.let { rootProject.file(it).isFile } == true
 
+// Share the web/video carriers, density and protection settings. A phone
+// acting as the display uses fewer tiles and a lower refresh rate.
+val senderProfiles = JsonSlurper().parse(rootProject.file("../../core/qr-protocol/profiles.json")) as Map<*, *>
+
 android {
     namespace = "com.airferry.app"
     compileSdk = 34
@@ -27,8 +32,16 @@ android {
         applicationId = "com.airferry.app"
         minSdk = 29          // Android 10+
         targetSdk = 34
-        versionCode = 21
-        versionName = "1.2.7"
+        versionCode = 27
+        versionName = "2.0.0"
+
+        for (name in listOf("phone", "stable", "qr", "remote", "recovery")) {
+            val profile = senderProfiles[name] as Map<*, *>
+            val prefix = name.uppercase()
+            buildConfigField("int", "${prefix}_SYMBOL", profile["symbolSize"].toString())
+            buildConfigField("int", "${prefix}_PARITY", profile["redundancyPct"].toString())
+            buildConfigField("int", "${prefix}_MODE", if (profile["codeMode"] == "afgrid") "1" else "0")
+        }
 
         // Native build: ZXing-C++ via CMake + JNI bridge.
         externalNativeBuild {
@@ -97,6 +110,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.14"
@@ -130,10 +144,31 @@ val compileRustJni = tasks.register<Exec>("compileRustJni") {
                 environment(v, value)
             }
         }
+        // 16 KiB LOAD-segment alignment: devices with 16 KiB page kernels
+        // refuse to dlopen a .so whose LOAD segments are only 4 KiB aligned.
+        // Older NDK linkers default to 4 KiB, so pin the linker's max page
+        // size explicitly. Target-specific RUSTFLAGS take precedence over a
+        // plain RUSTFLAGS, and any value already exported by the shell is
+        // preserved (appended, not replaced).
+        val pageSizeFlag = "-C link-args=-Wl,-z,max-page-size=16384"
+        val existingRustFlags = System.getenv("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS")
+        environment(
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
+            if (existingRustFlags.isNullOrBlank()) pageSizeFlag
+            else "$existingRustFlags $pageSizeFlag"
+        )
     }
-    // Up-to-date check: skip the cargo invocation entirely when core/ sources
-    // and this task's command line haven't changed since the .so was produced.
-    inputs.dir(rootProject.file("../../core"))
+    // Up-to-date check: skip the cargo invocation entirely when the Rust
+    // build graph and this task's command line haven't changed since the .so
+    // was produced. Narrowed to the four workspace crates that make up
+    // `transfer-engine --features jni` (raptorq-core / qr-protocol / af2 are
+    // its only path dependencies): core/zxing-decoder (C++ ZXing, built by
+    // CMake, not cargo) and core/testdata (golden fixtures) can no longer
+    // trigger pointless native rebuilds.
+    inputs.dir(rootProject.file("../../core/af2"))
+    inputs.dir(rootProject.file("../../core/qr-protocol"))
+    inputs.dir(rootProject.file("../../core/raptorq-core"))
+    inputs.dir(rootProject.file("../../core/transfer-engine"))
     inputs.file(rootProject.file("../../Cargo.toml"))
     inputs.file(rootProject.file("../../Cargo.lock"))
     outputs.file(rootProject.file("app/src/main/jniLibs/arm64-v8a/libtransfer_engine.so"))
@@ -182,10 +217,15 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     // CameraX — real-time video stream scanning (ImageAnalysis).
-    implementation("androidx.camera:camera-core:1.3.4")
-    implementation("androidx.camera:camera-camera2:1.3.4")
-    implementation("androidx.camera:camera-lifecycle:1.3.4")
-    implementation("androidx.camera:camera-view:1.3.4")
+    // 1.4.1: camera-core's bundled native libs (libimage_processing_util_jni /
+    // libsurface_util_jni) ship 16 KiB-aligned LOAD segments — the 1.3.x .so
+    // files are only 4 KiB aligned, which Android 15+ 16 KiB-page kernels
+    // refuse to dlopen, and fails the APK 16 KiB alignment gate.
+    val cameraxVersion = "1.4.1"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
 
     // Lifecycle / ViewModel.
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
@@ -195,9 +235,11 @@ dependencies {
     // Coroutines.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // JSON parsing (for JNI progress payloads).
-    implementation("org.json:json:20240303")
-
     // Pure JVM protocol/helper tests (no device or native library required).
+    // org.json: the Android runtime provides org.json itself, so the main
+    // source set compiles against the framework stubs; the real jar is only
+    // needed on the unit-test classpath (the mockable android.jar ships
+    // throwing stubs, and test dependencies shadow them).
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

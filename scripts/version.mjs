@@ -108,7 +108,14 @@ function escapeRe(s) {
  * has no math relationship to the semantic version string, so it's registered
  * here and checked against `build.gradle.kts` + table ordering.
  */
-const versionCodes = [{ version: "1.2.7", code: 21 }]
+const versionCodes = [
+  { version: "1.2.7", code: 21 },
+  { version: "1.2.8", code: 22 },
+  { version: "1.2.9", code: 23 },
+  { version: "1.2.10", code: 24 },
+  // Codes 25 (2.0.0) and 26 (2.0.1) were used by earlier test builds.
+  { version: "2.0.0", code: 27 },
+]
 
 function check() {
   const v = cargoVersion()
@@ -178,7 +185,17 @@ switch (cmd) {
   case "print":
     console.log(cargoVersion())
     break
+  case "print-code": {
+    const v = cargoVersion()
+    const vc = versionCodes.find((e) => e.version === v)
+    if (!vc) {
+      console.error(`✗ no versionCode registered for ${v} — bump it in scripts/version.mjs`)
+      process.exit(1)
+    }
+    console.log(String(vc.code))
+    break
+  }
   default:
-    console.error(`unknown command: ${cmd} (supported: check, print)`)
+    console.error(`unknown command: ${cmd} (supported: check, print, print-code)`)
     process.exit(2)
 }

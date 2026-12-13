@@ -106,12 +106,15 @@ pub fn parse_tlvs(bytes: &[u8]) -> Result<Vec<Tlv>, TlvError> {
 
 /// Receiver-side gate: fail-closed on any unknown Critical TLV.
 pub fn check_unknown_critical(tlvs: &[Tlv]) -> Result<(), TlvError> {
-    // Known types today: the four Entry annotations (all Optional). ROOT /
-    // OBJECT_META / Manifest scopes have no defined TLVs yet, so ANY Critical
-    // type is unknown there and rejects the structure.
+    check_unknown_critical_with(tlvs, &[])
+}
+
+/// Scope-specific Critical TLV gate allowing additional known critical IDs
+/// defined for that scope (e.g. `ROOT_TLV_COMPACT_SYMBOL_T` in ROOT scope).
+pub fn check_unknown_critical_with(tlvs: &[Tlv], extra_known: &[u16]) -> Result<(), TlvError> {
     const KNOWN: [u16; 4] = [TLV_MTIME_MS, TLV_UNIX_MODE, TLV_MIME, TLV_TYPE_CLASS];
     for t in tlvs {
-        if t.is_critical() && !KNOWN.contains(&t.type_id) {
+        if t.is_critical() && !KNOWN.contains(&t.type_id) && !extra_known.contains(&t.type_id) {
             return Err(TlvError::UnknownCritical { type_id: t.type_id });
         }
     }

@@ -25,7 +25,19 @@ public readonly record struct ProgressSnapshot(
     double LossRatio,
     bool Complete,
     bool MetaConfirmed,
-    int SessionMismatchStreak)
+    int SessionMismatchStreak,
+    int UsefulSymbols = 0,
+    int FirstMissingChunk = -1,
+    long ScratchBytes = 0,
+    long CheckpointBytes = 0,
+    long RestoredSymbols = 0,
+    long Evictions = 0,
+    long StorageFaults = 0,
+    long MissingBytes = 0,
+    bool StagingSpaceLow = false,
+    int ObservedSenderChunk = -1,
+    uint SenderEpoch = 0,
+    int SenderChunksRemaining = -1)
 {
     /// <summary>
     /// Parse the progress JSON. Uses <see cref="JsonDocument"/> (zero shared
@@ -55,7 +67,19 @@ public readonly record struct ProgressSnapshot(
             LossRatio: root.GetDouble("loss_ratio"),
             Complete: root.GetBool("complete"),
             MetaConfirmed: root.GetBool("meta_confirmed", defaultValue: false),
-            SessionMismatchStreak: root.GetInt("session_mismatch_streak", defaultValue: 0));
+            SessionMismatchStreak: root.GetInt("session_mismatch_streak", defaultValue: 0),
+            UsefulSymbols: root.GetInt("useful_symbols", root.GetInt("received_symbols")),
+            FirstMissingChunk: root.GetInt("first_missing_chunk", -1),
+            ScratchBytes: root.GetLong("scratch_bytes"),
+            CheckpointBytes: root.GetLong("checkpoint_bytes"),
+            RestoredSymbols: root.GetLong("restored_symbols"),
+            Evictions: root.GetLong("evictions"),
+            StorageFaults: root.GetLong("storage_faults"),
+            MissingBytes: root.GetLong("missing_bytes"),
+            StagingSpaceLow: root.GetBool("staging_space_low"),
+            ObservedSenderChunk: root.GetInt("observed_sender_chunk", -1),
+            SenderEpoch: (uint)Math.Max(0, root.GetLong("sender_epoch")),
+            SenderChunksRemaining: root.GetInt("sender_chunks_remaining", -1));
     }
 
     private static long SaturatingAdd(long left, long right)

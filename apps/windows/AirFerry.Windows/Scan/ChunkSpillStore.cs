@@ -1,4 +1,6 @@
 using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace AirFerry.Windows.Scan;
 
@@ -82,8 +84,13 @@ public sealed class ChunkSpillStore : IDisposable
         // I/O/Flush(true) failure is reported. Withdraw the durable bit first;
         // only a fully flushed replacement may add it back.
         _knownChunks.Remove(index);
+        bool openedNew = _stream is null;
         FileStream fs = _stream ??= new FileStream(
             _path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        if (openedNew)
+        {
+            TryMarkSparse(fs);
+        }
         fs.Seek((long)index * chunkRawSize, SeekOrigin.Begin);
         fs.Write(bytes, 0, bytes.Length);
         // §12 durability invariant: the caller may journal + evict the native
@@ -170,11 +177,25 @@ public sealed class ChunkSpillStore : IDisposable
     /// The partial destination is removed on failure.
     /// </summary>
     public bool CopyRangeToFile(long offset, long size, string destinationPath,
-        int bufferSize = 1024 * 1024)
+        int bufferSize = 1024 * 1024) =>
+        CopyRangeToFile(offset, size, destinationPath, out _, bufferSize);
+
+    public bool CopyRangeToFile(long offset, long size, string destinationPath,
+        out string? sha256Hex, int bufferSize = 1024 * 1024)
     {
+        sha256Hex = null;
         if (offset < 0 || size < 0 || bufferSize <= 0)
         {
             return false;
+        }
+        if (size == 0)
+        {
+            string? emptyDir = Path.GetDirectoryName(destinationPath);
+            if (emptyDir is not null) Directory.CreateDirectory(emptyDir);
+            using var _ = new FileStream(
+                destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            sha256Hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+            return true;
         }
         if (_stream is null && !File.Exists(_path))
         {
@@ -200,6 +221,8 @@ public sealed class ChunkSpillStore : IDisposable
         try
         {
             fs.Seek(offset, SeekOrigin.Begin);
+            using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(
+                System.Security.Cryptography.HashAlgorithmName.SHA256);
             using var output = new FileStream(
                 destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                 bufferSize, FileOptions.SequentialScan | FileOptions.WriteThrough);
@@ -212,13 +235,20 @@ public sealed class ChunkSpillStore : IDisposable
                 int read = fs.Read(buffer, 0, want);
                 if (read <= 0) throw new EndOfStreamException("spill range truncated");
                 output.Write(buffer, 0, read);
+                sha.AppendData(buffer, 0, read);
                 remaining -= read;
             }
             output.Flush(flushToDisk: true);
-            return new FileInfo(destinationPath).Length == size;
+            if (new FileInfo(destinationPath).Length != size)
+            {
+                return false;
+            }
+            sha256Hex = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
+            return true;
         }
         catch
         {
+            sha256Hex = null;
             if (createdDestination)
             {
                 try { File.Delete(destinationPath); } catch { }
@@ -309,4 +339,38 @@ public sealed class ChunkSpillStore : IDisposable
 
     /// <summary>Release the handle; deleting durable data always requires Discard.</summary>
     public void Dispose() => ClosePreservingBacking();
+
+    private const uint FsctlSetSparse = 0x000900C4;
+
+    private static void TryMarkSparse(FileStream fs)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            _ = DeviceIoControl(
+                fs.SafeFileHandle,
+                FsctlSetSparse,
+                IntPtr.Zero,
+                0,
+                IntPtr.Zero,
+                0,
+                out _,
+                IntPtr.Zero);
+        }
+        catch
+        {
+            // Non-NTFS filesystems (e.g. exFAT) may reject FSCTL_SET_SPARSE; ignore cleanly.
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle hDevice,
+        uint dwIoControlCode,
+        IntPtr lpInBuffer,
+        int nInBufferSize,
+        IntPtr lpOutBuffer,
+        int nOutBufferSize,
+        out int lpBytesReturned,
+        IntPtr lpOverlapped);
 }

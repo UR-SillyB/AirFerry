@@ -33,14 +33,21 @@ fn registry() -> &'static Mutex<HashMap<usize, usize>> {
 /// that the host frees via a `(ptr, len)` pair. Returns `ptr` unchanged so
 /// create paths stay one expression.
 pub fn register<T>(ptr: *mut T, len: usize) -> *mut T {
-    registry().lock().expect("ffi handle registry poisoned").insert(ptr as usize, len);
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ptr as usize, len);
     ptr
 }
 
 /// True while `ptr` is a pointer this crate issued and has not yet released.
 /// Null is never live.
 pub fn is_live<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && registry().lock().expect("ffi handle registry poisoned").contains_key(&(ptr as usize))
+    !ptr.is_null()
+        && registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(ptr as usize))
 }
 
 /// Atomically withdraw `ptr`. `Some(len)` when it was live — the caller may
@@ -53,7 +60,7 @@ pub fn take<T>(ptr: *mut T) -> Option<usize> {
     }
     registry()
         .lock()
-        .expect("ffi handle registry poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .remove(&(ptr as usize))
 }
 

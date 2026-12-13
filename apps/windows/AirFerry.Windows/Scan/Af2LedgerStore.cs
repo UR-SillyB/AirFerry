@@ -23,7 +23,12 @@ namespace AirFerry.Windows.Scan;
 /// </summary>
 public sealed class Af2LedgerStore
 {
-    private const int MaxChunkCount = 131_072;
+    /// <summary>
+    /// Wire-legal chunk-count ceiling. Internal so §12 resume callers can
+    /// pre-filter illegal journal indices before handing them to the native
+    /// receiver (audit item A5).
+    /// </summary>
+    internal const int MaxChunkCount = 131_072;
     private const long MaxLedgerBytes = 32L * 1024 * 1024;
     private const int MaxRootFrameBytes = 26 + 2400 + 4;
     private static readonly HashSet<int> LegalChunkRawSizes =
@@ -240,6 +245,9 @@ public sealed class Af2LedgerStore
         try { File.Delete(spill); } catch (IOException) { }
     }
 
+    private static bool EquationName(string file) =>
+        System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(file), "^af2-[0-9a-f]{32}[.]afq$");
+
     public record PendingTransfer(
         string TransferIdHex,
         int ChunkRawSize,
@@ -268,9 +276,18 @@ public sealed class Af2LedgerStore
                         tid,
                         store.ChunkRawSize,
                         store.CompletedIndices.Length,
-                        fi.Length + spillBytes,
+                        fi.Length + spillBytes + (File.Exists(Path.ChangeExtension(spill, "afq"))
+                            ? new FileInfo(Path.ChangeExtension(spill, "afq")).Length : 0L),
                         fi.LastWriteTime));
                 }
+            }
+            var seen = list.Select(t => t.TransferIdHex).ToHashSet(StringComparer.Ordinal);
+            foreach (string path in Directory.EnumerateFiles(dir, "af2-*.afq").Where(EquationName))
+            {
+                var file = new FileInfo(path);
+                string tid = file.Name[4..^4];
+                if (file.Length > 0 && seen.Add(tid))
+                    list.Add(new PendingTransfer(tid, 0, 0, file.Length, file.LastWriteTime));
             }
             return list.OrderByDescending(p => p.LastModified).ToList();
         }
@@ -288,7 +305,7 @@ public sealed class Af2LedgerStore
         {
             foreach (var f in Directory.EnumerateFiles(dir, "af2-*"))
             {
-                if (f.EndsWith(".ledger.jsonl") || f.EndsWith(".partial") || f.EndsWith(".tmp"))
+                if (f.EndsWith(".ledger.jsonl") || f.EndsWith(".partial") || EquationName(f) || f.EndsWith(".tmp"))
                 {
                     try { File.Delete(f); } catch { }
                 }
@@ -340,6 +357,13 @@ public sealed class Af2LedgerStore
         if (!Directory.Exists(dir)) return;
         try
         {
+            DateTime cutoff = DateTime.UtcNow.AddDays(-7);
+            foreach (string path in Directory.EnumerateFiles(dir, "af2-*.afq").Where(EquationName))
+            {
+                var f = new FileInfo(path);
+                if (f.Length == 0 || f.LastWriteTimeUtc < cutoff)
+                    try { f.Delete(); } catch (IOException) { }
+            }
             var validTids = new HashSet<string>(StringComparer.Ordinal);
             foreach (string journal in Directory.EnumerateFiles(dir, "af2-*.ledger.jsonl"))
             {

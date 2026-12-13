@@ -50,6 +50,14 @@ function db(): Promise<IDBDatabase> {
         dbPromise = null
         reject(req.error)
       }
+      // A newer tab/version holding the connection open fires "blocked"; the
+      // success/error events then NEVER arrive. Without this the dbPromise
+      // would hang forever and every cache call (advisory as it is) would
+      // stall the prepare pass on it.
+      req.onblocked = () => {
+        dbPromise = null
+        reject(new Error("IndexedDB 连接被其它标签页阻塞，已降级为缓存未命中"))
+      }
     })
   }
   return dbPromise

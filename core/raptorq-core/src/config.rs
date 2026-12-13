@@ -40,7 +40,9 @@ impl Default for Config {
 
 impl Config {
     pub fn new(symbol_size: u32) -> Result<Self> {
-        if !(MIN_SYMBOL_SIZE..=MAX_SYMBOL_SIZE).contains(&symbol_size) || symbol_size % 8 != 0 {
+        if !(MIN_SYMBOL_SIZE..=MAX_SYMBOL_SIZE).contains(&symbol_size)
+            || !symbol_size.is_multiple_of(8)
+        {
             return Err(crate::Error::InvalidSymbolSize);
         }
         Ok(Self { symbol_size })

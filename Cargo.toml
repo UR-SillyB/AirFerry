@@ -5,12 +5,21 @@ members = [
     "core/qr-protocol",
     "core/transfer-engine",
     "core/af2",
+    "apps/python",
+]
+default-members = [
+    "core/raptorq-core",
+    "core/qr-protocol",
+    "core/transfer-engine",
+    "core/af2",
 ]
 
 [workspace.package]
-version = "1.2.7"
+version = "2.0.0"
 edition = "2021"
-rust-version = "1.75"
+# Locked deps: zrip 0.8.6 requires 1.89; raptorq 2.0.1 & blake3 1.8.6 use
+# Rust edition 2024 (>= 1.85).
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/UR-SillyB/AirFerry"
 description = "Fully offline optical file transfer: browser sender <-> Android scanner via QR video stream."
@@ -39,6 +48,21 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# Python extension wheel profile: inherits release optimizations but disables
+# Cargo symbol stripping. On macOS arm64 (dyld strict LINKEDIT alignment),
+# stripping a cdylib breaks `import airferry` ("mis-aligned LINKEDIT string pool").
+[profile.python-release]
+inherits = "release"
+strip = false
+
+# The external solver's debug mode builds an additional verification matrix
+# and scans it after every elimination step. Use its production algorithm for
+# full-size loss tests. Keep overflow checks and all workspace assertions.
+[profile.test.package.raptorq]
+opt-level = 3
+debug-assertions = false
+overflow-checks = true
+
 [profile.release.package.transfer-engine]
 opt-level = 3
 
@@ -59,6 +83,23 @@ opt-level = 3
 [profile.release.package.fast_qr]
 opt-level = 3
 [profile.release.package.crc32fast]
+opt-level = 3
+# AF2 2.0 hot-path follow-ups: `af2` itself (frame encode/decode, sender
+# playlist, receiver state machine, BLAKE3-bound chunk verification) and the
+# pure-Rust wasm32 chunk codecs (`zrip`/`lzma-rust2` = Zstd/XZ encode,
+# `ruzstd`/`lzma-rs` = Zstd/LZMA decode on the browser receiver) run on every
+# frame / every chunk and must not inherit the size-tuned opt-level="z".
+[profile.release.package.af2]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.zrip]
+opt-level = 3
+[profile.release.package.lzma-rust2]
+opt-level = 3
+[profile.release.package.ruzstd]
+opt-level = 3
+[profile.release.package.lzma-rs]
 opt-level = 3
 
 # Vendored fast_qr with fixed-mask fast path (skips the 8-mask evaluation loop

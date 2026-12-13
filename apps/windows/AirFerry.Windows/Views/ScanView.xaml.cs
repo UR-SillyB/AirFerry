@@ -28,6 +28,18 @@ public partial class ScanView : Page
     private int _previewRenderScheduled;
     private int _activationEpoch;
     private volatile bool _pageActive;
+    // P6: the progress-ring graphics are created ONCE and only their
+    // properties are updated on each 7 Hz tick (the old implementation
+    // cleared and rebuilt the whole visual tree — ellipses, brushes, path
+    // geometry and label — every 140 ms).
+    private const double RingSize = 180;
+    private const double RingStroke = 12;
+    private System.Windows.Shapes.Ellipse? _ringBackdrop;
+    private System.Windows.Shapes.Ellipse? _ringTrack;
+    private System.Windows.Shapes.Path? _ringArc;
+    private PathFigure? _ringFigure;
+    private ArcSegment? _ringArcSegment;
+    private TextBlock? _ringLabel;
 
     /// <param name="continuous">Continuous mode chosen on the device-select page.</param>
     /// <param name="continuousDir">Folder to save into when continuous.</param>
@@ -78,8 +90,30 @@ public partial class ScanView : Page
             IsEnabled = false,
         };
 
-        Loaded += async (_, _) => await StartAsync(_source);
-        Unloaded += async (_, _) => await CleanupAsync();
+        // P2: these are async void event handlers — an escaping exception
+        // would crash the process. Log and degrade instead.
+        Loaded += async (_, _) =>
+        {
+            try
+            {
+                await StartAsync(_source);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ScanView] start failed: {ex}");
+            }
+        };
+        Unloaded += async (_, _) =>
+        {
+            try
+            {
+                await CleanupAsync();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ScanView] cleanup failed: {ex}");
+            }
+        };
     }
 
     private async Task StartAsync(ScanSource source)
@@ -200,76 +234,144 @@ public partial class ScanView : Page
             frame.Pixels, frame.Stride, 0);
     }
 
-    /// <summary>Draw the circular progress ring (0..100) on the overlay canvas.</summary>
+    /// <summary>
+    /// Draw the circular progress ring (0..100) on the overlay canvas.
+    /// P6: the elements (backdrop, track, arc path + its mutable
+    /// PathFigure/ArcSegment, percent label) are built once and reused;
+    /// each call only updates the arc geometry and the label text.
+    /// </summary>
     private void DrawProgressRing(double percent)
     {
-        ProgressCanvas.Children.Clear();
-        double size = 180;
-        double stroke = 12;
-        double radius = (size - stroke) / 2;
-        Point center = new(size / 2, size / 2);
+        if (_ringBackdrop is null)
+        {
+            EnsureProgressRing();
+        }
+        if (_ringBackdrop is null || _ringArc is null ||
+            _ringArcSegment is null || _ringLabel is null)
+        {
+            return;
+        }
+
+        double clamped = Math.Clamp(percent, 0, 100);
+        _ringLabel.Text = $"{clamped:F0}%";
+        double angle = clamped / 100.0 * 360.0;
+        if (angle <= 0)
+        {
+            _ringArc.Visibility = Visibility.Collapsed;
+            return;
+        }
+        _ringArc.Visibility = Visibility.Visible;
+        double radius = (RingSize - RingStroke) / 2;
+        double rad = (angle - 90) * Math.PI / 180.0;
+        _ringArcSegment.Point = new Point(
+            RingSize / 2 + radius * Math.Cos(rad),
+            RingSize / 2 + radius * Math.Sin(rad));
+        _ringArcSegment.IsLargeArc = angle > 180;
+    }
+
+    /// <summary>Build the ring visual tree once (idempotent).</summary>
+    private void EnsureProgressRing()
+    {
+        if (_ringBackdrop is not null)
+        {
+            return;
+        }
+        double stroke = RingStroke;
+        double radius = (RingSize - stroke) / 2;
+        Point center = new(RingSize / 2, RingSize / 2);
 
         // Semi-opaque backdrop keeps the ring readable over any camera image,
         // in both light and dark themes.
-        var backdrop = new System.Windows.Shapes.Ellipse
+        _ringBackdrop = new System.Windows.Shapes.Ellipse
         {
-            Width = size, Height = size,
-            Fill = new SolidColorBrush(Color.FromArgb(0xB3, 0x00, 0x00, 0x00)),
+            Width = RingSize, Height = RingSize,
+            Fill = Freeze(new SolidColorBrush(Color.FromArgb(0xB3, 0x00, 0x00, 0x00))),
         };
-        Canvas.SetLeft(backdrop, 0);
-        Canvas.SetTop(backdrop, 0);
-        ProgressCanvas.Children.Add(backdrop);
+        Canvas.SetLeft(_ringBackdrop, 0);
+        Canvas.SetTop(_ringBackdrop, 0);
+        ProgressCanvas.Children.Add(_ringBackdrop);
 
         // Background ring.
-        var bg = new System.Windows.Shapes.Ellipse
+        _ringTrack = new System.Windows.Shapes.Ellipse
         {
-            Width = size, Height = size,
-            Stroke = new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)),
+            Width = RingSize, Height = RingSize,
+            Stroke = Freeze(new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF))),
             StrokeThickness = stroke,
         };
-        Canvas.SetLeft(bg, 0);
-        Canvas.SetTop(bg, 0);
-        ProgressCanvas.Children.Add(bg);
+        Canvas.SetLeft(_ringTrack, 0);
+        Canvas.SetTop(_ringTrack, 0);
+        ProgressCanvas.Children.Add(_ringTrack);
 
-        // Progress arc (drawn as a Path because WPF has no arc shape).
-        double angle = Math.Clamp(percent, 0, 100) / 100.0 * 360.0;
-        if (angle > 0)
+        // Progress arc (drawn as a Path because WPF has no arc shape). The
+        // figure/segment stay mutable so a tick only moves the endpoint.
+        _ringArcSegment = new ArcSegment
         {
-            double rad = (angle - 90) * Math.PI / 180.0;
-            Point end = new(
-                center.X + radius * Math.Cos(rad),
-                center.Y + radius * Math.Sin(rad));
-            bool largeArc = angle > 180;
-            var arc = new System.Windows.Shapes.Path
-            {
-                Stroke = (Brush)FindResource("AccentFillColorDefaultBrush"),
-                StrokeThickness = stroke,
-                Data = new PathGeometry
-                {
-                    Figures =
-                    {
-                        new PathFigure
-                        {
-                            StartPoint = new(center.X, center.Y - radius),
-                            Segments = { new ArcSegment(end, new Size(radius, radius), 0, largeArc, SweepDirection.Clockwise, true) },
-                        },
-                    },
-                },
-            };
-            ProgressCanvas.Children.Add(arc);
-        }
+            Size = new Size(radius, radius),
+            SweepDirection = SweepDirection.Clockwise,
+            IsSmoothJoin = true,
+        };
+        _ringFigure = new PathFigure
+        {
+            StartPoint = new(center.X, center.Y - radius),
+        };
+        _ringFigure.Segments.Add(_ringArcSegment);
+        _ringArc = new System.Windows.Shapes.Path
+        {
+            Stroke = (Brush)FindResource("AccentFillColorDefaultBrush"),
+            StrokeThickness = stroke,
+            Visibility = Visibility.Collapsed,
+            Data = new PathGeometry { Figures = { _ringFigure } },
+        };
+        ProgressCanvas.Children.Add(_ringArc);
 
         // Percent label.
-        var label = new TextBlock
+        _ringLabel = new TextBlock
         {
-            Text = $"{percent:F0}%",
+            Text = "0%",
             FontSize = 28,
             FontWeight = FontWeights.Bold,
             Foreground = Brushes.White,
         };
-        Canvas.SetLeft(label, center.X - 30);
-        Canvas.SetTop(label, center.Y - 20);
-        ProgressCanvas.Children.Add(label);
+        Canvas.SetLeft(_ringLabel, center.X - 30);
+        Canvas.SetTop(_ringLabel, center.Y - 20);
+        ProgressCanvas.Children.Add(_ringLabel);
+    }
+
+    private static Brush Freeze(Brush brush)
+    {
+        brush.Freeze();
+        return brush;
+    }
+
+    /// <summary>
+    /// P6: tear the ring visual tree down when the page unloads — the next
+    /// activation rebuilds it lazily in <see cref="DrawProgressRing"/>.
+    /// </summary>
+    private void DisposeProgressRing()
+    {
+        if (_ringBackdrop is null)
+        {
+            return;
+        }
+        if (_ringTrack is not null)
+        {
+            ProgressCanvas.Children.Remove(_ringTrack);
+        }
+        if (_ringArc is not null)
+        {
+            ProgressCanvas.Children.Remove(_ringArc);
+        }
+        if (_ringLabel is not null)
+        {
+            ProgressCanvas.Children.Remove(_ringLabel);
+        }
+        ProgressCanvas.Children.Remove(_ringBackdrop);
+        _ringBackdrop = null;
+        _ringTrack = null;
+        _ringArc = null;
+        _ringFigure = null;
+        _ringArcSegment = null;
+        _ringLabel = null;
     }
 
     private void OnTransferCompleted(Models.RecoveryResult result)
@@ -427,6 +529,7 @@ public partial class ScanView : Page
         Interlocked.Increment(ref _activationEpoch);
         _progressTimer.Stop();
         Interlocked.Exchange(ref _latestPreview, null)?.Dispose();
+        DisposeProgressRing();
         try
         {
             await StopPipelineAsync();
@@ -457,5 +560,40 @@ public partial class ScanView : Page
         ScanMetricsText.Text = _vm.ScanMetricsText;
         TransferMetricsText.Text = _vm.TransferMetricsText;
         DrawProgressRing(_vm.Progress);
+        DrawTrackedTiles(_vm.TrackedBoxes, _vm.TrackedFrameWidth, _vm.TrackedFrameHeight);
+    }
+
+    private void DrawTrackedTiles(int[] boxes, int frameWidth, int frameHeight)
+    {
+        TileOverlayCanvas.Children.Clear();
+        double viewW = PreviewImage.ActualWidth;
+        double viewH = PreviewImage.ActualHeight;
+        if (boxes.Length < 4 || frameWidth <= 0 || frameHeight <= 0 || viewW <= 0 || viewH <= 0)
+        {
+            return;
+        }
+        double scale = Math.Min(viewW / frameWidth, viewH / frameHeight);
+        double offX = (TileOverlayCanvas.ActualWidth - frameWidth * scale) * 0.5;
+        double offY = (TileOverlayCanvas.ActualHeight - frameHeight * scale) * 0.5;
+        Brush stroke = (Brush)FindResource("AccentFillColorDefaultBrush");
+        for (int i = 0; i + 3 < boxes.Length; i += 4)
+        {
+            double x0 = offX + boxes[i] * scale;
+            double y0 = offY + boxes[i + 1] * scale;
+            double w = Math.Max(4, (boxes[i + 2] - boxes[i]) * scale);
+            double h = Math.Max(4, (boxes[i + 3] - boxes[i + 1]) * scale);
+            var rect = new System.Windows.Shapes.Rectangle
+            {
+                Width = w,
+                Height = h,
+                Stroke = stroke,
+                StrokeThickness = 2,
+                RadiusX = 3,
+                RadiusY = 3,
+            };
+            Canvas.SetLeft(rect, x0);
+            Canvas.SetTop(rect, y0);
+            TileOverlayCanvas.Children.Add(rect);
+        }
     }
 }

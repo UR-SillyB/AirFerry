@@ -9,7 +9,9 @@ import java.io.File
  *
  * Modern transfers use [ContentStore] under `files/store/` (not purged here).
  * This cleans leftover `cacheDir/recovered_*`, `cacheDir/share/` from older
- * builds, and `cacheDir/af2-entry-stage/` temps from interrupted stagings.
+ * builds, `cacheDir/af2-entry-stage/` temps from interrupted stagings, and
+ * migrates legacy AF2 spill/ledger files out of the trimmable cacheDir into
+ * the durable [Af2TransferStorage] root.
  */
 object CacheCleanup {
 
@@ -39,6 +41,17 @@ object CacheCleanup {
         // Startup may race a scanner acquiring ownership of the same files.
         TransferMaintenance.whenIdle {
             try {
+                // §12 migration: legacy builds kept active spill/ledger files
+                // in cacheDir (trimmable by pm trim-caches). Move referenced
+                // pairs into the durable filesDir root and sweep the orphans
+                // they leave behind, so an in-transfer breakpoint survives
+                // both system cache trimming and the app update itself.
+                val migrated = migrateLegacyAf2Transfers(
+                    cache, Af2TransferStorage.root(app.filesDir)
+                )
+                if (migrated > 0) {
+                    Log.i(TAG, "migrated $migrated legacy AF2 breakpoint(s) out of cacheDir")
+                }
                 cache.listFiles()?.forEach { f ->
                     if (f.name.startsWith(RECOVERED_PREFIX)) {
                         if (f.deleteRecursively()) removed++
@@ -66,6 +79,12 @@ object CacheCleanup {
                 // ContentStore index commit and may be the only recovery copy.
                 val entryStage = File(cache, ENTRY_STAGE_DIR)
                 removed += purgeInterruptedEntryStages(entryStage)
+                // Bound permanently-failed staging attempts by age and total
+                // size so the staging root cannot grow the disk without limit.
+                val evicted = PendingRecoveryStore.evictStaleStages(entryStage)
+                if (evicted > 0) {
+                    Log.i(TAG, "evicted $evicted byte(s) of stale AF2 staging")
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "purgeOnAppStart failed", e)
             }
@@ -73,6 +92,60 @@ object CacheCleanup {
         if (removed > 0) {
             Log.i(TAG, "purged $removed legacy cache entr(y/ies)")
         }
+    }
+
+    /**
+     * Move legacy `cacheDir/af2-<tid>.ledger.jsonl` (+ its `.partial` twin)
+     * pairs into [durableDir] and sweep the orphans they leave behind:
+     *  - a ledger whose transfer the durable root already owns is a stale
+     *    duplicate → delete the legacy copy;
+     *  - a `.partial` without any sibling ledger is a true orphan → delete;
+     *  - stray `af2-*.tmp` header temps → delete;
+     *  - anything whose move failed (I/O error) stays put for the next start.
+     * Returns the number of ledgers migrated.
+     */
+    internal fun migrateLegacyAf2Transfers(legacyDir: File, durableDir: File): Int {
+        if (!legacyDir.isDirectory) return 0
+        val files = legacyDir.listFiles() ?: return 0
+        val legacyTids = files
+            .filter { it.name.startsWith("af2-") && it.name.endsWith(".ledger.jsonl") }
+            .mapTo(mutableSetOf()) { it.name.removePrefix("af2-").removeSuffix(".ledger.jsonl") }
+        var moved = 0
+        for (tid in legacyTids) {
+            val ledger = File(legacyDir, "af2-$tid.ledger.jsonl")
+            val destLedger = File(durableDir, "af2-$tid.ledger.jsonl")
+            if (destLedger.exists()) continue // durable root already owns it
+            try {
+                if (!durableDir.exists()) durableDir.mkdirs()
+                val partial = File(legacyDir, "af2-$tid.partial")
+                val destPartial = File(durableDir, "af2-$tid.partial")
+                if (partial.isFile && !destPartial.exists()) {
+                    java.nio.file.Files.move(
+                        partial.toPath(), destPartial.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+                java.nio.file.Files.move(
+                    ledger.toPath(), destLedger.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+                moved++
+            } catch (_: Exception) {
+                // Keep the pair in cacheDir; retry at the next startup.
+            }
+        }
+        // Sweep orphans/duplicates the migration did not move.
+        legacyDir.listFiles()?.forEach { f ->
+            val n = f.name
+            if (!n.startsWith("af2-")) return@forEach
+            when {
+                n.endsWith(".tmp") -> f.delete()
+                n.endsWith(".partial") &&
+                    n.removePrefix("af2-").removeSuffix(".partial") !in legacyTids -> f.delete()
+                n.endsWith(".ledger.jsonl") && File(durableDir, n).exists() -> f.delete()
+            }
+        }
+        return moved
     }
 
     /** Delete interrupted/partial staging attempts while retaining complete

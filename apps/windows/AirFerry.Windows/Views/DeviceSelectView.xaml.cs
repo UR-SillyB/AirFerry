@@ -17,6 +17,8 @@ public partial class DeviceSelectView : Page
     private IReadOnlyList<ScanSourceOption> _sources = Array.Empty<ScanSourceOption>();
     private string? _continuousDir;
     private bool _suppressToggleEvents;
+    /// <summary>P5: guards against stale/overlapping background enumerations.</summary>
+    private int _deviceEnumEpoch;
 
     public DeviceSelectView()
     {
@@ -99,9 +101,39 @@ public partial class DeviceSelectView : Page
         ContinuousPickButton.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void RefreshDevices()
+    private async void RefreshDevices()
     {
-        IReadOnlyList<DeviceInfo> devices = DeviceEnumerator.Enumerate();
+        // P5: run the DirectShow COM enumeration on its own background STA
+        // thread (DeviceEnumerator.EnumerateAsync) — the UI thread is never
+        // blocked while devices are probed. An epoch guard drops results of
+        // superseded enumerations (double refresh clicks / page teardown).
+        int epoch = Interlocked.Increment(ref _deviceEnumEpoch);
+        RefreshButton.IsEnabled = false;
+        IReadOnlyList<DeviceInfo> devices;
+        try
+        {
+            devices = await DeviceEnumerator.EnumerateAsync();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[DeviceSelect] enumerate failed: {ex}");
+            devices = Array.Empty<DeviceInfo>();
+        }
+        finally
+        {
+            // P2: only the STILL-CURRENT enumeration on a live page may
+            // re-enable the button. A superseded refresh (double click) must
+            // not re-enable it while the newer enumeration is still running,
+            // and a torn-down page must not be touched.
+            if (epoch == Volatile.Read(ref _deviceEnumEpoch) && IsLoaded)
+            {
+                RefreshButton.IsEnabled = true;
+            }
+        }
+        if (epoch != Volatile.Read(ref _deviceEnumEpoch) || !IsLoaded)
+        {
+            return;
+        }
         _sources = ScanSourceOption.Build(devices);
         DeviceList.ItemsSource = _sources;
         EmptyStateBar.Visibility = devices.Count == 0

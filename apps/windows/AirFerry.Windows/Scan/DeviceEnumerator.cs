@@ -41,6 +41,13 @@ public static class DeviceEnumerator
     /// are attached or enumeration fails — the UI shows an "attach a device"
     /// message rather than throwing.
     /// </summary>
+    /// <remarks>
+    /// SYNCHRONOUS convenience wrapper for background callers. UI callers
+    /// must prefer <see cref="EnumerateAsync"/> (P5): blocking the WPF STA
+    /// thread on <c>DsDevice.GetDevicesOfCat</c> freezes the page for as
+    /// long as the DirectShow COM enumeration takes (hundreds of ms with
+    /// many devices or flaky drivers).
+    /// </remarks>
     public static IReadOnlyList<DeviceInfo> Enumerate()
     {
         // DirectShow enumeration requires an STA-equivalent context. Force the
@@ -55,10 +62,117 @@ public static class DeviceEnumerator
             };
             sta.SetApartmentState(ApartmentState.STA);
             sta.Start();
-            sta.Join();
+            // P2-7: same 10 s watchdog as EnumerateAsync — a wedged DirectShow
+            // COM call must not hang a background caller forever. The stale
+            // thread is a background thread, so its late write to `result`
+            // cannot delay process exit either.
+            if (!sta.Join(EnumerationTimeout))
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    "[DeviceEnum] synchronous enumeration exceeded the timeout budget; " +
+                    "returning an empty device list");
+                return Array.Empty<DeviceInfo>();
+            }
             return result;
         }
         return EnumerateCore();
+    }
+
+    /// <summary>
+    /// P2: watchdog budget for a wedged DirectShow COM enumeration — past
+    /// this the await completes with an empty device list instead of hanging
+    /// the caller (and its disabled refresh button) forever.
+    /// </summary>
+    private static readonly TimeSpan EnumerationTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// P5: enumerate video-input devices on a DEDICATED BACKGROUND STA
+    /// thread — the WPF UI thread is never blocked on DirectShow COM — and
+    /// post the result back to the caller's synchronization context (the UI
+    /// thread when invoked from a page). Falls back to a plain task result
+    /// when there is no captured context (background callers).
+    /// </summary>
+    /// <remarks>
+    /// P2 hardening: a wedged driver/COM call completes the task with an
+    /// empty list after <see cref="EnumerationTimeout"/>, and a torn-down
+    /// caller dispatcher (Post throws or never pumps) no longer strands the
+    /// TaskCompletionSource — the result is completed from the enumeration
+    /// thread instead.
+    /// </remarks>
+    public static Task<IReadOnlyList<DeviceInfo>> EnumerateAsync()
+    {
+        SynchronizationContext? callerContext = SynchronizationContext.Current;
+        var completion = new TaskCompletionSource<IReadOnlyList<DeviceInfo>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        Thread sta = new(() =>
+        {
+            IReadOnlyList<DeviceInfo> result;
+            try
+            {
+                result = EnumerateCore();
+            }
+            catch (Exception ex)
+            {
+                // EnumerateCore already degrades COM failures to an empty
+                // list; anything escaping here must not fault the caller's
+                // await — surface an empty list plus a breadcrumb.
+                System.Diagnostics.Debug.WriteLine(
+                    $"[DeviceEnum] background enumeration failed: {ex}");
+                result = Array.Empty<DeviceInfo>();
+            }
+            CompleteOnCallerContext(completion, callerContext, result);
+        })
+        {
+            IsBackground = true,
+            Name = "DeviceEnum",
+        };
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+
+        // P2: watchdog — a hung enumeration must not leave the await pending
+        // forever. A late real result is dropped by TrySetResult.
+        _ = Task.Delay(EnumerationTimeout).ContinueWith(
+            _ =>
+            {
+                if (completion.TrySetResult(Array.Empty<DeviceInfo>()))
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        "[DeviceEnum] enumeration exceeded the timeout budget; " +
+                        "completing with an empty device list");
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return completion.Task;
+    }
+
+    /// <summary>
+    /// Completes <paramref name="completion"/> on the caller's captured
+    /// synchronization context when possible. P2: a shut-down WPF dispatcher
+    /// makes <c>Post</c> throw (and a stopped dispatcher never pumps) — fall
+    /// back to completing from THIS thread so the awaiting handler cannot
+    /// hang on a dead message pump.
+    /// </summary>
+    private static void CompleteOnCallerContext(
+        TaskCompletionSource<IReadOnlyList<DeviceInfo>> completion,
+        SynchronizationContext? callerContext,
+        IReadOnlyList<DeviceInfo> result)
+    {
+        if (callerContext is null)
+        {
+            completion.TrySetResult(result);
+            return;
+        }
+        try
+        {
+            callerContext.Post(_ => completion.TrySetResult(result), null);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"[DeviceEnum] posting the result to the caller context failed " +
+                $"({ex.Message}); completing from the enumeration thread");
+            completion.TrySetResult(result);
+        }
     }
 
     private static IReadOnlyList<DeviceInfo> EnumerateCore()

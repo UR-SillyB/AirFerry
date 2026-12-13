@@ -17,19 +17,22 @@ public sealed record BundleFile
         Name = name;
         _data = data ?? throw new ArgumentNullException(nameof(data));
         Size = data.LongLength;
+        Sha256Hex = string.Empty;
     }
 
-    public BundleFile(string name, string storedPath, long size)
+    public BundleFile(string name, string storedPath, long size, string sha256Hex = "")
     {
         if (size < 0) throw new ArgumentOutOfRangeException(nameof(size));
         Name = name;
         StoredPath = storedPath ?? throw new ArgumentNullException(nameof(storedPath));
         Size = size;
+        Sha256Hex = sha256Hex;
     }
 
     public string Name { get; }
     public string? StoredPath { get; }
     public long Size { get; }
+    public string Sha256Hex { get; }
 
     /// <summary>
     /// Compatibility accessor for small text-preview callers. Path-backed

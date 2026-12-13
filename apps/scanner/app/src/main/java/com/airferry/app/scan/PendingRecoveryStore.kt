@@ -24,10 +24,14 @@ import java.util.UUID
 object PendingRecoveryStore {
     private const val TAG = "PendingRecoveryStore"
     internal const val MANIFEST_NAME = ".airferry-pending.json"
-    private const val STAGE_ROOT = "af2-entry-stage"
+    internal const val STAGE_ROOT = "af2-entry-stage"
     private const val MAX_MANIFEST_BYTES = 4L * 1024 * 1024
     private const val MAX_ENTRIES = 4096
     private const val MAX_ATTEMPTS_PER_START = 256
+
+    /** Eviction policy for staging attempts that survive [retryAll]. */
+    internal const val MAX_STAGE_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    internal const val MAX_STAGE_ROOT_BYTES = 2L * 1024 * 1024 * 1024
 
     data class RetrySummary(val imported: Int, val alreadyCommitted: Int, val failed: Int)
 
@@ -147,6 +151,50 @@ object PendingRecoveryStore {
         }
         return RetrySummary(imported, committed, failed)
     }
+
+    /**
+     * Bound the staging root so permanently-failed attempts (retry exhausted,
+     * conflicting state, disk errors) cannot grow the disk without limit:
+     *  1. Age cap — attempts untouched for [maxAgeMs] are removed even when a
+     *     retry manifest exists; no later startup can resurrect them.
+     *  2. Capacity cap — the remaining attempts are removed oldest-first
+     *     until the root total fits [maxRootBytes].
+     * An unknown (0) timestamp is treated as fresh, never evicted by age.
+     * Returns the number of bytes reclaimed.
+     */
+    fun evictStaleStages(
+        stageRoot: File,
+        maxAgeMs: Long = MAX_STAGE_AGE_MS,
+        maxRootBytes: Long = MAX_STAGE_ROOT_BYTES,
+    ): Long {
+        if (!stageRoot.isDirectory) return 0
+        var reclaimed = 0L
+        val attempts = stageRoot.listFiles { f -> f.isDirectory } ?: return 0
+        if (maxAgeMs > 0) {
+            val cutoff = System.currentTimeMillis() - maxAgeMs
+            val expired = attempts.filter { it.lastModified() in 1 until cutoff }
+            for (dir in expired) {
+                reclaimed += directorySize(dir)
+                dir.deleteRecursively()
+            }
+        }
+        if (maxRootBytes > 0) {
+            val survivors = (stageRoot.listFiles { f -> f.isDirectory } ?: return reclaimed)
+                .sortedBy { it.lastModified() }
+            var total = survivors.sumOf { directorySize(it) }
+            for (dir in survivors) {
+                if (total <= maxRootBytes) break
+                val size = directorySize(dir)
+                dir.deleteRecursively()
+                total -= size
+                reclaimed += size
+            }
+        }
+        return reclaimed
+    }
+
+    private fun directorySize(dir: File): Long =
+        dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
     internal fun readRequests(stageDir: File): List<ContentStore.PutFileRequest>? {
         val manifest = File(stageDir, MANIFEST_NAME)

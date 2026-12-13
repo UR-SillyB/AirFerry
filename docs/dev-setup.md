@@ -11,7 +11,7 @@ AirFerry 的开发需要以下工具链：Rust（核心库）、Node.js（浏览
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # 验证
-rustc --version   # ≥ 1.75
+rustc --version   # ≥ 1.89（锁定依赖含 Rust 2024 edition 及 zrip 0.8.6）
 cargo --version
 ```
 
@@ -21,9 +21,29 @@ cargo --version
 # 添加 WASM 编译目标
 rustup target add wasm32-unknown-unknown
 
-# 安装 wasm-pack
-cargo install wasm-pack
+# 安装 wasm-pack（钉住版本：未锁版本时 crates.io 发新版会静默改变
+# WASM 产物/toolchain 行为；CI 同样钉 0.15.0）
+cargo install wasm-pack --locked --version 0.15.0
 ```
+
+## 2.5 Emscripten（接收端 QR 解码后端必需）
+
+网页/扩展接收端的 QR 解码只有自编译的 FAST ZXing-C++ 一个后端
+（`scripts/build-fastzxing.sh` 产出 `airferry_zxing.js/.wasm`，FAST-only、无回退），
+需要 `emcc`/`em++` 与 CMake 3.22+：
+
+```bash
+# emsdk（验证过 3.1.64；CI 钉同版本，与 core/zxing-decoder/link-wasm.sh 一致）
+git clone https://github.com/emscripten-core/emsdk.git
+cd emsdk && ./emsdk install 3.1.64 && ./emsdk activate 3.1.64
+source ./emsdk_env.sh   # 把 emcc/em++ 加入 PATH（每个新 shell 都需 source）
+
+# 验证
+emcc --version
+```
+
+缺少 Emscripten 时，`./scripts/build-all.sh web` 与任何 web 构建的 prebuild
+都会直接失败（不会降级到其它解码后端）。
 
 ## 3. Android 工具链
 
@@ -61,8 +81,8 @@ cargo install cargo-ndk
 ## 4. Node.js（浏览器扩展）
 
 ```bash
-# 安装 Node.js ≥ 18（https://nodejs.org 或 brew install node）
-node --version   # ≥ 18
+# 安装 Node.js（推荐 22，CI 钉 22；最低支持 18：https://nodejs.org 或 brew install node）
+node --version   # 推荐 v22.x，最低 ≥ 18
 npm --version
 
 # 可选：pnpm
@@ -104,8 +124,11 @@ cd apps/web
 npm ci
 npm run wasm
 
-# 3. 构建浏览器扩展 / web 发送端 / 接收端 / 单文件版
-npm run build:all
+# 2.5 编译 FAST ZXing-C++ WASM（接收端解码后端，需 Emscripten，见上文 2.5）
+../../scripts/build-fastzxing.sh
+
+# 3. 构建浏览器扩展 / web 发送端 / 接收端 / 两个单文件版
+npm run build:all   # 已包含 build:receiver:standalone
 
 # 4. 构建 Rust Android 库
 cd ../..

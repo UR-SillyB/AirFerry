@@ -1,4 +1,5 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![allow(clippy::all)]
 #![allow(missing_docs)]
 #![allow(unpredictable_function_pointer_comparisons)]
 //! # Easy to use fast QRCode generator
@@ -27,7 +28,7 @@
 //!
 //! ## Converts [`QRCode`] to SVG
 //!
-//! ```rust
+//! ```rust,ignore
 //! # use fast_qr::convert::ConvertError;
 //! use fast_qr::convert::{svg::SvgBuilder, Builder, Shape};
 //! use fast_qr::qr::QRBuilder;
@@ -50,7 +51,7 @@
 //!
 //! ## Converts [`QRCode`] to an image
 //!
-//! ```rust
+//! ```rust,ignore
 //! # use fast_qr::convert::ConvertError;
 //! use fast_qr::convert::{image::ImageBuilder, Builder, Shape};
 //! use fast_qr::qr::QRBuilder;

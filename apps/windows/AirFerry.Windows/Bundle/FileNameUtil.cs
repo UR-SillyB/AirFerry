@@ -227,6 +227,15 @@ public static class FileNameUtil
         {
             return HasLinkTarget(path);
         }
+        catch (PathTooLongException)
+        {
+            // P2-2: "the path exceeds the OS limit" is NOT "occupied". The
+            // old catch-all returned true, so UniqueTarget's "(N)" suffix
+            // loop spun 10,000 times (every candidate equally too long) and
+            // reported the misleading "目标目录同名文件过多" instead of
+            // failing immediately with the real cause.
+            throw;
+        }
         catch
         {
             // Inaccessible is not equivalent to absent. Fail closed and let

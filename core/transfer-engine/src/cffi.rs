@@ -28,7 +28,7 @@
 
 use crate::ingest_status;
 use crate::receiver::ReceiverSession;
-use crate::Progress;
+use crate::progress::progress_json;
 use raptorq_core::MAX_ORIGINAL_BYTES;
 use std::os::raw::c_char;
 
@@ -43,10 +43,11 @@ use std::os::raw::c_char;
 /// - 2: the 16 per-field receiver getters were replaced by the single
 ///   [`airferry_receiver_snapshot_json`] (`ReceiverSnapshotV2`).
 /// - 3: bounded-memory incremental §13 final verification was added.
+/// - 4: recoverable equation storage and storage telemetry.
 ///
 /// The Windows host (`NativeBridge.NativeAbiVersion`) must verify this at
 /// startup and refuse to run against an older DLL.
-pub const AIRFERRY_NATIVE_ABI_VERSION: u32 = 3;
+pub const AIRFERRY_NATIVE_ABI_VERSION: u32 = 4;
 
 /// Report the native ABI / capability version ([`AIRFERRY_NATIVE_ABI_VERSION`]).
 #[no_mangle]
@@ -54,18 +55,44 @@ pub extern "C" fn airferry_native_abi_version() -> u32 {
     AIRFERRY_NATIVE_ABI_VERSION
 }
 
-/// Create a "cache-only" receiver. `sid_lo`/`sid_hi` split the 128-bit session
-/// id into its low/high 64-bit halves (host order). As on Android, no object
-/// metadata is built from the totals yet — data frames are buffered until the
-/// first validated descriptor frame supplies the authoritative OTI. Returns a
-/// non-null opaque handle on success.
+/// Create an idle AF2 receiver. `sid_lo`/`sid_hi` are ignored by AF2 (retained
+/// for ABI signature compatibility). No decoder is allocated and unknown
+/// SYMBOL frames are dropped with zero buffering until validated ROOT and
+/// OBJECT_META frames arrive (SPEC §6/§11). Returns a non-null opaque handle.
 #[no_mangle]
 pub extern "C" fn airferry_receiver_create(sid_lo: u64, sid_hi: u64) -> *mut ReceiverSession {
     let sid: u128 = ((sid_hi as u128) << 64) | (sid_lo as u128);
-    let session = ReceiverSession::new_pending(sid);
+    let mut session = ReceiverSession::new_pending(sid);
+    if let Ok(file) = tempfile::tempfile() {
+        session.set_symbol_scratch(Box::new(file));
+    }
     // Every handle crossing the ABI is registered: destroy/accessor paths
     // reject double-destroy and forged pointers instead of UB.
     crate::ffi_handle::register(Box::into_raw(Box::new(session)), 0)
+}
+
+/// Configure app-private disk storage before ingest/resume.
+///
+/// # Safety
+/// The caller owns the live handle exclusively. dir must be a NUL-terminated
+/// UTF-8 path that remains readable for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn airferry_receiver_set_storage(
+    handle: *mut ReceiverSession, dir: *const c_char, free: u64,
+) -> i32 {
+    if !crate::ffi_handle::is_live(handle) || dir.is_null() { return 0; }
+    let Ok(path) = (unsafe { std::ffi::CStr::from_ptr(dir) }).to_str() else { return 0; };
+    i32::from(unsafe { &mut *handle }.configure_storage(path.into(), free))
+}
+
+/// Clear the pending-equation journal after publication or explicit discard.
+///
+/// # Safety
+/// The caller owns the live handle exclusively.
+#[no_mangle]
+pub unsafe extern "C" fn airferry_receiver_discard_equations(handle: *mut ReceiverSession) -> i32 {
+    if !crate::ffi_handle::is_live(handle) { return 0; }
+    i32::from(unsafe { &mut *handle }.discard_equations())
 }
 
 /// Destroy a receiver created by [`airferry_receiver_create`]. Passing null is
@@ -87,6 +114,7 @@ pub unsafe extern "C" fn airferry_receiver_destroy(handle: *mut ReceiverSession)
     // SAFETY: the caller obtained `handle` from `airferry_receiver_create` and
     // guarantees no other thread is accessing it (host-side serialization).
     unsafe {
+        (*handle).flush_equations();
         drop(Box::from_raw(handle));
     }
 }
@@ -183,10 +211,7 @@ pub unsafe extern "C" fn airferry_receiver_assemble(
         None => return 0,
     };
     let len = data.len();
-    let ptr = crate::ffi_handle::register(
-        Box::into_raw(data.into_boxed_slice()) as *mut u8,
-        len,
-    );
+    let ptr = crate::ffi_handle::register(Box::into_raw(data.into_boxed_slice()) as *mut u8, len);
     // SAFETY: `out_buf`/`out_len` are caller-provided out-params; writing to
     // them is the documented contract.
     unsafe {
@@ -259,10 +284,7 @@ pub unsafe extern "C" fn airferry_receiver_assemble_chunk(
     let len = data.len();
     // Register the buffer so airferry_buffer_free can reject double frees and
     // free with the authoritative length even if the host passes a wrong one.
-    let ptr = crate::ffi_handle::register(
-        Box::into_raw(data.into_boxed_slice()) as *mut u8,
-        len,
-    );
+    let ptr = crate::ffi_handle::register(Box::into_raw(data.into_boxed_slice()) as *mut u8, len);
     unsafe {
         *out_buf = ptr;
         *out_len = len;
@@ -279,9 +301,7 @@ pub unsafe extern "C" fn airferry_receiver_assemble_chunk(
 /// `handle` must be null or a live receiver created by
 /// [`airferry_receiver_create`], externally serialized against other calls.
 #[no_mangle]
-pub unsafe extern "C" fn airferry_receiver_last_chunk_index(
-    handle: *const ReceiverSession,
-) -> i32 {
+pub unsafe extern "C" fn airferry_receiver_last_chunk_index(handle: *const ReceiverSession) -> i32 {
     if !crate::ffi_handle::is_live(handle) {
         return -1;
     }
@@ -309,6 +329,43 @@ pub unsafe extern "C" fn airferry_receiver_forget_chunk(
     }
     let session = unsafe { &mut *handle };
     session.forget_chunk(index) as i32
+}
+
+/// Atomically remove and return a completed chunk buffer (avoiding a separate
+/// assemble_chunk + forget_chunk pair and Vec clone). Caller must free via
+/// [`airferry_buffer_free`].
+///
+/// # Safety
+/// `handle` must be null or a live receiver created by
+/// [`airferry_receiver_create`]; `out_buf`/`out_len` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn airferry_receiver_take_chunk(
+    handle: *mut ReceiverSession,
+    index: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_buf.is_null() || out_len.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_buf = std::ptr::null_mut();
+        *out_len = 0;
+    }
+    if !crate::ffi_handle::is_live(handle) {
+        return 0;
+    }
+    let session = unsafe { &mut *handle };
+    let Some(data) = session.take_chunk(index) else {
+        return 0;
+    };
+    let len = data.len();
+    let ptr = crate::ffi_handle::register(Box::into_raw(data.into_boxed_slice()) as *mut u8, len);
+    unsafe {
+        *out_buf = ptr;
+        *out_len = len;
+    }
+    1
 }
 
 /// Decompress a caller-provided byte buffer according to a compression tag
@@ -356,10 +413,7 @@ pub unsafe extern "C" fn airferry_decompress_bytes(
         return 0;
     }
     let len = out.len();
-    let ptr = crate::ffi_handle::register(
-        Box::into_raw(out.into_boxed_slice()) as *mut u8,
-        len,
-    );
+    let ptr = crate::ffi_handle::register(Box::into_raw(out.into_boxed_slice()) as *mut u8, len);
     unsafe {
         *out_buf = ptr;
         *out_len = len;
@@ -415,18 +469,14 @@ pub unsafe extern "C" fn airferry_decompress_stream_to_file(
         cffi_log("decompress_stream_to_file: expected size exceeds receiver budget");
         return 0;
     }
-    let outcome = match qr_protocol::compress::decompress_stream_to_file(
-        &input,
-        &output,
-        compression,
-        cap,
-    ) {
-        Ok(o) => o,
-        Err(e) => {
-            cffi_log(&format!("decompress_stream_to_file failed: {e}"));
-            return 0;
-        }
-    };
+    let outcome =
+        match qr_protocol::compress::decompress_stream_to_file(&input, &output, compression, cap) {
+            Ok(o) => o,
+            Err(e) => {
+                cffi_log(&format!("decompress_stream_to_file failed: {e}"));
+                return 0;
+            }
+        };
     if outcome.output_size != expected_size {
         cffi_log(&format!(
             "decompress_stream_to_file size mismatch: {} != {}",
@@ -534,7 +584,11 @@ pub unsafe extern "C" fn airferry_receiver_verify_chunk(
     } else {
         unsafe { std::slice::from_raw_parts(raw_ptr, raw_len) }
     };
-    if session.verify_chunk(index, slice) { 1 } else { 0 }
+    if session.verify_chunk(index, slice) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Run §13 ⑧⑨ integrity chain over the reassembled canonical stream.
@@ -559,7 +613,11 @@ pub unsafe extern "C" fn airferry_receiver_verify_final_stream(
     } else {
         unsafe { std::slice::from_raw_parts(stream_ptr, stream_len) }
     };
-    if session.verify_final_stream(slice) { 1 } else { 0 }
+    if session.verify_final_stream(slice) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Begin incremental §13 ⑧⑨ verification for spill-backed recovery.
@@ -568,14 +626,16 @@ pub unsafe extern "C" fn airferry_receiver_verify_final_stream(
 /// `handle` must be null or a live receiver created by
 /// [`airferry_receiver_create`], externally serialized against other calls.
 #[no_mangle]
-pub unsafe extern "C" fn airferry_receiver_final_verify_begin(
-    handle: *mut ReceiverSession,
-) -> i32 {
+pub unsafe extern "C" fn airferry_receiver_final_verify_begin(handle: *mut ReceiverSession) -> i32 {
     if !crate::ffi_handle::is_live(handle) {
         return 0;
     }
     let session = unsafe { &mut *handle };
-    if session.final_verify_begin() { 1 } else { 0 }
+    if session.final_verify_begin() {
+        1
+    } else {
+        0
+    }
 }
 
 /// Feed the next contiguous canonical-stream block to the incremental gate.
@@ -599,7 +659,11 @@ pub unsafe extern "C" fn airferry_receiver_final_verify_feed(
     } else {
         unsafe { std::slice::from_raw_parts(stream_ptr, stream_len) }
     };
-    if session.final_verify_feed(slice) { 1 } else { 0 }
+    if session.final_verify_feed(slice) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Finish incremental §13 ⑧⑨ verification.
@@ -615,7 +679,11 @@ pub unsafe extern "C" fn airferry_receiver_final_verify_finish(
         return 0;
     }
     let session = unsafe { &mut *handle };
-    if session.final_verify_finish() { 1 } else { 0 }
+    if session.final_verify_finish() {
+        1
+    } else {
+        0
+    }
 }
 
 /// Restore receiver from stored ROOT frame bytes + completed chunk indices (§12 resume).
@@ -635,19 +703,29 @@ pub unsafe extern "C" fn airferry_receiver_resume(
     completed_len: usize,
 ) -> i32 {
     if !crate::ffi_handle::is_live(handle)
-        || root_ptr.is_null()
+        || (root_ptr.is_null() && root_len != 0)
         || (completed_ptr.is_null() && completed_len != 0)
     {
         return 0;
     }
     let session = unsafe { &mut *handle };
-    let root_bytes = unsafe { std::slice::from_raw_parts(root_ptr, root_len) };
+    // Normalize the zero-length case like the other C-ABI entry points:
+    // `from_raw_parts` with a null/dangling pointer is UB even for len 0.
+    let root_bytes = if root_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(root_ptr, root_len) }
+    };
     let completed = if completed_len == 0 {
         &[]
     } else {
         unsafe { std::slice::from_raw_parts(completed_ptr, completed_len) }
     };
-    if session.resume(root_bytes, completed) { 1 } else { 0 }
+    if session.resume(root_bytes, completed) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Evict one chunk from both ledgers after a host-side spill re-verification
@@ -666,7 +744,11 @@ pub unsafe extern "C" fn airferry_receiver_invalidate_chunk(
         return 0;
     }
     let session = unsafe { &mut *handle };
-    if session.invalidate_chunk(index) { 1 } else { 0 }
+    if session.invalidate_chunk(index) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Free a string returned by [`airferry_receiver_snapshot_json`].
@@ -683,6 +765,12 @@ pub unsafe extern "C" fn airferry_free_string(ptr: *mut c_char) {
     }
     // SAFETY: provenance was verified against the registry above.
     unsafe { drop(std::ffi::CString::from_raw(ptr)) };
+}
+
+/// Adaptive chunk raw size (`1..=8 MiB`) matched to `total_raw_size`.
+#[no_mangle]
+pub extern "C" fn airferry_recommended_chunk_raw_size(total_raw_size: u64) -> u32 {
+    af2::root::recommended_chunk_raw_size(total_raw_size)
 }
 
 // ─── helpers ──────────────────────────────────────────────────────────────
@@ -704,25 +792,6 @@ fn write_cstr(s: &str, out: *mut u8, cap: usize) -> usize {
     needed
 }
 
-fn progress_json(p: &Progress) -> String {
-    format!(
-        r#"{{"decoded_symbols":{},"total_symbols":{},"symbol_size":{},"received_symbols":{},"frames_seen":{},"frames_duplicate":{},"frames_corrupt":{},"decoded_blocks":{},"total_blocks":{},"decoded_fraction":{:.4},"loss_ratio":{:.4},"complete":{},"meta_confirmed":{},"session_mismatch_streak":{}}}"#,
-        p.decoded_symbols,
-        p.total_symbols,
-        p.symbol_size,
-        p.received_symbols,
-        p.frames_seen,
-        p.frames_duplicate,
-        p.frames_corrupt,
-        p.decoded_blocks,
-        p.total_blocks,
-        p.decoded_fraction(),
-        p.loss_ratio(),
-        p.is_complete(),
-        p.meta_confirmed,
-        p.session_mismatch_streak
-    )
-}
 
 /// Logging sink. Native (non-Android) builds go to stderr; on Android the JNI
 /// layer routes through `__android_log_write`. (This module never builds on
@@ -873,9 +942,28 @@ mod tests {
     }
 
     #[test]
+    fn resume_normalizes_a_zero_length_root() {
+        // Regression: a null root pointer with root_len == 0 must never
+        // reach `from_raw_parts` (UB for a zero-length slice from a null
+        // pointer). The entry point normalizes it to an empty slice; the
+        // session then rejects the unparseable ROOT frame with a clean 0.
+        let handle = airferry_receiver_create(0, 0);
+        assert!(!handle.is_null());
+        // SAFETY: the test owns the live handle; null pointers paired with
+        // zero lengths are explicitly part of the C contract.
+        unsafe {
+            assert_eq!(
+                airferry_receiver_resume(handle, std::ptr::null(), 0, std::ptr::null(), 0),
+                0
+            );
+            airferry_receiver_destroy(handle);
+        }
+    }
+
+    #[test]
     fn abi_version_is_reported() {
         assert_eq!(airferry_native_abi_version(), AIRFERRY_NATIVE_ABI_VERSION);
-        assert_eq!(AIRFERRY_NATIVE_ABI_VERSION, 3);
+        assert_eq!(AIRFERRY_NATIVE_ABI_VERSION, 4);
     }
 
     #[test]

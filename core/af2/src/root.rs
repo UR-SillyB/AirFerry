@@ -26,14 +26,35 @@ use crate::id::{transfer_id, EntryIdInput};
 pub const ROOT_MAGIC: &[u8; 4] = b"AFR2";
 pub const ROOT_SCHEMA: u8 = 1;
 pub const ROOT_FIXED_LEN: usize = 112;
+/// Critical ROOT TLV (`0x8001`) declaring the symbol payload size `T` (u16 BE)
+/// when symbol frames use `FRAME_TYPE_COMPACT_SYMBOL` (20 B wire overhead:
+/// 8-byte `object_id[..8]` + full IEEE CRC-32) while control frames pad to
+/// `control_t = T - 8`. Setting the Critical bit (`0x8000`) forces older AF2
+/// receivers without compact-symbol support to fail closed cleanly.
+pub const ROOT_TLV_COMPACT_SYMBOL_T: u16 = 0x8001;
 
 /// Legal chunk_raw_size values (powers of two, 1..=32 MiB). Default 8 MiB.
 pub const CHUNK_SIZES: [u32; 6] = [1 << 20, 2 << 20, 4 << 20, 8 << 20, 16 << 20, 32 << 20];
 pub const DEFAULT_CHUNK_RAW_SIZE: u32 = 8 << 20;
 
-pub const MAX_ENTRY_COUNT: u32 = 4096;
+pub const MAX_ENTRY_COUNT: u32 = 16_384;
 pub const MAX_CHUNK_COUNT: u32 = 131_072;
 pub const MAX_TOTAL_RAW_SIZE: u64 = 4 << 40; // 4 TiB
+
+/// Choose an adaptive `chunk_raw_size` (valid AF2 power-of-two in `1..=8 MiB`)
+/// based on total canonical content size: keeps small/medium transfers nimble
+/// with finer recovery granularity while bounding chunk counts on multi-GiB sends.
+pub fn recommended_chunk_raw_size(total_raw_size: u64) -> u32 {
+    if total_raw_size <= 4 << 20 {
+        1 << 20
+    } else if total_raw_size <= 32 << 20 {
+        2 << 20
+    } else if total_raw_size <= 256 << 20 {
+        4 << 20
+    } else {
+        DEFAULT_CHUNK_RAW_SIZE
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootRecord {
@@ -63,7 +84,7 @@ pub enum RootError {
     ReservedNotZero,
     #[error("root: flags must be zero, got {0:#x}")]
     FlagsNotZero(u8),
-    #[error("root: entry_count {0} out of 1..=4096")]
+    #[error("root: entry_count {0} out of 1..=16384")]
     BadEntryCount(u32),
     #[error("root: chunk_raw_size {0:#x} not a legal power-of-two size")]
     BadChunkSize(u32),
@@ -174,7 +195,7 @@ impl RootRecord {
         let chunk_count = u32::from_be_bytes([body[104], body[105], body[106], body[107]]);
         let chunk_raw_size = u32::from_be_bytes([body[108], body[109], body[110], body[111]]);
         let extensions = crate::tlv::parse_tlvs(&body[ROOT_FIXED_LEN..])?;
-        crate::tlv::check_unknown_critical(&extensions)?;
+        crate::tlv::check_unknown_critical_with(&extensions, &[ROOT_TLV_COMPACT_SYMBOL_T])?;
         let rec = RootRecord {
             content_id: content,
             manifest_object_id,
@@ -198,6 +219,33 @@ impl RootRecord {
     /// Recompute the content id from a manifest's entries (cross-check).
     pub fn matches_entries(&self, entries: &[EntryIdInput<'_>]) -> bool {
         compute_content_id(entries) == self.content_id
+    }
+
+    /// Resolve the active symbol payload size `T` from this ROOT record and
+    /// the control frame's payload-area length `control_t`.
+    ///
+    /// Legacy/standard streams omit `ROOT_TLV_COMPACT_SYMBOL_T`, so `T == control_t`.
+    /// Compact streams declare `T = control_t + 8` via Critical TLV `0x8001` so
+    /// 20-byte `COMPACT_SYMBOL` frames (`T + 20`) and 30-byte control frames
+    /// (`control_t + 30 = T + 22`) share the same QR version.
+    pub fn effective_symbol_t(&self, control_t: usize) -> Option<usize> {
+        let mut found: Option<usize> = None;
+        for tlv in &self.extensions {
+            if tlv.type_id == ROOT_TLV_COMPACT_SYMBOL_T {
+                if found.is_some() || tlv.value.len() != 2 {
+                    return None;
+                }
+                let sym_t = u16::from_be_bytes([tlv.value[0], tlv.value[1]]) as usize;
+                if sym_t != control_t.saturating_add(8)
+                    || !(crate::frame::MIN_T..=crate::frame::MAX_T).contains(&sym_t)
+                    || !sym_t.is_multiple_of(8)
+                {
+                    return None;
+                }
+                found = Some(sym_t);
+            }
+        }
+        Some(found.unwrap_or(control_t))
     }
 }
 

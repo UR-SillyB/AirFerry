@@ -31,6 +31,8 @@
     <Compile Include="..\AirFerry.Windows\Scan\ReceiverSession.cs" Link="Scan\ReceiverSession.cs" />
     <Compile Include="..\AirFerry.Windows\Scan\Af2LedgerStore.cs" Link="Scan\Af2LedgerStore.cs" />
     <Compile Include="..\AirFerry.Windows\Scan\ChunkSpillStore.cs" Link="Scan\ChunkSpillStore.cs" />
+    <Compile Include="..\AirFerry.Windows\Scan\ResumeBacking.cs" Link="Scan\ResumeBacking.cs" />
+    <Compile Include="..\AirFerry.Windows\Scan\DurablePaths.cs" Link="Scan\DurablePaths.cs" />
     <Compile Include="..\AirFerry.Windows\Scan\ProgressSnapshot.cs" Link="Scan\ProgressSnapshot.cs" />
     <Compile Include="..\AirFerry.Windows\Scan\PreviewFrame.cs" Link="Scan\PreviewFrame.cs" />
     <Compile Include="..\AirFerry.Windows\Scan\ZxingDecoder.cs" Link="Scan\ZxingDecoder.cs" />

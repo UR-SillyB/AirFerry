@@ -19,7 +19,7 @@
 
 use crate::ingest_status;
 use crate::receiver::ReceiverSession;
-use crate::Progress;
+use crate::progress::progress_json;
 use jni::objects::{JByteArray, JClass};
 use jni::sys::{jint, jlong, jsize};
 use jni::JNIEnv;
@@ -38,12 +38,13 @@ use jni::JNIEnv;
 /// - 4: sender-side bindings added (`senderBuildStreamed` / `senderNextQr` /
 ///      `senderStageChunk` + prep helpers in `jni_sender.rs`); receiver API
 ///      unchanged.
+/// - 5: recoverable equation storage and storage telemetry.
 ///
 /// The host (`NativeBridge.nativeAbiVersion`) handshakes on startup: if the
 /// loaded `.so` predates this symbol (`UnsatisfiedLinkError`) or reports a
 /// lower version, the app refuses to run as a receiver instead of silently
 /// "staying synchronising" on >32 MiB transfers with a stale library.
-pub const AIRFERRY_NATIVE_ABI_VERSION: jint = 4;
+pub const AIRFERRY_NATIVE_ABI_VERSION: jint = 5;
 
 /// True only for handles the FFI registry knows: null, already-destroyed, and
 /// forged values are rejected before they reach the raw pointer cast
@@ -63,20 +64,78 @@ pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_nativeAbiVer
     AIRFERRY_NATIVE_ABI_VERSION
 }
 
+// Android sets java.io.tmpdir to the private app cache directory. Never
+// fall back to an arbitrary shared path if the VM cannot supply it.
+fn symbol_file(env: &mut JNIEnv) -> jni::errors::Result<Option<std::fs::File>> {
+    let key = env.new_string("java.io.tmpdir")?;
+    let path = env
+        .call_static_method(
+            "java/lang/System",
+            "getProperty",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[jni::objects::JValue::Object(&key)],
+        )?
+        .l()?;
+    if path.is_null() {
+        return Ok(None);
+    }
+    let path = jni::objects::JString::from(path);
+    let dir: String = env.get_string(&path)?.into();
+    if !std::path::Path::new(&dir).is_absolute() {
+        return Ok(None);
+    }
+    Ok(tempfile::tempfile_in(dir).ok())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_receiverCreate(
-    _env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     session_id_lo: jlong,
     session_id_hi: jlong,
 ) -> jlong {
     let sid: u128 = ((session_id_hi as u64 as u128) << 64) | (session_id_lo as u64 as u128);
-    // Cache-only bootstrap: do NOT build a decoder from guessed caller totals.
-    // Data frames are buffered until the first *validated* descriptor frame
-    // supplies the authoritative, sanity-checked OTI (see ReceiverSession::ingest),
-    // which builds the real decoder.
-    let session = ReceiverSession::new_pending(sid);
+    // AF2 idle bootstrap: do NOT build any decoder or buffer unknown SYMBOLs
+    // before the first validated ROOT + OBJECT_META frames arrive (SPEC §6/§11).
+    // `session_id_*` is kept only for ABI signature compatibility.
+    let mut session = ReceiverSession::new_pending(sid);
+    match symbol_file(&mut env) {
+        Ok(Some(file)) => session.set_symbol_scratch(Box::new(file)),
+        Ok(None) => {}
+        Err(_) => {
+            let _ = env.exception_clear();
+        }
+    }
     crate::ffi_handle::register(Box::into_raw(Box::new(session)), 0) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_receiverSetStorage(
+    mut env: JNIEnv, _class: JClass, handle: jlong, path: jni::objects::JString, free: jlong,
+) -> jint {
+    if !live_receiver(handle) || free < 0 { return 0; }
+    let Ok(dir) = env.get_string(&path) else { return 0; };
+    let dir: String = dir.into();
+    let session = unsafe { &mut *(handle as *mut ReceiverSession) };
+    jint::from(session.configure_storage(dir.into(), free as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_receiverFlushEquations(
+    _env: JNIEnv, _class: JClass, handle: jlong,
+) {
+    if live_receiver(handle) {
+        unsafe { &mut *(handle as *mut ReceiverSession) }.flush_equations();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_receiverDiscardEquations(
+    _env: JNIEnv, _class: JClass, handle: jlong,
+) -> jint {
+    if !live_receiver(handle) { return 0; }
+    let session = unsafe { &mut *(handle as *mut ReceiverSession) };
+    jint::from(session.discard_equations())
 }
 
 #[no_mangle]
@@ -88,7 +147,8 @@ pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_receiverDest
     // Withdraw from the registry first: a double-destroy or forged handle is
     // a silent no-op instead of a second free of the same allocation.
     if crate::ffi_handle::take(handle as *mut ReceiverSession).is_some() {
-        unsafe { drop(Box::from_raw(handle as *mut ReceiverSession)) };
+        let mut session = unsafe { Box::from_raw(handle as *mut ReceiverSession) };
+        session.flush_equations();
     }
 }
 
@@ -284,6 +344,37 @@ pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_receiverLast
         .last_completed_chunk_index()
         .and_then(|i| jint::try_from(i).ok())
         .unwrap_or(-1)
+}
+
+/// Atomically remove and return chunk `index` bytes (returns empty byte[] if not ready).
+#[no_mangle]
+pub extern "system" fn Java_com_airferry_app_nativelib_NativeBridge_receiverTakeChunk(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    index: jint,
+) -> jni::sys::jbyteArray {
+    if !live_receiver(handle) || index < 0 {
+        return null_byte_array(&mut env);
+    }
+    let session = unsafe { &mut *(handle as *mut ReceiverSession) };
+    let Some(raw) = session.take_chunk(index as u32) else {
+        return null_byte_array(&mut env);
+    };
+    let len = match jsize::try_from(raw.len()) {
+        Ok(n) => n,
+        Err(_) => return null_byte_array(&mut env),
+    };
+    let arr = match env.new_byte_array(len) {
+        Ok(a) => a,
+        Err(_) => return null_byte_array(&mut env),
+    };
+    let i8_buf: &[i8] = unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const i8, raw.len()) };
+    if env.set_byte_array_region(&arr, 0, i8_buf).is_ok() {
+        arr.into_raw()
+    } else {
+        null_byte_array(&mut env)
+    }
 }
 
 /// Release a persisted chunk from native memory (eviction). Returns true when
@@ -491,25 +582,6 @@ fn null_byte_array(env: &mut JNIEnv) -> jni::sys::jbyteArray {
 // All consumed through the single `receiverSnapshotJson` snapshot above; the
 // per-field accessors were removed with AIRFERRY_NATIVE_ABI_VERSION 2.
 
-fn progress_json(p: &Progress) -> String {
-    format!(
-        r#"{{"decoded_symbols":{},"total_symbols":{},"symbol_size":{},"received_symbols":{},"frames_seen":{},"frames_duplicate":{},"frames_corrupt":{},"decoded_blocks":{},"total_blocks":{},"decoded_fraction":{:.4},"loss_ratio":{:.4},"complete":{},"meta_confirmed":{},"session_mismatch_streak":{}}}"#,
-        p.decoded_symbols,
-        p.total_symbols,
-        p.symbol_size,
-        p.received_symbols,
-        p.frames_seen,
-        p.frames_duplicate,
-        p.frames_corrupt,
-        p.decoded_blocks,
-        p.total_blocks,
-        p.decoded_fraction(),
-        p.loss_ratio(),
-        p.is_complete(),
-        p.meta_confirmed,
-        p.session_mismatch_streak
-    )
-}
 
 #[cfg(target_os = "android")]
 fn android_log(msg: &str) {

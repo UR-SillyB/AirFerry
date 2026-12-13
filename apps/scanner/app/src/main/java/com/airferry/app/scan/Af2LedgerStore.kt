@@ -45,11 +45,18 @@ class Af2LedgerStore private constructor(private val path: File) {
         private set
     private val completed = sortedSetOf<Int>()
     private var headerDurable = false
+    private var appendStream: FileOutputStream? = null
+
+    fun close() {
+        runCatching { appendStream?.close() }
+        appendStream = null
+    }
 
     val completedIndices: IntArray get() = completed.toIntArray()
 
     /** Load an existing ledger for `tid`, or null when none exists. */
     fun reload(repairTail: Boolean = true): Boolean {
+        close()
         completed.clear()
         transferIdHex = ""
         recoveryId = ""
@@ -172,14 +179,19 @@ class Af2LedgerStore private constructor(private val path: File) {
 
     @Throws(IOException::class)
     private fun appendLine(o: JSONObject) {
-        FileOutputStream(path, true).use { fos ->
+        val fos = appendStream ?: FileOutputStream(path, true).also { appendStream = it }
+        try {
             fos.write((o.toString() + "\n").toByteArray())
             fos.fd.sync()
+        } catch (e: IOException) {
+            close()
+            throw e
         }
     }
 
     /** Delete the journal (transfer finished / relocked away / abandoned). */
     fun discard() {
+        close()
         path.delete()
         headerDurable = false
     }
@@ -201,6 +213,8 @@ class Af2LedgerStore private constructor(private val path: File) {
             it * 1024 * 1024
         }
         internal val SAFE_TRANSFER_ID = Regex("^[A-Za-z0-9_-]{1,64}$")
+        private val EQUATIONS = Regex("^af2-([0-9a-f]{32})[.]afq$")
+        private const val EQUATION_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
         private val SAFE_RECOVERY_ID = Regex("^[A-Za-z0-9_-]{1,64}$")
 
         private fun transferIdFromLedgerName(name: String): String? {
@@ -226,10 +240,18 @@ class Af2LedgerStore private constructor(private val path: File) {
                             transferIdHex = tid,
                             chunkRawSize = store.chunkRawSize,
                             completedCount = store.completedIndices.size,
-                            diskBytes = f.length() + spillBytes,
+                            diskBytes = f.length() + spillBytes + File(dir, "af2-$tid.afq").length(),
                             lastModified = f.lastModified()
                         )
                     )
+                }
+            }
+            // A restart before the first complete chunk has no ledger yet.
+            val seen = list.mapTo(mutableSetOf()) { it.transferIdHex }
+            for (file in dir.listFiles().orEmpty()) {
+                val tid = EQUATIONS.matchEntire(file.name)?.groupValues?.get(1) ?: continue
+                if (file.isFile && file.length() > 0 && tid !in seen) {
+                    list.add(PendingTransfer(tid, 0, 0, file.length(), file.lastModified()))
                 }
             }
             return list.sortedByDescending { it.lastModified }
@@ -240,7 +262,7 @@ class Af2LedgerStore private constructor(private val path: File) {
             dir.listFiles { f ->
                 f.name.startsWith("af2-") && (
                     f.name.endsWith(".ledger.jsonl") ||
-                    f.name.endsWith(".partial") ||
+                    f.name.endsWith(".partial") || EQUATIONS.matches(f.name) ||
                     f.name.endsWith(".tmp")
                 )
             }?.forEach { it.delete() }
@@ -266,6 +288,9 @@ class Af2LedgerStore private constructor(private val path: File) {
          * proof that its spill is orphaned; retain both for retry/manual cleanup. */
         fun sweepOrphanPartials(dir: File) {
             val files = dir.listFiles() ?: return
+            val cutoff = System.currentTimeMillis() - EQUATION_MAX_AGE_MS
+            files.filter { EQUATIONS.matches(it.name) && it.isFile &&
+                (it.length() == 0L || it.lastModified() in 1L..cutoff) }.forEach { it.delete() }
             val referencedTids = files.mapNotNull { transferIdFromLedgerName(it.name) }.toSet()
             files.filter { it.name.startsWith("af2-") && it.name.endsWith(".partial") }
                 .forEach { partial ->

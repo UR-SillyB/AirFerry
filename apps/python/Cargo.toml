@@ -1,0 +1,38 @@
+[package]
+name = "airferry-python"
+# Workspace-aligned version: `pyproject.toml` reads it via
+# `dynamic = ["version"]`, so the Python package can never drift from the
+# root `[workspace.package].version` source of truth.
+version.workspace = true
+edition.workspace = true
+# Synced with the workspace floor (1.89). pyo3 0.28 needs ≥ 1.83, and the
+# macOS arm64 wheel must be built with one consistent toolchain version.
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Python bindings for AirFerry's offline optical file sender (AF2 wire protocol)."
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "=0.28.3", features = ["abi3-py310"] }
+af2.workspace = true
+qr-protocol.workspace = true
+transfer-engine.workspace = true
+blake3.workspace = true
+# NFC-normalize the wire filename in `prepare()` (macOS hands out NFD names).
+unicode-normalization.workspace = true
+# Keep the root workspace's fast_qr patch in maturin's vendored source graph:
+# a `[patch.crates-io]` entry alone is NOT collected into the sdist, so the
+# vendored QR crate must also be a direct path dependency. Do not remove it
+# even though this crate's code never references `fast_qr` directly.
+fast_qr = { path = "../../core/qr-protocol/vendor/fast_qr", default-features = false }
+
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[dev-dependencies]
+tempfile = "3"

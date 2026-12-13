@@ -51,8 +51,11 @@ public static class PendingRecoveryStore
 
     internal static string? RootDirOverride { get; set; }
 
+    // A4: durable stage tree lives under %LOCALAPPDATA%\AirFerry\recovery —
+    // pending publications must survive reboots and %TEMP% janitorial
+    // sweeps. The override keeps unit tests injectable.
     private static string RootDir => RootDirOverride ??
-        Path.Combine(Path.GetTempPath(), "AirFerry", "recovery");
+        Scan.DurablePaths.RecoveryRoot;
 
     public static string CreateStageDirectory()
     {

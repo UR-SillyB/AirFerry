@@ -16,15 +16,37 @@ object TransferMaintenance {
     private var owner: Lease? = null
     private var startupPending = 0
 
+    /** Default bound for the startup task's lease wait. A long-lived scan
+     * session must never starve startup maintenance (and its
+     * `startupPending` barrier must never hold scanner acquisition hostage
+     * forever): after the bound the pass is skipped and the next launch
+     * retries. */
+    const val DEFAULT_STARTUP_LEASE_WAIT_MS = 30_000L
+
     /** Reserve on Application.onCreate BEFORE starting the worker. Scanner
      * acquisition cannot overtake a delayed startup thread. The entire retry
-     * pass stays exclusive: retryAll must never consume a live staging file. */
-    fun startupTask(action: () -> Unit): Runnable {
+     * pass stays exclusive: retryAll must never consume a live staging file.
+     *
+     * The exclusive wait is BOUNDED by [leaseWaitMs]: while a scanner lease
+     * is held the task would otherwise wait forever, keeping
+     * `startupPending` raised — which blocks every later lease acquisition
+     * and permanently starves startup maintenance. On timeout the action is
+     * skipped (best-effort housekeeping retries at the next launch) and the
+     * barrier is always released. */
+    fun startupTask(
+        leaseWaitMs: Long = DEFAULT_STARTUP_LEASE_WAIT_MS,
+        action: () -> Unit,
+    ): Runnable {
         synchronized(lock) { startupPending++ }
         return Runnable {
             synchronized(lock) {
                 try {
-                    while (owner != null) lock.wait()
+                    val deadlineNanos = System.nanoTime() + leaseWaitMs * 1_000_000
+                    while (owner != null) {
+                        val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000
+                        if (remainingMs <= 0) return@Runnable // skip; the barrier still releases
+                        lock.wait(remainingMs)
+                    }
                     action()
                 } finally {
                     startupPending--

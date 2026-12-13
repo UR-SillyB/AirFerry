@@ -18,7 +18,15 @@ data class ChunkPlan(val chunks: List<List<ChunkSegment>>) {
     fun rawSizeOf(chunkIndex: Int): Long = chunks[chunkIndex].sumOf { it.len }
 
     companion object {
-        fun parse(json: String): ChunkPlan {
+        /**
+         * @param itemCount when >= 0, every segment's item index must satisfy
+         *   `item < itemCount` (the size of the host's parallel arrays that
+         *   produced the plan). A corrupt or version-mismatched core emitting
+         *   an out-of-range index would otherwise IndexOutOfBounds deep inside
+         *   the play-time staging pass; fail here instead, before any byte is
+         *   hashed. Callers that only have the JSON (tests) may omit it.
+         */
+        fun parse(json: String, itemCount: Int = -1): ChunkPlan {
             val root = JSONObject(json)
             val arr = root.getJSONArray("chunks")
             val chunks = ArrayList<List<ChunkSegment>>(arr.length())
@@ -31,7 +39,7 @@ data class ChunkPlan(val chunks: List<List<ChunkSegment>>) {
                     val item = flat.getInt(i)
                     val start = flat.getLong(i + 1)
                     val len = flat.getLong(i + 2)
-                    require(item >= 0 && start >= 0 && len > 0) {
+                    require(item >= 0 && (itemCount < 0 || item < itemCount) && start >= 0 && len > 0) {
                         "chunk $ci bad segment ($item,$start,$len)"
                     }
                     segs += ChunkSegment(item, start, len)

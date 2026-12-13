@@ -30,12 +30,18 @@ fi
 # gracefully (the frame is just skipped) instead of breaking the whole backend.
 # Use the C++ driver explicitly. Emscripten 6 no longer makes `emcc` pull in
 # libc++/the C++ exception runtime merely because the inputs are .a archives.
-em++ -O3 -std=c++20 -msimd128 -fexceptions \
+# NO -msimd128: hardened/virtualized Chromium disables WASM SIMD, so a SIMD
+# module fails to instantiate and the receiver loses the FAST backend entirely.
+# HEAPU8/HEAPU32/HEAP32 must stay in EXPORTED_RUNTIME_METHODS: the JS glue binds
+# the camera Y-plane (HEAPU8), outLen word (HEAPU32), and tracked-region bbox
+# hints (HEAP32) through them, and Emscripten 6 no longer re-exports them by
+# default — missing HEAP32 caused every tracked frame after lock to throw.
+em++ -O3 -std=c++20 -fexceptions \
   -s MODULARIZE=1 -s EXPORT_ES6=1 -s ENVIRONMENT=web,worker \
   -s INITIAL_MEMORY=67108864 -s ALLOW_MEMORY_GROWTH=0 \
   -s STACK_SIZE=1048576 \
-  -s EXPORTED_FUNCTIONS=_airferry_wasm_decode_multi_y,_airferry_wasm_decode_regions_y,_airferry_wasm_free,_airferry_wasm_abi_version,_malloc,_free \
-  -s EXPORTED_RUNTIME_METHODS=ccall,cwrap \
+  -s EXPORTED_FUNCTIONS=_airferry_wasm_decode_multi_y,_airferry_wasm_decode_regions_y,_airferry_wasm_free,_airferry_wasm_track,_airferry_wasm_abi_version,_malloc,_free \
+  -s EXPORTED_RUNTIME_METHODS=ccall,cwrap,HEAPU8,HEAPU32,HEAP32 \
   "$BUILD_DIR/libairferry_zxing.a" "$ZXING_LIB" \
   -o "$OUT_DIR/airferry_zxing.js"
 

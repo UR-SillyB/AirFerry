@@ -17,6 +17,7 @@ class ReceiverSessionManager(
     // in plain JVM unit tests where no native library exists.
     private val createReceiver: () -> Long = { NativeBridge.receiverCreate(0L, 0L) },
     private val ingestReceiver: (Long, ByteArray) -> Long = { h, f -> NativeBridge.receiverIngest(h, f) },
+    private val storageDir: (() -> java.io.File)? = null,
     private val readSnapshot: (Long) -> String? = { h -> NativeBridge.receiverSnapshotJson(h) },
 ) {
 
@@ -34,7 +35,19 @@ class ReceiverSessionManager(
         val metaConfirmed: Boolean,
         val symbolSize: Int,
         val complete: Boolean,
-        val mismatchStreak: Int = 0
+        val mismatchStreak: Int = 0,
+        val usefulSymbols: Int = receivedSymbols,
+        val firstMissingChunk: Int = -1,
+        val scratchBytes: Long = 0,
+        val checkpointBytes: Long = 0,
+        val restoredSymbols: Long = 0,
+        val evictions: Long = 0,
+        val storageFaults: Long = 0,
+        val missingBytes: Long = 0,
+        val stagingSpaceLow: Boolean = false,
+        val observedSenderChunk: Int = -1,
+        val senderEpoch: Int = 0,
+        val senderChunksRemaining: Int = -1,
     )
 
     fun progress(): Progress? {
@@ -62,7 +75,19 @@ class ReceiverSessionManager(
                 metaConfirmed = o.optBoolean("meta_confirmed", false),
                 symbolSize = o.optInt("symbol_size", 1024),
                 complete = o.optBoolean("complete", false),
-                mismatchStreak = o.optInt("session_mismatch_streak", 0)
+                mismatchStreak = o.optInt("session_mismatch_streak", 0),
+                usefulSymbols = o.optInt("useful_symbols", o.optInt("received_symbols", 0)),
+                firstMissingChunk = o.optInt("first_missing_chunk", -1),
+                scratchBytes = o.optLong("scratch_bytes", 0),
+                checkpointBytes = o.optLong("checkpoint_bytes", 0),
+                restoredSymbols = o.optLong("restored_symbols", 0),
+                evictions = o.optLong("evictions", 0),
+                storageFaults = o.optLong("storage_faults", 0),
+                missingBytes = o.optLong("missing_bytes", 0),
+                stagingSpaceLow = o.optBoolean("staging_space_low", false),
+                observedSenderChunk = o.optInt("observed_sender_chunk", -1),
+                senderEpoch = o.optInt("sender_epoch", 0),
+                senderChunksRemaining = o.optInt("sender_chunks_remaining", -1),
             )
         } catch (_: Exception) {
             null
@@ -134,17 +159,43 @@ class ReceiverSessionManager(
 
     fun symbolSizeBytes(): Int = symbolSize
 
+    private fun createConfiguredReceiver(): Long {
+        val h = createReceiver()
+        if (h != 0L && storageDir != null) {
+            try {
+                val dir = storageDir.invoke()
+                if (NativeBridge.receiverSetStorage(h, dir.absolutePath, dir.usableSpace) != 1) {
+                    android.util.Log.w("AirFerry", "Symbol journal unavailable")
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("AirFerry", "Storage estimate unavailable", e)
+            }
+        }
+        return h
+    }
+
+    fun flushEquations() {
+        if (initialized) NativeBridge.receiverFlushEquations(handle)
+    }
+
+    fun discardEquations(): Boolean =
+        initialized && NativeBridge.receiverDiscardEquations(handle) == 1
+
     fun ingest(frameBytes: ByteArray): IngestStatus? {
         if (destroyed) return null
         if (!initialized) {
-            handle = createReceiver()
+            handle = createConfiguredReceiver()
             initialized = handle != 0L
             cachedSnapshot = null
         }
         if (!initialized) return null
         val status = IngestStatus.unpack(ingestReceiver(handle, frameBytes))
-        if (status != null && (status.relocked || status.manifestReady || (status.accepted && cachedSnapshot?.snap?.metaConfirmed == false))) {
-            // ROOT lock, Manifest edge and relock all supersede a cached view.
+        // A validated AF2 ROOT (1), CONTROL_BUNDLE (4), or INLINE_SMALL (5) can switch
+        // broadcast instances or immediately confirm metadata without changing transfer ID.
+        val frameType = if (frameBytes.size >= 4) frameBytes[3].toInt() else -1
+        val controlRoot = frameType == 1 || frameType == 4 || frameType == 5
+        if (status != null && (status.relocked || status.manifestReady ||
+                (status.accepted && (controlRoot || cachedSnapshot?.snap?.metaConfirmed == false)))) {
             cachedSnapshot = null
         }
         return status
@@ -180,7 +231,7 @@ class ReceiverSessionManager(
         // the owning Activity has scheduled/done destruction.
         if (destroyed) return false
         if (!initialized) {
-            handle = createReceiver()
+            handle = createConfiguredReceiver()
             initialized = handle != 0L
         }
         cachedSnapshot = null
@@ -218,7 +269,17 @@ class ReceiverSessionManager(
         val entries: List<ManifestEntry> = emptyList(),
         /** v1-magic frames rejected so far; > 0 ⇒ peer runs protocol 1. */
         val legacyPeerFrames: Int = 0
-    )
+    ) {
+        val displayName: String = run {
+            val files = entries.filter { it.kind != 3 }
+            val count = files.size.takeIf { it > 0 } ?: entryCount
+            when {
+                files.size == 1 -> files[0].savePath
+                count > 1 -> "多文件传输包 ($count 项)"
+                else -> "文件传输"
+            }
+        }
+    }
 
     private class SnapshotCache(val snap: Snapshot, val atNs: Long)
 
@@ -262,6 +323,7 @@ class ReceiverSessionManager(
                     )
                 }
             }
+            symbolSize = o.optInt("symbol_size", 0).takeIf { it > 0 } ?: symbolSize
             val snap = Snapshot(
                 metaConfirmed = o.optBoolean("meta_confirmed", false),
                 transferIdHex = o.optString("transfer_id_hex", ""),
@@ -296,14 +358,7 @@ class ReceiverSessionManager(
     private fun snapIsFrozen(snap: Snapshot): Boolean =
         snap.metaConfirmed && snap.entries.isNotEmpty()
 
-    fun fileName(): String {
-        val snap = snapshot()
-        val nonDir = snap.entries.filter { it.kind != 3 }
-        if (nonDir.size == 1) return nonDir[0].savePath
-        if (nonDir.size > 1) return "多文件传输包 (${nonDir.size} 项)"
-        if (snap.entryCount > 1) return "多文件传输包 (${snap.entryCount} 项)"
-        return "文件传输"
-    }
+    fun fileName(): String = snapshot().displayName
     fun fileSize(): Long = snapshot().totalRawSize
     fun isSegmented(): Boolean = snapshot().chunkCount > 1
     fun segmentIndex(): Int = 0
@@ -322,9 +377,19 @@ class ReceiverSessionManager(
         return NativeBridge.receiverAssembleChunk(handle, index)
     }
 
+    /** Atomically remove and return a completed chunk (avoids a duplicate clone). */
+    fun takeChunk(index: Int): ByteArray? {
+        if (!initialized) return null
+        return try {
+            NativeBridge.receiverTakeChunk(handle, index)
+        } catch (_: UnsatisfiedLinkError) {
+            assembleChunk(index)?.also { forgetChunk(index) }
+        }
+    }
+
     /**
      * Index of the chunk completed by the most recent ChunkReady frame, or -1.
-     * Persist it with [assembleChunk] then release it with [forgetChunk] so
+     * Persist it with [takeChunk] or [assembleChunk] + [forgetChunk] so
      * native memory stays bounded by one chunk instead of the whole object.
      */
     fun lastChunkIndex(): Int {
@@ -340,9 +405,7 @@ class ReceiverSessionManager(
 
     /**
      * Drain the chunk completed by the frame just ingested: hand it to
-     * [sink] and evict it from native memory. Must be called on the ingest
-     * thread right after [ingest] reported `chunkReady` (the ingest path is
-     * serialized, so the drain cannot race another ingest).
+     * [sink] and evict it from native memory.
      */
     fun drainLastChunk(
         sink: (index: Int, chunkRawSize: Int, bytes: ByteArray) -> Unit,
@@ -351,15 +414,11 @@ class ReceiverSessionManager(
         if (index < 0) return false
         val chunkRawSize = snapshot().chunkRawSize
         if (chunkRawSize <= 0) {
-            // Geometry unknown (snapshot JNI/JSON failure). Leave the chunk
-            // resident and report failure so the caller can stop ingest;
-            // ChunkReady is edge-triggered and a later frame is not guaranteed
-            // to announce this same resident chunk again.
             return false
         }
-        val bytes = assembleChunk(index) ?: return false
+        val bytes = takeChunk(index) ?: return false
         sink(index, chunkRawSize, bytes)
-        return forgetChunk(index)
+        return true
     }
 
     fun destroy() {

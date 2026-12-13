@@ -1,6 +1,10 @@
 package com.airferry.app.ui
 
+import android.content.Intent
 import android.graphics.Bitmap
+import com.airferry.app.BuildConfig
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -38,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import com.airferry.app.send.formatSendFailure
 import com.airferry.app.send.QrBatch
+import com.airferry.app.send.QrPull
 import com.airferry.app.send.SendItem
 import com.airferry.app.send.SenderSessionManager
 import com.airferry.app.send.uniqueSendDisplayName
@@ -50,6 +55,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.android.awaitFrame
+import com.airferry.app.scan.HeatLevel
+import com.airferry.app.scan.PlaybackClock
+import com.airferry.app.scan.ThermalMonitor
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -65,9 +74,10 @@ private val Success = Color(0xFF22C55E)
  *  phone screens are small scan targets, so the dense tiers stay desktop-only. */
 private data class SpeedPreset(val label: String, val symbolSize: Int, val fps: Int)
 private val PRESETS = listOf(
-    SpeedPreset("稳定", 512, 30),
-    SpeedPreset("均衡", 896, 30),
-    SpeedPreset("极速", 1400, 45)
+    SpeedPreset("稳定", BuildConfig.REMOTE_SYMBOL, 30),
+    SpeedPreset("均衡", BuildConfig.STABLE_SYMBOL, 30),
+    SpeedPreset("高速", BuildConfig.QR_SYMBOL, 45),
+    SpeedPreset("满载", BuildConfig.PHONE_SYMBOL, 60)
 )
 
 private enum class Page { SELECT, PREPARE, PLAY }
@@ -75,23 +85,37 @@ private enum class Page { SELECT, PREPARE, PLAY }
 private class SendUiState {
     var page by mutableStateOf(Page.SELECT)
     var items by mutableStateOf<List<SendItem>>(emptyList())
+    var carrier by mutableIntStateOf(BuildConfig.PHONE_MODE)
     var presetIndex by mutableStateOf(1) // 均衡
+    /** Index into [QR_MODES]: QR tiles played per frame (multi-code send). */
+    var qrModeIndex by mutableStateOf(0) // 1 码 — safe default
     var prepDone by mutableStateOf(0L)
     var prepTotal by mutableStateOf(1L)
     var frame by mutableStateOf<QrFrame?>(null)
     var statsText by mutableStateOf("")
+    var heatText by mutableStateOf("")
     var errorText by mutableStateOf<String?>(null)
 }
 
-/** One rendered frame: module bitmap + monotonically increasing sequence so
- *  Compose recomposes even when two frames share dimensions. */
-private class QrFrame(val bitmap: ImageBitmap, val side: Int, val seq: Long)
+/** One rendered frame: module bitmap (quiet zone already baked in) + grid
+ *  geometry in modules + monotonically increasing sequence so Compose
+ *  recomposes even when two frames share dimensions. */
+private class QrFrame(
+    val bitmap: ImageBitmap,
+    val widthModules: Int,
+    val heightModules: Int,
+    val seq: Long,
+)
 
 class SendActivity : ComponentActivity() {
 
+    /** Swapped on the main thread but identity-checked from render/prefetch
+     *  coroutines on other dispatchers — must be volatile. */
+    @Volatile
     private lateinit var sender: SenderSessionManager
     private val ui = SendUiState()
     private var frameSeq = 0L
+    private var renderPixels = IntArray(0)
     private var prepareJob: Job? = null
 
     private val pickFiles =
@@ -116,6 +140,9 @@ class SendActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sender = SenderSessionManager(contentResolver)
+        ui.carrier = getSharedPreferences("airferry", MODE_PRIVATE)
+            .getInt("sender_carrier", BuildConfig.PHONE_MODE).coerceIn(0, 1)
+        handleIncomingShareIntent(intent)
         setContent {
             BackHandler(enabled = ui.page != Page.SELECT) {
                 if (ui.page == Page.PREPARE) cancelPrepare() else stopPlay()
@@ -141,11 +168,51 @@ class SendActivity : ComponentActivity() {
     override fun onDestroy() {
         prepareJob?.cancel()
         prepareJob = null
+        thermalMonitor.stop()
         destroySenderAsync(sender)
         super.onDestroy()
     }
 
     // ===== select =====
+
+    private fun handleIncomingShareIntent(incoming: Intent?) {
+        if (incoming == null) return
+        val usedNames = ui.items.mapTo(mutableSetOf()) { item ->
+            java.text.Normalizer.normalize(item.displayName, java.text.Normalizer.Form.NFC)
+        }
+        val uris: List<Uri> = when (incoming.action) {
+            Intent.ACTION_SEND -> {
+                val u = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    incoming.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(u)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }.orEmpty()
+            }
+            else -> emptyList()
+        }
+        if (uris.isNotEmpty()) {
+            val resolved = uris.mapNotNull { uri ->
+                resolveItem(uri)?.let { item ->
+                    item.copy(displayName = uniqueSendDisplayName(usedNames, item.displayName))
+                }
+            }
+            if (resolved.isNotEmpty()) ui.items = ui.items + resolved
+            return
+        }
+        if (incoming.action == Intent.ACTION_SEND) {
+            incoming.getStringExtra(Intent.EXTRA_TEXT)?.let { text -> addTextItem(text) }
+        }
+    }
 
     private fun resolveItem(uri: Uri): SendItem? {
         var name: String? = null
@@ -166,6 +233,14 @@ class SendActivity : ComponentActivity() {
     private fun addTextItem(text: String) {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.isEmpty()) return
+        if (bytes.size > MAX_TEXT_ITEM_BYTES) {
+            Toast.makeText(
+                this,
+                "文字内容超过 ${MAX_TEXT_ITEM_BYTES / (1024 * 1024)} MiB 上限，请改用文件发送",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         val usedNames = ui.items.mapTo(mutableSetOf()) { item ->
             java.text.Normalizer.normalize(item.displayName, java.text.Normalizer.Form.NFC)
         }
@@ -187,10 +262,19 @@ class SendActivity : ComponentActivity() {
         val activeSender = sender
         val selectedItems = ui.items.toList()
         val preset = PRESETS[ui.presetIndex]
+        val qrPerFrame = QR_MODES[ui.qrModeIndex]
+        val carrier = ui.carrier
+        // P2-1: apply the Settings 「默认冗余率」 slider (SettingsActivity
+        // persists it under `default_redundancy` in the "airferry" prefs)
+        // instead of the hardcoded web-sender default.
+        val redundancyPct = getSharedPreferences("airferry", MODE_PRIVATE)
+            .getInt("default_redundancy", REDUNDANCY_PCT)
+            .coerceIn(0, 100)
         ui.page = Page.PREPARE
         ui.errorText = null
         ui.prepDone = 0
         ui.prepTotal = total
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Keep the owner coroutine on Main: cancellation/error cleanup must not
         // dispatch withContext(Main) from an already-cancelled IO context.
         prepareJob = lifecycleScope.launch {
@@ -213,7 +297,10 @@ class SendActivity : ComponentActivity() {
                         }
                     }
                     workContext.ensureActive()
-                    activeSender.build(prepared, selectedItems, preset.symbolSize, preset.fps, QR_PER_FRAME, REDUNDANCY_PCT)
+                    activeSender.build(
+                        prepared, selectedItems, preset.symbolSize, preset.fps,
+                        qrPerFrame, redundancyPct, carrier
+                    )
                     workContext.ensureActive()
                 }
                 if (sender !== activeSender || ui.page != Page.PREPARE) return@launch
@@ -223,7 +310,7 @@ class SendActivity : ComponentActivity() {
                 }
                 ui.page = Page.PLAY
                 enterPlayMode()
-                startRenderLoop(preset, activeSender)
+                startRenderLoop(preset, activeSender, qrPerFrame)
                 startStatsLoop(activeSender)
                 startPrefetchLoop(activeSender)
             } catch (_: CancellationException) {
@@ -232,6 +319,15 @@ class SendActivity : ComponentActivity() {
             } catch (e: Exception) {
                 if (isActive && sender === activeSender && ui.page == Page.PREPARE) {
                     ui.errorText = formatSendFailure(e.message ?: e.toString())
+                }
+            } catch (t: Throwable) {
+                // The first NativeBridge touch runs System.loadLibrary inside
+                // prepare: an UnsatisfiedLinkError (stale/missing .so) — or any
+                // other Error — must surface as the error dialog instead of
+                // crashing the activity. The finally below still retires the
+                // half-built session.
+                if (isActive && sender === activeSender && ui.page == Page.PREPARE) {
+                    ui.errorText = formatSendFailure(t.message ?: t.toString())
                 }
             } finally {
                 if (sender === activeSender && ui.page == Page.PREPARE) {
@@ -245,6 +341,7 @@ class SendActivity : ComponentActivity() {
 
     private fun cancelPrepare() {
         if (ui.page != Page.PREPARE) return
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val activeSender = sender
         activeSender.requestAbort()
         prepareJob?.cancel()
@@ -257,31 +354,142 @@ class SendActivity : ComponentActivity() {
 
     private fun enterPlayMode() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val lp = window.attributes
-        lp.screenBrightness = 1.0f // receiver cameras need max contrast
-        window.attributes = lp
+        setScreenBrightness(1.0f) // receiver cameras need max contrast
+        applyPreferredRefreshRate(PRESETS[ui.presetIndex].fps)
+        thermalMonitor.start()
     }
 
     private fun exitPlayMode() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val lp = window.attributes
-        lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-        window.attributes = lp
+        setScreenBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+        applyPreferredRefreshRate(0)
+        thermalMonitor.stop()
     }
 
-    private fun startRenderLoop(preset: SpeedPreset, activeSender: SenderSessionManager) {
-        val frameMs = (1000L / preset.fps).coerceAtLeast(8)
+    private fun applyPreferredRefreshRate(targetFps: Int) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.M) return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val lp = window.attributes
+            if (targetFps <= 0) {
+                lp.preferredDisplayModeId = 0
+            } else {
+                val displayModes = display?.supportedModes.orEmpty()
+                val match = displayModes.filter {
+                    kotlin.math.abs(it.refreshRate - targetFps.toFloat()) <= 2.5f ||
+                        (targetFps == 30 && kotlin.math.abs(it.refreshRate - 60f) <= 2.5f)
+                }.minByOrNull { kotlin.math.abs(it.refreshRate - targetFps.toFloat()) }
+                if (match != null) lp.preferredDisplayModeId = match.modeId
+            }
+            window.attributes = lp
+        }
+    }
+
+    @Volatile private var heat = HeatLevel.NORMAL
+    private val thermalMonitor by lazy {
+        ThermalMonitor(this) { level ->
+            if (ui.page != Page.PLAY) return@ThermalMonitor
+            heat = level
+            setScreenBrightness(when (level) {
+                HeatLevel.NORMAL -> 1.0f
+                HeatLevel.WARM -> 0.85f
+                HeatLevel.HOT -> 0.65f
+                HeatLevel.CRITICAL -> 0.4f
+            })
+            ui.heatText = when (level) {
+                HeatLevel.NORMAL -> ""
+                HeatLevel.WARM -> "设备升温，已调低屏幕亮度"
+                HeatLevel.HOT -> "设备过热，暂时限制在每秒 30 帧以内"
+                HeatLevel.CRITICAL -> "设备温度过高，已暂停。降温后会自动续播。"
+            }
+        }
+    }
+
+    private fun setScreenBrightness(value: Float) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val lp = window.attributes
+            lp.screenBrightness = value
+            window.attributes = lp
+        }
+    }
+
+    private fun startRenderLoop(preset: SpeedPreset, activeSender: SenderSessionManager, qrPerFrame: Int) {
+        val clock = PlaybackClock()
         lifecycleScope.launch(Dispatchers.Default) {
+            // P0-2 backstop: total time this playback may sit on
+            // PendingStaging without producing a single Ready frame. A stuck
+            // staging path (unknown hang) must not spin the poll loop forever.
+            var pendingStagingSinceNs = 0L
             while (isActive && ui.page == Page.PLAY && sender === activeSender) {
-                val t0 = System.nanoTime()
+                if (heat == HeatLevel.CRITICAL) {
+                    pendingStagingSinceNs = 0L
+                    delay(250)
+                    continue
+                }
                 try {
-                    val batch = activeSender.nextQr(QR_PER_FRAME)
-                    val frame = renderFrame(batch)
-                    withContext(Dispatchers.Main) {
-                        // stopPlay swaps the manager before native work already
-                        // in flight necessarily returns. Do not let that stale
-                        // result repopulate the cleared SELECT-page state.
-                        if (ui.page == Page.PLAY && sender === activeSender) ui.frame = frame
+                    when (val pull = activeSender.nextQr(qrPerFrame)) {
+                        is QrPull.Ready -> {
+                            pendingStagingSinceNs = 0L
+                            val frame = renderFrame(pull.batch, qrPerFrame)
+                            withContext(Dispatchers.Main) {
+                                // stopPlay swaps the manager before native work already
+                                // in flight necessarily returns. Do not let that stale
+                                // result repopulate the cleared SELECT-page state.
+                                // Never advance twice in one refresh. Even under
+                                // thermal pressure keep the pending frame in order.
+                                while (isActive && ui.page == Page.PLAY && sender === activeSender) {
+                                    if (heat == HeatLevel.CRITICAL) {
+                                        delay(250)
+                                        continue
+                                    }
+                                    val fps = if (heat == HeatLevel.HOT) minOf(preset.fps, 30) else preset.fps
+                                    if (clock.ready(awaitFrame(), fps)) {
+                                        if (ui.page == Page.PLAY && sender === activeSender) ui.frame = frame
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        is QrPull.Failed -> {
+                            // P0-2: async staging hit a real, unrecoverable
+                            // failure (deleted file / IO error / hash check /
+                            // OOM). Stop immediately and show the user why —
+                            // retrying the chunk can never succeed, and the
+                            // old behavior spun this loop at the poll
+                            // interval forever with no feedback.
+                            withContext(Dispatchers.Main) {
+                                if (ui.page == Page.PLAY && sender === activeSender) {
+                                    stopPlay()
+                                    ui.errorText = pull.message
+                                }
+                            }
+                            break
+                        }
+                        is QrPull.PendingStaging -> {
+                            // The chunk is being read+hashed+encoded on the
+                            // sender's staging thread (outside the native lock).
+                            // Keep the previous frame on screen and re-pull
+                            // shortly instead of blocking the loop on 8 MiB of
+                            // encode work.
+                            val nowNs = System.nanoTime()
+                            if (pendingStagingSinceNs == 0L) pendingStagingSinceNs = nowNs
+                            if ((nowNs - pendingStagingSinceNs) / 1_000_000L > STAGING_WAIT_LIMIT_MS) {
+                                // P0-2 total-wait backstop: staging made no
+                                // progress for too long — hard-stop with a
+                                // clear error instead of an endless spinner.
+                                withContext(Dispatchers.Main) {
+                                    if (ui.page == Page.PLAY && sender === activeSender) {
+                                        stopPlay()
+                                        ui.errorText =
+                                            "光码数据准备超时（等待超过 ${STAGING_WAIT_LIMIT_MS / 1000} 秒），发送已停止。请重试。"
+                                    }
+                                }
+                                break
+                            }
+                            delay(STAGING_POLL_MS)
+                            continue
+                        }
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {
@@ -295,24 +503,64 @@ class SendActivity : ComponentActivity() {
                     }
                     break
                 }
-                val elapsedMs = (System.nanoTime() - t0) / 1_000_000
-                delay((frameMs - elapsedMs).coerceAtLeast(1))
             }
         }
     }
 
-    private fun renderFrame(batch: QrBatch): QrFrame {
-        val tile = batch.tiles.first()
-        val side = tile.side
-        val pixels = IntArray(side * side)
-        var i = 0
-        for (y in 0 until side) {
-            for (x in 0 until side) {
-                pixels[i++] = if (tile.isDark(x, y)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+    /** Render one frame as a FRESH immutable Bitmap.
+     *
+     *  P1-1: never mutate a Bitmap in place. The old ping-pong buffers
+     *  overwrote a Bitmap that HWUI/Skia's texture cache may still be
+     *  sampling on the RenderThread (`setPixels` is invisible to it), which
+     *  tore the on-screen QR and showed stale frames. A single-use Bitmap per
+     *  frame (max 362×362 ≈ 500 KB at the densest preset) removes the
+     *  aliasing entirely.
+     *
+     *  P1-2: grid geometry is locked to the configured [qrCount] — 1 → 1×1 @
+     *  margin 4, 2 → 2×1 @ margin 2, 4 → 2×2 @ margin 2 — never to the
+     *  batch size. A partial batch at a block boundary (tiles.size <
+     *  qrCount) therefore keeps the exact same grid size and slot positions;
+     *  the empty slots stay pure-white quiet zone, so the picture no longer
+     *  flickers or jumps between frames.
+     */
+    private fun renderFrame(batch: QrBatch, qrCount: Int): QrFrame {
+        val tiles = batch.tiles
+        val side = tiles.maxOf { it.side }
+        val count = maxOf(qrCount, tiles.size)
+        val portraitStack = count == 2 && resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_PORTRAIT
+        val cols = when {
+            count <= 1 -> 1
+            portraitStack -> 1
+            else -> 2
+        }
+        val rows = (count + cols - 1) / cols
+        // Mirror the web sender's multi-QR layout (QrStream.tsx): tight grid
+        // (2 columns for 2/4 codes), each code carrying a 2-module quiet zone
+        // so adjacent codes keep 4 modules of white between them; a single
+        // code keeps the full 4-module margin.
+        val margin = if (count <= 1) QR_SINGLE_MARGIN else QR_MULTI_MARGIN
+        val cellModules = side + 2 * margin
+        val gridW = cols * cellModules
+        val gridH = rows * cellModules
+        val needed = gridW * gridH
+        if (renderPixels.size != needed) renderPixels = IntArray(needed)
+        val pixels = renderPixels
+        pixels.fill(-1) // white quiet zone
+        for ((idx, tile) in tiles.withIndex()) {
+            if (idx >= cols * rows) break
+            val inset = margin + (side - tile.side) / 2
+            val ox = (idx % cols) * cellModules + inset
+            val oy = (idx / cols) * cellModules + inset
+            for (y in 0 until tile.side) {
+                val base = (oy + y) * gridW + ox
+                for (x in 0 until tile.side) {
+                    pixels[base + x] = if (tile.isDark(x, y)) 0xFF000000.toInt() else -1
+                }
             }
         }
-        val bmp = Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888)
-        return QrFrame(bmp.asImageBitmap(), side, ++frameSeq)
+        val bmp = Bitmap.createBitmap(pixels, gridW, gridH, Bitmap.Config.ARGB_8888)
+        return QrFrame(bmp.asImageBitmap(), gridW, gridH, ++frameSeq)
     }
 
     private fun startStatsLoop(activeSender: SenderSessionManager) {
@@ -326,7 +574,7 @@ class SendActivity : ComponentActivity() {
                         s.fps, mbps, mb, s.epoch
                     )
                 }
-                delay(250)
+                delay(if (heat == HeatLevel.NORMAL) 250L else 750L)
             }
         }
     }
@@ -400,13 +648,40 @@ class SendActivity : ComponentActivity() {
             )
             Spacer(Modifier.height(16.dp))
 
-            // Speed preset chips
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((mode, label) in listOf(BuildConfig.PHONE_MODE to "AFGrid", BuildConfig.QR_MODE to "标准二维码")) {
+                    FilterChip(selected = ui.carrier == mode, label = { Text(label) }, onClick = {
+                        ui.carrier = mode
+                        getSharedPreferences("airferry", MODE_PRIVATE).edit().putInt("sender_carrier", mode).apply()
+                        if (mode == BuildConfig.QR_MODE && ui.presetIndex == PRESETS.lastIndex) ui.presetIndex--
+                    })
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PRESETS.forEachIndexed { i, p ->
+                    if (i == PRESETS.lastIndex && ui.carrier == BuildConfig.QR_MODE) return@forEachIndexed
                     FilterChip(
                         selected = ui.presetIndex == i,
                         onClick = { ui.presetIndex = i },
                         label = { Text("${p.label} ${p.symbolSize}B·${p.fps}fps", fontSize = 12.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            // Multi-code send: N QR tiles tiled per frame — the receiver's
+            // decode pool reads every code on screen, so N codes ≈ N× wire
+            // throughput. 1 code stays the safe default: denser clusters need
+            // the receiver to frame the whole grid and break first on shake.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("每帧码数", color = TextSecondary, fontSize = 12.sp)
+                QR_MODES.forEachIndexed { i, mode ->
+                    FilterChip(
+                        selected = ui.qrModeIndex == i,
+                        onClick = { ui.qrModeIndex = i },
+                        label = { Text("$mode 码", fontSize = 12.sp) }
                     )
                 }
             }
@@ -420,7 +695,7 @@ class SendActivity : ComponentActivity() {
                 if (ui.items.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
-                            "尚未选择内容\n（发送期间请保持屏幕常亮并调亮）",
+                            "尚未选择内容",
                             color = TextSecondary, textAlign = TextAlign.Center
                         )
                     }
@@ -541,17 +816,24 @@ class SendActivity : ComponentActivity() {
                     // `seq` is the recomposition key; bitmap alone can miss equal-size frames.
                     key(frame.seq) {
                         Canvas(Modifier.fillMaxSize()) {
-                            val quiet = 4
-                            val cell = min(size.width, size.height) / (frame.side + 2 * quiet)
-                            val img = (cell * frame.side).roundToInt()
+                            // Quiet zone is baked into the bitmap (4 modules
+                            // single / 2 modules multi, mirroring the web
+                            // sender); scale the module grid to fit while
+                            // preserving its aspect ratio.
+                            val cell = min(
+                                size.width / frame.widthModules,
+                                size.height / frame.heightModules
+                            )
+                            val imgW = (cell * frame.widthModules).roundToInt().coerceAtLeast(1)
+                            val imgH = (cell * frame.heightModules).roundToInt().coerceAtLeast(1)
                             val off = Offset(
-                                (size.width - img) / 2f,
-                                (size.height - img) / 2f
+                                (size.width - imgW) / 2f,
+                                (size.height - imgH) / 2f
                             )
                             drawImage(
                                 frame.bitmap,
                                 dstOffset = IntOffset(off.x.roundToInt(), off.y.roundToInt()),
-                                dstSize = IntSize(img, img),
+                                dstSize = IntSize(imgW, imgH),
                                 filterQuality = FilterQuality.None
                             )
                         }
@@ -578,16 +860,58 @@ class SendActivity : ComponentActivity() {
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "请用接收端摄像头对准本屏幕扫码",
+                        ui.heatText.ifEmpty { "请用接收端摄像头对准本屏幕扫码" },
                         color = TextSecondary, fontSize = 12.sp,
                         modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
                     )
                     Spacer(Modifier.height(12.dp))
-                    Button(
-                        onClick = { stopPlay() },
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
-                    ) { Text("停止发送") }
+                    var showJumpDialog by remember { mutableStateOf(false) }
+                    val chunkCount = sender.chunkCount()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (chunkCount > 1) {
+                            OutlinedButton(
+                                onClick = { showJumpDialog = true },
+                                modifier = Modifier.weight(1f).height(48.dp)
+                            ) { Text("跳分块", color = TextPrimary) }
+                        }
+                        Button(
+                            onClick = { stopPlay() },
+                            modifier = Modifier.weight(2f).height(48.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                        ) { Text("停止发送") }
+                    }
+                    if (showJumpDialog) {
+                        var inputIdx by remember { mutableStateOf("1") }
+                        AlertDialog(
+                            onDismissRequest = { showJumpDialog = false },
+                            title = { Text("从第几块开始补播 (1..$chunkCount)") },
+                            text = {
+                                OutlinedTextField(
+                                    value = inputIdx,
+                                    onValueChange = { inputIdx = it.filter(Char::isDigit) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    val idx = inputIdx.toIntOrNull()?.minus(1)?.coerceIn(0, chunkCount - 1)
+                                    if (idx != null) {
+                                        lifecycleScope.launch(Dispatchers.Default) {
+                                            sender.setStartChunk(idx)
+                                        }
+                                    }
+                                    showJumpDialog = false
+                                }) { Text("跳转") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showJumpDialog = false }) { Text("取消") }
+                            }
+                        )
+                    }
                     }
                 }
             }
@@ -602,12 +926,31 @@ class SendActivity : ComponentActivity() {
     }
 
     private companion object {
-        const val REDUNDANCY_PCT = 5 // web sender default (DEFAULT_CONFIG in types.ts)
+        const val REDUNDANCY_PCT = BuildConfig.PHONE_PARITY
 
-        /** QR tiles per played frame (single-code today). The render loop and
-         *  the sender build must share this constant: it feeds the channel-rate
-         *  estimate (fps × symbolSize × QR count) that gates p6 escalation, so a
-         *  future multi-QR tier must not update one site and forget the other. */
-        const val QR_PER_FRAME = 1
+        /** QR tiles selectable per played frame (multi-code send). The render
+         *  loop and the sender build share the chosen value: it feeds the
+         *  channel-rate estimate (fps × symbolSize × QR count) that gates p6
+         *  escalation, so both sites must always see the same number. The
+         *  native batch parser accepts 1..4 tiles (QrBatch/parseQrBatch).
+         *  1 code stays the safe compatibility default. */
+        val QR_MODES = listOf(1, 2, 4)
+
+        /** Text items live in memory: cap one message far below the 8 GiB
+         *  bundle budget so a pasted giant blob cannot OOM the sender. */
+        const val MAX_TEXT_ITEM_BYTES = 64 * 1024 * 1024
+
+        /** Multi-QR quiet-zone policy, mirroring the web sender (QrStream.tsx):
+         *  2 modules per code inside a cluster (4 modules of white between
+         *  adjacent codes), full 4-module margin for a single code. */
+        const val QR_SINGLE_MARGIN = 4
+        const val QR_MULTI_MARGIN = 2
+
+        /** Render-loop re-poll interval while a chunk stages asynchronously. */
+        const val STAGING_POLL_MS = 8L
+
+        /** P0-2 backstop: total PendingStaging wait before the render loop
+         *  hard-stops with an error — no unknown hang may spin forever. */
+        const val STAGING_WAIT_LIMIT_MS = 20_000L
     }
 }

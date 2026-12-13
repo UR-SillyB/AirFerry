@@ -168,6 +168,7 @@ async function cleanupTransferFiles(id: string): Promise<boolean> {
       `af2-${id}.ledger.jsonl`,
       `af2-${id}.partial`,
       `af2-${id}.released`,
+      `af2-${id}.afq`,
     ]) {
       try {
         await root.removeEntry(name)

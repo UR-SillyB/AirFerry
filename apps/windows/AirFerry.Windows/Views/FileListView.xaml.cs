@@ -60,8 +60,9 @@ public partial class FileListView : Page
                 item.CrcUnknown));
         }
 
-        string tempDir = Path.Combine(Path.GetTempPath(), "AirFerry");
-        var pending = Scan.Af2LedgerStore.ListPendingTransfers(tempDir);
+        // A4: pending §12 transfers live in the durable root
+        // (%LOCALAPPDATA%\AirFerry), not the legacy %TEMP% location.
+        var pending = Scan.Af2LedgerStore.ListPendingTransfers(Scan.DurablePaths.Root);
         if (pending.Count > 0)
         {
             long totalPendingBytes = pending.Sum(p => p.DiskBytes);
@@ -77,8 +78,8 @@ public partial class FileListView : Page
 
     private void ClearPending_Click(object sender, RoutedEventArgs e)
     {
-        string tempDir = Path.Combine(Path.GetTempPath(), "AirFerry");
-        Scan.Af2LedgerStore.DiscardAllPending(tempDir);
+        // A4: same durable root as the pending-transfer listing above.
+        Scan.Af2LedgerStore.DiscardAllPending(Scan.DurablePaths.Root);
         Refresh();
     }
 

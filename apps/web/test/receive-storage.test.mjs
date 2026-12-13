@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { ChunkStore, OpfsJournal, sweepOrphanPartials } from "../src/workers/receive-storage.ts"
+import { ChunkStore, OpfsJournal, openEquationStore, openSymbolScratch, sweepOrphanPartials } from "../src/workers/receive-storage.ts"
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -74,6 +74,10 @@ class FakeFileHandle {
       write(buf, options = {}) {
         const at = options.at ?? 0
         if (file.failWriteAt === at) throw new Error("simulated write failure")
+        // Journals reuse this flag to simulate ANY durable-write failure so
+        // the failure path is tested identically on the sync-handle and
+        // createWritable append paths.
+        if (file.failWritableWrite) throw new Error("simulated journal write failure")
         const source = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
         const requested = source.byteLength
         const actual = file.shortWriteAt === at ? Math.max(0, requested - 1) : requested
@@ -86,6 +90,9 @@ class FakeFileHandle {
         file.bytes.set(source.subarray(0, actual), at)
         file.lastModified++
         return actual
+      },
+      truncate(size) {
+        file.bytes = file.bytes.slice(0, size)
       },
       flush() {},
       close() {
@@ -144,7 +151,7 @@ class FakeDirectoryHandle {
   async getFileHandle(name, options = {}) {
     const existing = this.files.get(name)
     if (existing) return existing
-    if (!options.create) throw new Error("not found")
+    if (!options.create) throw new DOMException("not found", "NotFoundError")
     if (this.failCreateNames.has(name)) throw new Error("simulated create failure")
     const file = new FakeFileHandle(name)
     this.files.set(name, file)
@@ -774,4 +781,195 @@ test("OpfsJournal openExisting preserves root and prior commits across a second 
   assert.equal(loaded.transferIdHex, TID_BEEF)
   assert.deepEqual(loaded.completed, [0, 1])
   assert.deepEqual(Array.from(loaded.rootFrameBytes), [0xaa, 0xbb, 0xcc, 0xdd])
+})
+
+const TID_SYNC = "12121212121212121212121212121212"
+const TID_NOSYNC = "13131313131313131313131313131313"
+
+test("OpfsJournal appends through the O(1) sync handle and closes it on detach/discard", async () => {
+  const dir = new FakeDirectoryHandle()
+  const journal = new OpfsJournal()
+  await journal.init(dir, TID_SYNC, LEGAL_CHUNK_SIZE, "01020304")
+  const ledger = dir.files.get(`af2-${TID_SYNC}.ledger.jsonl`)
+  assert.equal(ledger.syncOpen, true, "the sync handle is held while bound")
+  const acquisitionsAfterInit = ledger.syncOpenCount
+
+  await journal.commit(1)
+  await journal.commit(2)
+  await journal.invalidate(1)
+  assert.equal(
+    ledger.syncOpenCount,
+    acquisitionsAfterInit,
+    "commits reuse the single exclusive handle instead of reacquiring per append"
+  )
+  // The sync path must produce byte-identical records to the rewrite path.
+  const text = decoder.decode(ledger.bytes)
+  assert.equal(text, `{"v":1,"tid":"${TID_SYNC}","crs":${LEGAL_CHUNK_SIZE},"root":"01020304"}\n{"c":1}\n{"c":2}\n{"i":1}\n`)
+
+  journal.detach()
+  assert.equal(ledger.syncOpen, false, "detach closes the exclusive handle")
+
+  const resumed = new OpfsJournal()
+  await resumed.openExisting(dir, TID_SYNC)
+  assert.equal(ledger.syncOpen, true, "resume reacquires the handle")
+  await resumed.discard()
+  assert.equal(ledger.syncOpen, false, "discard closes the handle before unlinking")
+  assert.equal(dir.files.has(ledger.name), false)
+})
+
+test("OpfsJournal falls back to createWritable appends without createSyncAccessHandle", async () => {
+  const dir = new FakeDirectoryHandle()
+  const name = `af2-${TID_NOSYNC}.ledger.jsonl`
+  const pre = await dir.getFileHandle(name, { create: true })
+  // Simulate an engine (or an old mock) without the worker-only sync API.
+  pre.createSyncAccessHandle = undefined
+
+  const journal = new OpfsJournal()
+  await journal.init(dir, TID_NOSYNC, LEGAL_CHUNK_SIZE, "01020304")
+  await journal.commit(5)
+  assert.equal(pre.syncOpenCount, 0, "no sync handle was acquired")
+  assert.equal(pre.abortCount, 0)
+
+  const loaded = await OpfsJournal.loadMostRecent(dir)
+  assert.deepEqual(loaded.completed, [5])
+})
+
+test("OpfsJournal sync-append failure is fatal and leaves no partial record", async () => {
+  const dir = new FakeDirectoryHandle()
+  const journal = new OpfsJournal()
+  await journal.init(dir, TID_SYNC, LEGAL_CHUNK_SIZE, "aabb")
+  const ledger = dir.files.get(`af2-${TID_SYNC}.ledger.jsonl`)
+  const before = ledger.bytes.slice()
+  ledger.failWritableWrite = true
+
+  await assert.rejects(() => journal.commit(9), /AF2_STORAGE_FATAL/)
+  assert.deepEqual(ledger.bytes, before, "a failed append must not corrupt the ledger")
+
+  ledger.failWritableWrite = false
+  await journal.commit(9)
+  const loaded = await OpfsJournal.loadMostRecent(dir)
+  assert.deepEqual(loaded.completed, [9])
+  journal.detach()
+  await journal.discard()
+})
+
+test("a second receiver cannot invalidate or delete another tab's active backing", async () => {
+  const dir = new FakeDirectoryHandle()
+  const owner = new ChunkStore()
+  await owner.init(dir, "locked")
+  owner.writeChunk(0, 4, Uint8Array.of(4, 5, 6, 7))
+  const contender = new ChunkStore()
+  await assert.rejects(contender.init(dir, "locked", { create: false }), /AF2_STORAGE_FATAL/)
+  await contender.discard()
+  assert.ok(dir.files.has("af2-locked.partial"))
+  assert.deepEqual(owner.readChunk(0, 4, 4), Uint8Array.of(4, 5, 6, 7))
+})
+
+test("rewriting an invalidated range does not need space for a second copy", async () => {
+  const dir = new FakeDirectoryHandle()
+  const store = new ChunkStore()
+  store.estimateOpfsFreeBytes = async () => 4
+  await store.init(dir, "quota")
+  const bytes = Uint8Array.of(4, 5, 6, 7)
+  assert.equal(store.writeChunk(0, 4, bytes), "disk")
+  store.invalidate(0)
+  assert.equal(store.writeChunk(0, 4, bytes), "disk")
+  assert.throws(() => store.writeChunk(1, 4, bytes), /AF2_STORAGE_FATAL/)
+  store.prepareBlobReads()
+  const competing = await dir.files.get("af2-quota.partial").createSyncAccessHandle()
+  await store.reopenAfterBlobReadFailure()
+  assert.throws(() => store.requireDurableReads(), /AF2_STORAGE_FATAL/)
+  competing.close()
+  await store.reopenAfterBlobReadFailure()
+  store.requireDurableReads()
+  assert.deepEqual(store.readChunk(0, 4, 4), bytes)
+})
+
+test("sparse OPFS offsets above 4 GiB keep their full precision", async () => {
+  const dir = new FakeDirectoryHandle()
+  const store = new ChunkStore()
+  const handle = await dir.getFileHandle("af2-sparse.partial", { create: true })
+  const width = 8 * 1024 ** 2
+  const offset = 1023 * width
+  let saved
+  handle.createSyncAccessHandle = async () => ({
+    write(data, { at }) { assert.equal(at, offset); saved = data.slice(); return data.length },
+    read(data, { at }) { assert.equal(at, offset); data.set(saved); return saved.length },
+    getSize() { return saved ? offset + 1 : 0 },
+    flush() {}, close() {},
+  })
+  await store.init(dir, "sparse")
+  assert.equal(store.writeChunk(1023, width, Uint8Array.of(64), offset + 1), "disk")
+  assert.deepEqual(store.readChunk(1023, width, offset + 1), Uint8Array.of(64))
+  assert.equal(store.has(0), false)
+})
+
+
+test("symbol scratch is exclusive, bounded and never resumes previous equations", async () => {
+  const dir = new FakeDirectoryHandle()
+  const file = await dir.getFileHandle("af2-symbols.tmp", { create: true })
+  file.bytes = Uint8Array.of(99)
+  const limited = { estimate: async () => ({ quota: 512 << 20, usage: 8 }) }
+  assert.equal(await openSymbolScratch(dir, 1024, limited), null)
+  const scratch = await openSymbolScratch(dir, 1024)
+  assert.equal(file.bytes.length, 0)
+  assert.equal(await openSymbolScratch(dir, 1024), null)
+  const buf = Uint8Array.of(1, 2, 3)
+  assert.equal(scratch.exchange(512 << 20, buf, true), false)
+  assert.equal(scratch.exchange(12, buf, true), true)
+  await sweepOrphanPartials(dir)
+  const out = new Uint8Array(3)
+  assert.equal(scratch.exchange(12, out, false), true)
+  assert.deepEqual(out, buf)
+  file.shortWriteAt = 20
+  assert.equal(scratch.exchange(20, buf, true), false)
+  assert.equal(file.syncOpen, false)
+  assert.equal(file.bytes.length, 0)
+  assert.equal(scratch.exchange(12, out, false), false)
+  file.bytes = Uint8Array.of(1, 2)
+  await sweepOrphanPartials(dir)
+  assert.equal(file.bytes.length, 0)
+  assert.equal(await OpfsJournal.loadMostRecent(dir), null)
+})
+
+test("worker preflights the actual sync handle and quota before the first chunk", async () => {
+  const store = new ChunkStore()
+  assert.equal(await store.preflight(null, TID_NEWEST, 64 << 20), null)
+  await assert.rejects(store.preflight(null, TID_NEWEST, (64 << 20) + 1), /64 MiB/)
+  const dir = new FakeDirectoryHandle()
+  await assert.rejects(store.preflight(dir, "../x", 1), /AF2_STORAGE_FATAL/)
+  await store.init(dir, TID_NEWEST)
+  store.opfsFreeBytes = 15
+  await assert.rejects(store.preflight(dir, TID_NEWEST, 16), /配额不足/)
+  assert.equal(store.completedCount, 0)
+  assert.equal(store.writeChunk(0, 8, new Uint8Array(8)), "disk")
+  assert.deepEqual(await store.preflight(dir, TID_NEWEST, 15), { remaining: 7, free: 7 })
+  store.detach()
+})
+
+test("equation pages survive interruption and are isolated, bounded, expire and clear explicitly", async () => {
+  const dir = new FakeDirectoryHandle()
+  const limit = 1 << 20
+  assert.equal(await openEquationStore(dir, "../oops", limit), null)
+  const first = await openEquationStore(dir, TID_CAFE, limit)
+  assert.equal(await openEquationStore(dir, TID_CAFE, limit), null)
+  assert.equal(first.exchange(0, new Uint8Array(16), false), false)
+  assert.equal(first.exchange(limit - 1, Uint8Array.of(2, 3), true), false)
+  assert.ok(first.exchange(16384, Uint8Array.of(21, 42), true))
+  assert.ok(first.exchange(1, new Uint8Array(), true))
+  first.close()
+  await sweepOrphanPartials(dir)
+  const second = await openEquationStore(dir, TID_CAFE, 0)
+  const buf = new Uint8Array(2)
+  assert.ok(second.exchange(16384, buf, false))
+  assert.deepEqual(buf, Uint8Array.of(21, 42))
+  assert.ok(second.exchange(0, new Uint8Array(), true))
+  second.close()
+  assert.equal((await dir.getFileHandle(`af2-${TID_CAFE}.afq`)).bytes.length, 0)
+  const stale = await dir.getFileHandle(`af2-${TID_BEEF}.afq`, { create: true })
+  stale.bytes = buf
+  stale.lastModified = Date.now() - 8 * 86400000
+  await sweepOrphanPartials(dir)
+  assert.equal(dir.files.has(stale.name), false)
+  assert.equal(await OpfsJournal.loadMostRecent(dir), null)
 })

@@ -16,6 +16,10 @@ internal static class NativeZxingBridge
     internal static extern uint AbiVersion();
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_zxing_track")]
+    internal static extern int Track([In, Out] int[] state, nuint words, int operation, int count);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
         EntryPoint = "airferry_zxing_decode_multi_y")]
     internal static extern int DecodeMultiY(
         byte[] pixels,
@@ -32,4 +36,17 @@ internal static class NativeZxingBridge
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
         EntryPoint = "airferry_zxing_buffer_free")]
     internal static extern void BufferFree(IntPtr buffer);
+
+    // Optional DXGI Desktop Duplication capture (compiled into airferry_zxing.dll on Windows).
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_dxgi_create")]
+    internal static extern IntPtr DxgiCreate(int x, int y, int width, int height);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_dxgi_acquire_bgra")]
+    internal static extern int DxgiAcquireBgra(IntPtr handle, uint timeoutMs, IntPtr outBgra, nuint outLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_dxgi_destroy")]
+    internal static extern void DxgiDestroy(IntPtr handle);
 }

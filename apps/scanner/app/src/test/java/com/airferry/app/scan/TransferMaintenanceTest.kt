@@ -108,4 +108,51 @@ class TransferMaintenanceTest {
         }
         assertTrue(path.exists())
     }
+
+    @Test
+    fun startupTaskGivesUpAfterBoundedLeaseWait() {
+        val first = TransferMaintenance.acquire { false }!!
+        val executor = Executors.newSingleThreadExecutor()
+        val ran = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            val task = TransferMaintenance.startupTask(leaseWaitMs = 200) { ran.set(true) }
+            val future = executor.submit(task)
+            // The bounded wait must finish (and skip the action) even though
+            // the scanner lease never closes — a long-lived scan session must
+            // not starve startup maintenance forever.
+            future.get(5, TimeUnit.SECONDS)
+            assertFalse("action must not run while the lease is held", ran.get())
+            // The startup barrier must be released even after the skip, so a
+            // stale startupPending can never block later lease acquisition.
+            first.close()
+            val second = TransferMaintenance.acquire { false }
+            assertNotNull(second)
+            second!!.close()
+        } finally {
+            first.close()
+            executor.shutdownNow()
+        }
+        // With no lease held, a fresh startup task runs promptly.
+        val ranFresh = java.util.concurrent.atomic.AtomicBoolean(false)
+        TransferMaintenance.startupTask(leaseWaitMs = 2_000) { ranFresh.set(true) }.run()
+        assertTrue(ranFresh.get())
+    }
+
+    @Test
+    fun startupTaskRunsWhenLeaseReleasedWithinWait() {
+        val first = TransferMaintenance.acquire { false }!!
+        val executor = Executors.newSingleThreadExecutor()
+        val ran = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            val task = TransferMaintenance.startupTask(leaseWaitMs = 10_000) { ran.set(true) }
+            val future = executor.submit(task)
+            Thread.sleep(150) // let the task reach lock.wait()
+            first.close()     // notifyAll wakes it; the action must now run
+            future.get(5, TimeUnit.SECONDS)
+            assertTrue(ran.get())
+        } finally {
+            first.close()
+            executor.shutdownNow()
+        }
+    }
 }

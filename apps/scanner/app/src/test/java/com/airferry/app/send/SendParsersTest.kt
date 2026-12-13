@@ -31,6 +31,21 @@ class SendParsersTest {
         ChunkPlan.parse("{\"chunks\":[[0,0]]}")
     }
 
+    @Test
+    fun chunkPlanRejectsItemIndexOutOfBoundsWhenBoundIsGiven() {
+        // Two items: index 2 is out of range for the host's parallel arrays.
+        try {
+            ChunkPlan.parse("{\"chunks\":[[2,0,5]]}", itemCount = 2)
+            throw AssertionError("out-of-range item index must be rejected")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message.orEmpty().contains("bad segment"))
+        }
+        // Backwards compatible: without the bound the same plan still parses.
+        assertEquals(1, ChunkPlan.parse("{\"chunks\":[[2,0,5]]}").chunkCount)
+        // In-range indices pass with the bound.
+        assertEquals(1, ChunkPlan.parse("{\"chunks\":[[1,0,5]]}", itemCount = 2).chunkCount)
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun chunkPlanRejectsEmptyPlan() {
         ChunkPlan.parse("{\"chunks\":[]}")
@@ -156,5 +171,16 @@ class SendParsersTest {
     @Test(expected = IllegalArgumentException::class)
     fun sendBudgetRejectsAnAllEmptySelection() {
         validateSendItems(listOf(SendItem(SendItem.KIND_FILE, "empty.bin", 0)))
+    }
+
+    @Test
+    fun acceptsBothAfGridSizeClasses() {
+        assertEquals(listOf(95, 117, 125, 135),
+            parseQrBatch(packedBatch(95, 117, 125, 135)).tiles.map { it.side })
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsOddBelowAfGridMinimum() {
+        parseQrBatch(packedBatch(31))
     }
 }

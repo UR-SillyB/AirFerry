@@ -3,7 +3,7 @@
  *
  * Single backend: FAST — the self-compiled ZXing-C++ → WASM module
  * (`fastzxing/airferry_zxing.js`, built by scripts/build-fastzxing.sh with
- * Emscripten 3.1.64, -O3 + SIMD). It reads a raw Y (luminance) plane — no
+ * Emscripten, -O3 scalar / no -msimd128). It reads a raw Y (luminance) plane — no
  * RGBA conversion, ~4× less data across the postMessage boundary. The former
  * `zxing-wasm` compat fallback was removed (FAST-only policy): the build now
  * FAILS when the fast artifacts are missing instead of silently shipping a
@@ -26,7 +26,7 @@
  *
  * ## Protocol
  * - main → `{type:"init"}`: load the FAST module
- * - main → `{type:"decode", width, height, yPlane, format:"Y", jobId}`
+ * - main → `{type:"decode", width, height, frame | yPlane, jobId}`
  * - worker → `{type:"ready"}` / `{type:"decoded", payloads, jobId}` /
  *   `{type:"error", message}`
  *
@@ -38,7 +38,25 @@
 // @ts-expect-error generated emscripten ES6 module has no static d.ts
 import loadAirferryZxing from "@/fastzxing/airferry_zxing.js"
 import zxingWasmUrl from "@/fastzxing/airferry_zxing.wasm?url"
-import { shrinkStreakAfterTrackedResult } from "@/lib/qr-tracking-policy"
+import { TileTracker, MAX_TRACKED_CODES } from "@/lib/qr-tracking-policy"
+import { base64ToBuffer } from "@/wasm/base64"
+
+/**
+ * Single-file (standalone) build constants. scripts/build-receiver-standalone.cjs
+ * prepends `__ZXING_FAST_WASM__` (FAST ZXing wasm as base64) to this worker's
+ * classic IIFE bundle; the Emscripten glue (`loadAirferryZxing`) is already
+ * statically bundled into the worker chunk. Under `file://` neither the
+ * relative `?url` asset nor a sibling fetch can resolve, so the wasm bytes are
+ * supplied directly via `wasmBinary` + a Blob URL `locateFile`.
+ */
+const standaloneGlobals = globalThis as {
+  __AIRFERRY_STANDALONE__?: boolean
+  __ZXING_FAST_WASM__?: string
+}
+
+/** Keep the standalone FAST wasm's Blob URL alive: the glue may consult
+ * locateFile() lazily (findWasmBinary) even when wasmBinary is set. */
+let standaloneFastWasmUrl: string | null = null
 
 interface FastZxingModule {
   _airferry_wasm_decode_multi_y(
@@ -63,11 +81,19 @@ interface FastZxingModule {
   ): number
   _airferry_wasm_free(p: number): void
   _airferry_wasm_abi_version(): number
+  _airferry_wasm_track(ptr: number, words: number, op: number, count: number): number
   _malloc(n: number): number
   _free(p: number): void
   HEAPU8: Uint8Array
   HEAPU32: Uint32Array
   HEAP32: Int32Array
+}
+
+interface FastZxingFactory {
+  (overrides?: {
+    wasmBinary?: Uint8Array
+    locateFile?: (path: string, prefix?: string) => string
+  }): Promise<unknown>
 }
 
 let fastMod: FastZxingModule | null = null
@@ -80,19 +106,13 @@ let srcPtr = 0
 let srcCap = 0
 /** `size_t out_len` write-back word. */
 let lenPtr = 0
-/** Packed s32×4×4 hint array for the tracked-region decode. */
-let hintsPtr = 0
-const MAX_TRACKED_CODES = 4
+let tracker: TileTracker
 
 function ensureScratch(planeLen: number): boolean {
   if (!fastMod) return false
   if (lenPtr === 0) {
     lenPtr = fastMod._malloc(8)
     if (lenPtr === 0) return false
-  }
-  if (hintsPtr === 0) {
-    hintsPtr = fastMod._malloc(MAX_TRACKED_CODES * 16)
-    if (hintsPtr === 0) return false
   }
   if (planeLen > srcCap) {
     if (srcPtr !== 0) fastMod._free(srcPtr)
@@ -109,15 +129,49 @@ function ensureScratch(planeLen: number): boolean {
 /** Load the self-compiled ZXing-C++ WASM (the only backend). */
 async function loadFastBackend(): Promise<void> {
   if (fastMod) return
-  const initFn = (loadAirferryZxing as unknown as { default?: (opts?: unknown) => Promise<unknown> })
-    .default || (loadAirferryZxing as unknown as (opts?: unknown) => Promise<unknown>)
-  const inst = await initFn({
-    locateFile: (path: string) => (path.endsWith(".wasm") ? zxingWasmUrl : path),
-  })
-  const m = inst as FastZxingModule | null | undefined
-  if (!m || m._airferry_wasm_abi_version() !== 1) {
-    throw new Error("FAST ZXing ABI 版本不匹配（期望 1）")
+  const inlinedWasmB64 = standaloneGlobals.__ZXING_FAST_WASM__
+
+  const initFn: FastZxingFactory =
+    (loadAirferryZxing as unknown as { default?: FastZxingFactory }).default ||
+    (loadAirferryZxing as unknown as FastZxingFactory)
+  let overrides:
+    | {
+        wasmBinary?: Uint8Array
+        locateFile?: (path: string, prefix?: string) => string
+      }
+    | undefined
+
+  if (inlinedWasmB64) {
+    // Standalone (file://): use the statically bundled Emscripten factory
+    // directly (classic IIFE Blob worker — zero dynamic import() / sibling
+    // fetches) and hand it the inlined wasm bytes; locateFile resolves EVERY
+    // wasm request (the glue's findWasmBinary runs even when wasmBinary is
+    // set) to a wasm Blob URL.
+    const wasm = base64ToBuffer(inlinedWasmB64)
+    if (!wasm) throw new Error("standalone FAST ZXing wasm payload is empty")
+    const wasmBytes = new Uint8Array(wasm)
+    standaloneFastWasmUrl ??= URL.createObjectURL(
+      new Blob([wasmBytes], { type: "application/wasm" })
+    )
+    const wasmUrl = standaloneFastWasmUrl
+    overrides = {
+      wasmBinary: wasmBytes,
+      locateFile: () => wasmUrl,
+    }
+  } else {
+    // Bundled (http/extension) build: the `?url` import emits the wasm as a
+    // sibling asset; route every .wasm request there.
+    overrides = {
+      locateFile: (path: string) => (path.endsWith(".wasm") ? zxingWasmUrl : path),
+    }
   }
+
+  const inst = await initFn(overrides)
+  const m = inst as FastZxingModule | null | undefined
+  if (!m || m._airferry_wasm_abi_version() !== 2) {
+    throw new Error("FAST ZXing ABI 版本不匹配（期望 2）")
+  }
+  tracker = new TileTracker(m)
   fastMod = m
 }
 
@@ -125,28 +179,18 @@ async function loadFastBackend(): Promise<void> {
 // Tracked-region state (per worker; screen codes barely move between frames,
 // so each worker's own lock stays valid across the frames routed to it)
 // ---------------------------------------------------------------------------
-/** Packed 4×N bboxes {minX,minY,maxX,maxY} of the tracked codes. */
-let trackedBboxes: Int32Array | null = null
-/** Maximum slot count discovered by full-frame scans; grows, never shrinks. */
-let lockedCount = 0
-/** Consecutive tracked-region misses → periodic full-frame re-lock. */
-let multiMiss = 0
-const MULTI_FULL_DECODE_EVERY = 3
-/** Successful region decodes must not suppress discovery forever when the
- * first full scan saw only a subset of the on-screen codes. */
-const MULTI_PERIODIC_FULL_EVERY = 30
-let multiFrames = 0
-/** Consecutive PARTIAL hits (some tracked slots decoded, others missed) →
- * full-frame re-lock. Without this, a code that moved out of its tracking
- * window while the others keep decoding starves until the 30-frame periodic
- * scan — its symbol throughput collapses ~30×. The shrink logic retires
- * slots that stay gone, so the extra scans stop once the lock matches
- * reality. */
-let partialMiss = 0
-const PARTIAL_FULL_DECODE_EVERY = 5
+/** 16-pt per-ROI Y-plane pixel-diff dedup: skip unchanged duplicate frames
+ * (e.g. camera 60fps capturing a 30fps screen or paused remote desktop). */
+const ROI_SAMPLE_GRID = 4
+const ROI_DIFF_THRESHOLD = 2
+const MAX_UNCHANGED_SKIPS = 8
+let prevRoiSamples: Uint8Array | null = null
+let prevRoiW = 0
+let prevRoiH = 0
+let prevRoiCount = 0
+let unchangedSkips = 0
+let lastReportedHintsKey = ""
 const TRACK_MARGIN = 0.35
-const TRACK_SHRINK_AFTER_FULL_SCANS = 3
-let lowerFullCountStreak = 0
 
 interface DecodedCode {
   payload: Uint8Array
@@ -162,7 +206,7 @@ function parsePacked(packed: Uint8Array): DecodedCode[] {
   if (packed.length < 4) return out
   const count =
     (packed[0] | (packed[1] << 8) | (packed[2] << 16) | (packed[3] << 24)) >>> 0
-  // The native contract emits at most four records. Reject an impossible
+  // The native contract emits at most sixteen records. Reject an impossible
   // count up front so a corrupted result cannot turn this into a very long
   // parser loop (or rely on signed u32 coercion to skip validation).
   if (count > MAX_TRACKED_CODES) return out
@@ -182,16 +226,23 @@ function parsePacked(packed: Uint8Array): DecodedCode[] {
     // Subtraction avoids an overflowing/addition-wrapping style check if this
     // parser is ever ported to a fixed-width JS host or the ABI changes.
     if (len > packed.length - off - 16) break
-    // AF2 wire frame minimum size is 30 B (Header 26 B + Frame CRC 4 B)
-    if (
-      len >= 30 &&
+    // AF2 wire frame: types 1..=5 and 7 have 30 B overhead (len >= 30);
+    // type 6 (COMPACT_SYMBOL) has 20 B overhead (len >= 20).
+    // Also pass AF1 legacy frames ("ET\x01", len >= 64) so receiver can surface
+    // the "upgrade v1 sender" diagnostic instead of stalling silently.
+    const ftype = len >= 20 ? packed[off + 3] : 0
+    const validAf2 =
+      len >= 20 &&
       packed[off] === 0x41 &&
       packed[off + 1] === 0x46 &&
       packed[off + 2] === 2 &&
-      packed[off + 3] >= 1 &&
-      packed[off + 3] <= 3 &&
-      out.length < MAX_TRACKED_CODES
-    ) {
+      ((ftype === 6 && len >= 20) || (((ftype >= 1 && ftype <= 5) || ftype === 7) && len >= 30))
+    const validAf1Legacy =
+      len >= 64 &&
+      packed[off] === 0x45 &&
+      packed[off + 1] === 0x54 &&
+      packed[off + 2] === 1
+    if ((validAf2 || validAf1Legacy) && out.length < MAX_TRACKED_CODES) {
       const bbox = new Int32Array(4)
       for (let k = 0; k < 4; k++) {
         const o = off + len + k * 4
@@ -222,152 +273,158 @@ function takePacked(outPtr: number): DecodedCode[] {
   }
 }
 
-function seedTrackedSlots(results: DecodedCode[]): void {
-  if (results.length === 0) return
-  const packed = new Int32Array(results.length * 4)
-  for (let i = 0; i < results.length; i++) results[i].bbox.forEach((v, k) => (packed[i * 4 + k] = v))
-  trackedBboxes = packed
-  lockedCount = results.length
-  lowerFullCountStreak = 0
-}
-
-/** A full scan may itself be partial. Grow the lock when it discovers more
- * codes, but never shrink a previously-known slot set on a transient miss. */
-function mergeFullTrackedSlots(results: DecodedCode[]): void {
-  if (trackedBboxes === null || lockedCount === 0 || results.length > lockedCount) {
-    seedTrackedSlots(results)
-  } else {
-    if (results.length < lockedCount) {
-      lowerFullCountStreak++
-      if (lowerFullCountStreak >= TRACK_SHRINK_AFTER_FULL_SCANS) {
-        seedTrackedSlots(results)
-        return
-      }
-    } else {
-      lowerFullCountStreak = 0
-    }
-    updateTrackedSlots(results)
-  }
-}
-
-/** Nearest-center slot update; unmatched slots keep their last bbox (a
- *  transient miss must not drop a code from the tracking list). */
-function updateTrackedSlots(results: DecodedCode[]): void {
-  const old = trackedBboxes
-  if (!old || lockedCount === 0) return seedTrackedSlots(results)
-  // A complete ROI hit proves all tracked codes are still present. Do not let
-  // partial periodic full scans, separated by complete ROI hits, age a healthy
-  // four-code lock down to fewer lanes.
-  lowerFullCountStreak = shrinkStreakAfterTrackedResult(
-    lowerFullCountStreak,
-    results.length,
-    lockedCount
-  )
-  const updated = old.slice()
-  const claimed = new Array<boolean>(lockedCount).fill(false)
-  for (const r of results) {
-    const cx = (r.bbox[0] + r.bbox[2]) / 2
-    const cy = (r.bbox[1] + r.bbox[3]) / 2
-    let bestSlot = -1
-    let bestDist = Number.MAX_SAFE_INTEGER
-    for (let i = 0; i < lockedCount; i++) {
-      if (claimed[i]) continue
-      const dx = cx - (old[i * 4] + old[i * 4 + 2]) / 2
-      const dy = cy - (old[i * 4 + 1] + old[i * 4 + 3]) / 2
-      const d = dx * dx + dy * dy
-      if (d < bestDist) {
-        bestDist = d
-        bestSlot = i
-      }
-    }
-    if (bestSlot >= 0) {
-      claimed[bestSlot] = true
-      for (let k = 0; k < 4; k++) updated[bestSlot * 4 + k] = r.bbox[k]
-    }
-  }
-  trackedBboxes = updated
-}
-
-/** Decode all QR codes in a Y (luminance) plane, tracked-regions first. */
-function decodeFastY(
-  yPlane: Uint8Array,
+function sampleAndCheckUnchanged(
+  heap: Uint8Array,
+  ptr: number,
   w: number,
   h: number,
-  rowStride: number
-): Uint8Array[] {
-  if (!fastMod || !ensureScratch(yPlane.length)) return []
-  // Wrap the decode calls in try/finally only for the input copy state: the
-  // scratch buffers are persistent, so a trap leaves them allocated and
-  // reusable — nothing to release.
-  fastMod.HEAPU8.set(yPlane, srcPtr)
+  rowStride: number,
+  tracked: Int32Array,
+  count: number
+): boolean {
+  const totalSamples = count * ROI_SAMPLE_GRID * ROI_SAMPLE_GRID
+  const cur = new Uint8Array(totalSamples)
+  let outIdx = 0
+  for (let i = 0; i < count; i++) {
+    const x0 = Math.max(0, Math.min(w - 1, tracked[i * 4]))
+    const y0 = Math.max(0, Math.min(h - 1, tracked[i * 4 + 1]))
+    const x1 = Math.max(x0 + 1, Math.min(w, tracked[i * 4 + 2]))
+    const y1 = Math.max(y0 + 1, Math.min(h, tracked[i * 4 + 3]))
+    const rw = x1 - x0
+    const rh = y1 - y0
+    for (let gy = 0; gy < ROI_SAMPLE_GRID; gy++) {
+      const sy = y0 + Math.floor((rh * (2 * gy + 1)) / (2 * ROI_SAMPLE_GRID))
+      const rowOff = ptr + sy * rowStride
+      for (let gx = 0; gx < ROI_SAMPLE_GRID; gx++) {
+        const sx = x0 + Math.floor((rw * (2 * gx + 1)) / (2 * ROI_SAMPLE_GRID))
+        cur[outIdx++] = heap[rowOff + sx]
+      }
+    }
+  }
+  const sameGeometry =
+    prevRoiSamples !== null &&
+    prevRoiSamples.length === totalSamples &&
+    prevRoiW === w &&
+    prevRoiH === h &&
+    prevRoiCount === count
+  let unchanged = false
+  if (sameGeometry && prevRoiSamples && unchangedSkips < MAX_UNCHANGED_SKIPS) {
+    let diffSum = 0
+    for (let k = 0; k < totalSamples; k++) {
+      diffSum += Math.abs(cur[k] - prevRoiSamples[k])
+    }
+    if (diffSum < totalSamples * ROI_DIFF_THRESHOLD) {
+      // Keep the baseline reference intact when skipping so gradual drift
+      // across consecutive frames cannot bypass the threshold.
+      unchangedSkips++
+      return true
+    } else {
+      unchangedSkips = 0
+    }
+  } else {
+    unchangedSkips = 0
+  }
+  prevRoiSamples = cur
+  prevRoiW = w
+  prevRoiH = h
+  prevRoiCount = count
+  return unchanged
+}
+
+function applySharedHints(hints: number[] | undefined, force = false): void {
+  if (!Array.isArray(hints) || hints.length < 4 || hints.length % 4 !== 0) return
+  const count = Math.min(MAX_TRACKED_CODES, hints.length / 4)
+  if (force || tracker.count < count) {
+    tracker.rebase(hints)
+    prevRoiSamples = null
+    unchangedSkips = 0
+  }
+}
+
+function currentTrackedSnapshot(): number[] | undefined {
+  if (tracker.count <= 0) return undefined
+  const slice = tracker.boxes
+  const key = slice.join(",")
+  if (key === lastReportedHintsKey) return undefined
+  lastReportedHintsKey = key
+  return Array.from(slice)
+}
+
+/** Decode directly from the worker-owned FAST allocation. */
+function decodeScratch(
+  ptr: number, length: number, w: number, h: number, rowStride: number, isCropped = false
+): { payloads: Uint8Array[]; needFullFrame?: boolean; fullScan?: boolean } {
+  if (!fastMod) return { payloads: [] }
   fastMod.HEAPU32[lenPtr >> 2] = 0
   fastMod.HEAPU32[(lenPtr >> 2) + 1] = 0
 
-  const tracked = trackedBboxes
-  multiFrames++
-  const dueFullLock =
-    tracked === null ||
-    lockedCount === 0 ||
-    multiFrames % MULTI_PERIODIC_FULL_EVERY === 0 ||
-    (multiMiss > 0 && multiMiss % MULTI_FULL_DECODE_EVERY === 0) ||
-    (partialMiss > 0 && partialMiss % PARTIAL_FULL_DECODE_EVERY === 0)
+  const tracked = tracker.boxes
+  const lockedCount = tracker.count
+  const dueFullLock = tracker.fullScan()
   const decodeRegions = fastMod._airferry_wasm_decode_regions_y
 
-  if (!dueFullLock && tracked && lockedCount > 0 && decodeRegions) {
+  if ((!dueFullLock || isCropped) && tracked && lockedCount > 0 && decodeRegions) {
     const n = Math.min(lockedCount, MAX_TRACKED_CODES)
-    fastMod.HEAP32.set(tracked.subarray(0, n * 4), hintsPtr >> 2)
+    if (
+      !dueFullLock &&
+      tracker.healthy >= 2 &&
+      sampleAndCheckUnchanged(fastMod.HEAPU8, ptr, w, h, rowStride, tracked, n)
+    ) {
+      return { payloads: [] }
+    }
     const outPtr = decodeRegions(
-      srcPtr,
-      yPlane.length,
+      ptr,
+      length,
       w,
       h,
       rowStride,
-      hintsPtr,
+      tracker.hintsPtr,
       n,
       TRACK_MARGIN,
       lenPtr
     )
     const results = takePacked(outPtr)
+    tracker.observe(results, false)
     if (results.length > 0) {
-      updateTrackedSlots(results)
-      if (results.length < n) {
-        partialMiss++
-      } else {
-        partialMiss = 0
-      }
-      multiMiss = 0
-      return results.map((r) => r.payload)
+      // If a full scan was due while this frame was ROI-cropped, request an
+      // uncropped full frame on the next tick instead of scanning stale outside pixels.
+      return { payloads: results.map((r) => r.payload), needFullFrame: isCropped && dueFullLock }
     }
-    multiMiss++
-    // All-region miss → full-frame re-lock THIS frame (below).
+    if (isCropped) {
+      // Never run full-frame decode on a cropped buffer whose outside pixels are
+      // zeroed or stale from a recycled frame; ask host for an uncropped frame.
+      return { payloads: [], needFullFrame: true }
+    }
+    // All-region miss on a full frame → full-frame re-lock THIS frame (below).
   }
 
+  if (isCropped) {
+    return { payloads: [], needFullFrame: true }
+  }
+
+  prevRoiSamples = null
+  unchangedSkips = 0
   const outPtr = fastMod._airferry_wasm_decode_multi_y(
-    srcPtr,
-    yPlane.length,
+    ptr,
+    length,
     w,
     h,
     rowStride,
     lenPtr
   )
   const results = takePacked(outPtr)
-  if (results.length > 0) {
-    mergeFullTrackedSlots(results)
-    multiMiss = 0
-  } else {
-    multiMiss++
-  }
-  partialMiss = 0
-  return results.map((r) => r.payload)
+  tracker.observe(results, true)
+  return { payloads: results.map((r) => r.payload), fullScan: true }
 }
 
 function resetTracker(): void {
-  trackedBboxes = null
-  lockedCount = 0
-  multiMiss = 0
-  multiFrames = 0
-  partialMiss = 0
-  lowerFullCountStreak = 0
+  tracker?.reset()
+  prevRoiSamples = null
+  prevRoiW = 0
+  prevRoiH = 0
+  prevRoiCount = 0
+  unchangedSkips = 0
+  lastReportedHintsKey = ""
 }
 
 function post(msg: unknown): void {
@@ -395,18 +452,78 @@ self.addEventListener("message", async (e: MessageEvent) => {
       height: number
       yPlane?: Uint8Array
       jobId: number
+      /** Real per-row byte stride (VideoFrame.copyTo fast path); 0/absent
+       * means a tightly-packed plane (rowStride == width). */
+      rowStride?: number
     }
     // Always answer: the main thread marks this pool slot busy on dispatch,
     // and a silent return would leave it busy forever (pool shrinks to 0
     // with no error surfaced).
-    if (!fastMod || !yPlane) {
+    if (data.frame) {
+      const frame = data.frame as VideoFrame
+      let plane: PlaneLayout
+      try {
+        const rect = frame.visibleRect
+        if (!fastMod || !rect || rect.width !== width || rect.height !== height ||
+            (frame.format !== "I420" && frame.format !== "NV12" && frame.format !== "I420A")) {
+          throw new Error("unsupported Y plane")
+        }
+        const options = { rect }
+        const size = frame.allocationSize(options)
+        if (!size || !ensureScratch(size)) throw new Error("no input buffer")
+        // No other frame can use this worker before its reply. No FAST calls
+        // run while copyTo holds the heap view, so memory cannot grow here.
+        const target = fastMod.HEAPU8.subarray(srcPtr, srcPtr + size)
+        const layout = await frame.copyTo(target, options)
+        plane = layout[0]
+        if (!plane || !Number.isSafeInteger(plane.offset) || plane.offset < 0 ||
+            !Number.isSafeInteger(plane.stride) || plane.stride < width ||
+            plane.offset + plane.stride * (height - 1) + width > target.byteLength) {
+          throw new Error("invalid Y layout")
+        }
+      } catch {
+        post({ type: "decoded", payloads: [], jobId, copyFailed: true })
+        return
+      } finally {
+        frame.close()
+      }
+      try {
+        applySharedHints(data.sharedHints, data.sharedHintsForce === true)
+        const bytes = plane.stride * (height - 1) + width
+        const { payloads, needFullFrame, fullScan } = decodeScratch(
+          srcPtr + plane.offset, bytes, width, height, plane.stride, false
+        )
+        const tracked = currentTrackedSnapshot()
+        self.postMessage({ type: "decoded", payloads, jobId, direct: true, tracked, needFullFrame, fullScan, isCropped: false },
+          payloads.map(p => p.buffer as ArrayBuffer))
+      } catch (err) {
+        post({ type: "error", message: `解码失败: ${String(err)}`, jobId })
+      }
+      return
+    }
+    if (!fastMod || !yPlane || !ensureScratch(yPlane.length)) {
       post({ type: "decoded", payloads: [], jobId })
       return
     }
+    const rowStride =
+      typeof data.rowStride === "number" && data.rowStride >= width
+        ? data.rowStride
+        : width
     try {
+      applySharedHints(data.sharedHints, data.sharedHintsForce === true)
       // Feed the raw Y (luminance) plane — no RGBA conversion.
-      const payloads = decodeFastY(yPlane, width, height, width)
-      post({ type: "decoded", payloads, jobId })
+      fastMod.HEAPU8.set(yPlane, srcPtr)
+      const { payloads, needFullFrame, fullScan } = decodeScratch(
+        srcPtr, yPlane.length, width, height, rowStride, data.isCropped === true
+      )
+      const tracked = currentTrackedSnapshot()
+      // WASM has already consumed the Y plane and parsePacked owns one
+      // sliced buffer per code. Return the plane to the same capture slot.
+      const recycled = yPlane.buffer as ArrayBuffer
+      self.postMessage(
+        { type: "decoded", payloads, jobId, recycled, tracked, needFullFrame, fullScan, isCropped: data.isCropped === true },
+        [recycled, ...payloads.map(p => p.buffer as ArrayBuffer)]
+      )
     } catch (err) {
       post({
         type: "error",

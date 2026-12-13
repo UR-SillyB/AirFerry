@@ -1,44 +1,17 @@
 //! QR matrix rendering.
 //!
-//! Encodes frame bytes into the *smallest* Error-Correction-L QR version that
-//! holds the frame, and exposes the resulting module matrix as a flat
-//! `Vec<bool>` (`true` == dark module) plus the side length. The display layer
-//! (Canvas on the browser, native draw on Android) maps this matrix to pixels.
+//! Encodes frame bytes into an Error-Correction-L QR matrix. The display
+//! layer maps its row-major modules to pixels.
 //!
-//! ## QR backend
-//!
-//! Encoding is done by the [`fast_qr`] crate, an optimized QR generator that is
-//! ~7-9× faster than the scalar `qrcode` crate on the per-frame Reed-Solomon
-//! path — the dominant cost (~98%) of each render tick in the sender's rAF loop.
-//! `fast_qr` compiles cleanly to `wasm32-unknown-unknown`, so the speedup
-//! reaches the browser sender where it matters most on low-end hardware.
-//!
-//! ## Fixed-mask fast path (~10× additional speedup)
-//!
-//! fast_qr's default encoder evaluates all 8 data masks per QR code (cloning
-//! the full module matrix 8 times + scoring each). For AirFerry, the frame size
-//! is constant per session, so we fix one mask (Checkerboard / mask 0) and skip
-//! the search entirely. The vendored fast_qr's `place_on_matrix` short-circuits
-//! when a mask is specified (see `vendor/fast_qr/src/placement.rs`). Any valid
-//! mask is decodable by ZXing — the receiver reads the mask ID from format info
-//! and inverts it — so the optimal-mask search is unnecessary here.
-//!
-//! ## Why the minimal version (not a fixed Version 40)
-//!
-//! A Version-40 code is 177×177 modules — the densest QR there is. Forcing it
-//! for a frame that only needs ~V23 wastes module budget and makes the code
-//! hard for a phone camera to resolve, which manifests as the receiver never
-//! accepting data symbols (stuck at "恢复中 0%"). We therefore pick the
-//! smallest version whose *byte-mode* L capacity fits the frame, then encode the
-//! payload explicitly in QR byte mode. Because the frame size is constant within
-//! a session, every frame renders at the same fixed version, keeping the
-//! on-screen QR size stable for the scanning camera. A 1088-byte frame drops
-//! from V40 (177²) to V23 (109²); the smaller 576-byte default frame lands on
-//! V16 (81²), far easier to scan.
+//! The QR version is based on byte capacity so constant-length frames have a
+//! stable on-screen size. The payload uses [`fast_qr`]'s automatic encoding
+//! mode, and a fixed checkerboard mask allows reusing the matrix template and
+//! placement across frames of the same version.
 
+use crate::qr_plan::QrPlan;
 use crate::{Error, Result};
 use fast_qr::{datamasking::Mask, qr::QRBuilder, Version, ECL};
-use std::vec::Vec;
+use std::ops::BitXorAssign;
 
 /// Maximum payload (bytes) a Version-40 / L QR can carry in binary mode.
 pub const QR_MAX_BYTES: usize = 2953;
@@ -52,9 +25,9 @@ const QR_BYTE_CAPACITY_L: [usize; 40] = [
 ];
 
 /// `fast_qr::Version` is a C-like enum (`V01=0`..`V40=39`) whose `from_n(n)`
-/// constructor is `pub(crate)`, so we keep our own lookup table to convert a
+/// constructor is unavailable in release builds, so we keep a lookup table to convert a
 /// 1-based version number (1..=40) into the enum without `unsafe` transmute.
-const VERSIONS: [Version; 40] = [
+pub(super) const VERSIONS: [Version; 40] = [
     Version::V01,
     Version::V02,
     Version::V03,
@@ -101,7 +74,7 @@ const VERSIONS: [Version; 40] = [
 /// is chosen for its even distribution. The vendored fast_qr skips the 8-mask
 /// search loop when a mask is specified via `QRBuilder.mask()` — any valid mask
 /// is decodable by ZXing (it reads the mask ID from format info and inverts).
-const FIXED_MASK: Mask = Mask::Checkerboard;
+pub(super) const FIXED_MASK: Mask = Mask::Checkerboard;
 
 /// Smallest QR version (1..=40) whose byte-mode EC-L capacity holds `len`
 /// bytes, or `None` if `len` exceeds Version 40's capacity ([`QR_MAX_BYTES`]).
@@ -128,44 +101,81 @@ impl QrMatrix {
     }
 }
 
-/// Encode `data` into the smallest EC-L QR version that holds it.
-///
-/// Starts at the version suggested by the byte-mode capacity table
-/// ([`min_version_for`]) and, if `fast_qr` rejects that exact version (a rare
-/// capacity-edge case where the fixed-width frame header consumes the last few
-/// bytes of headroom), walks upward version by version up to Version 40. Walking
-/// up guarantees every in-range frame renders, so the high-speed tier never
-/// stutters.
-///
-/// `data` must be ≤ [`QR_MAX_BYTES`]; the caller (frame layer) guarantees this
-/// since frames are fixed-size and well under a Version-40 payload.
+/// Encode `data` as an EC-L QR matrix sized using [`min_version_for`].
+/// `data` must be at most [`QR_MAX_BYTES`] bytes.
 pub fn encode(data: &[u8]) -> Result<QrMatrix> {
-    let start = min_version_for(data.len()).ok_or(Error::BufferTooShort {
+    let mut modules = Vec::new();
+    let size = render(data, |size| {
+        modules.resize(size * size, false);
+        Ok(&mut modules)
+    })?;
+    Ok(QrMatrix { modules, size })
+}
+
+/// Encode `data` and write the resulting `size × size` modules (`0`/`1` bytes)
+/// directly into `out[..size * size]`, returning `size`. Avoids allocating an
+/// intermediate `Vec<bool>` and extra matrix pass on the per-frame render path.
+pub fn encode_into(data: &[u8], out: &mut [u8]) -> Result<usize> {
+    render(data, |size| {
+        let have = out.len();
+        out.get_mut(..size * size).ok_or(Error::BufferTooShort {
+            need: size * size,
+            have,
+        })
+    })
+}
+
+/// Encode `data` and append `[size: u32 LE][size*size bytes of 0/1 modules]`
+/// directly onto `out`, returning `size`. Used by packed multi-QR batch APIs.
+pub fn encode_append_packed(data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+    render(data, |size| {
+        let start = out.len();
+        out.resize(start + 4 + size * size, 0);
+        out[start..start + 4].copy_from_slice(&(size as u32).to_le_bytes());
+        Ok(&mut out[start + 4..])
+    })
+}
+
+// Select the QR version before accessing the destination, so a failed render
+// leaves the output untouched and native/WASM callers can render in place.
+fn render<'a, T: From<bool> + BitXorAssign + 'a>(
+    data: &[u8],
+    output: impl FnOnce(usize) -> Result<&'a mut [T]>,
+) -> Result<usize> {
+    let start_version = min_version_for(data.len()).ok_or(Error::BufferTooShort {
         need: QR_MAX_BYTES,
         have: data.len(),
     })?;
-    // Walk from the table-suggested version up to 40 inclusive, returning the
-    // first version that `fast_qr` accepts.
-    for v in start..=40 {
-        let version = VERSIONS[(v - 1) as usize];
-        // Fixed mask: skips the 8-mask evaluation loop in the vendored fast_qr
-        // (placement.rs short-circuits when .mask() is set). ~10× speedup.
-        let code = match QRBuilder::new(data)
+    let start = usize::from(start_version - 1);
+    let mode = fast_qr::encode::best_encoding(data);
+    if let Some(required) = Version::get(mode, ECL::L, data.len()) {
+        let version = VERSIONS[start.max(required as usize)];
+        if let Some(plan) = QrPlan::get(version) {
+            let size = version.size();
+            plan.render(data, mode, output(size)?);
+            return Ok(size);
+        }
+    }
+
+    let code = build_qr(data, start)?;
+    let size = code.size;
+    for (dst, module) in output(size)?.iter_mut().zip(&code.data[..size * size]) {
+        *dst = T::from(module.value());
+    }
+    Ok(size)
+}
+
+#[cold]
+fn build_qr(data: &[u8], start: usize) -> Result<fast_qr::QRCode> {
+    for &version in &VERSIONS[start..] {
+        if let Ok(code) = QRBuilder::new(data)
             .ecl(ECL::L)
             .version(version)
             .mask(FIXED_MASK)
             .build()
         {
-            Ok(code) => code,
-            // Capacity edge: this version can't hold the payload; try the next.
-            Err(_) => continue,
-        };
-        let size = code.size;
-        // `fast_qr::QRCode.data` is a fixed `[Module; 177*177]` array; only the
-        // leading `size*size` entries are meaningful. `Module::value()` is
-        // `true` for a dark module — exactly the convention `QrMatrix` uses.
-        let modules = code.data[..size * size].iter().map(|m| m.value()).collect();
-        return Ok(QrMatrix { modules, size });
+            return Ok(code);
+        }
     }
     Err(Error::BufferTooShort {
         need: QR_MAX_BYTES,
@@ -214,12 +224,13 @@ mod tests {
         // Every symbol size the sender exposes as a speed preset must render at
         // the expected minimal QR version/side. (AF2 wire frame adds 30 B overhead).
         // (symbol_size, expected_side)  — side = 21 + 4*(v-1)
-        let cases: [(usize, usize); 5] = [
+        let cases = [
             (512, 81),   // V16
             (896, 101),  // V21 (926 B total, slimmed from v1's 960 B)
             (1008, 109), // V23
             (1024, 109), // V23
             (1400, 125), // V27
+            (1432, 125), // V27
         ];
         for &(sym_size, expected_side) in &cases {
             let bytes = vec![0x42u8; sym_size + 30]; // AF2 wire frame total bytes
@@ -258,5 +269,104 @@ mod tests {
         let a = encode(&data).unwrap();
         let b = encode(&data).unwrap();
         assert_eq!(a.modules, b.modules);
+    }
+
+    #[test]
+    fn cached_render_matches_fast_qr_across_versions_and_modes() {
+        for (index, &version) in VERSIONS.iter().enumerate() {
+            assert!(
+                QrPlan::get(version).is_some(),
+                "missing V{} plan",
+                index + 1
+            );
+            let min = if index == 0 {
+                0
+            } else {
+                QR_BYTE_CAPACITY_L[index - 1] + 1
+            };
+            let max = QR_BYTE_CAPACITY_L[index];
+            for len in [min, max] {
+                let mut data = frame_bytes(len);
+                assert_render_matches_fast_qr(&data, version);
+
+                // Exercise the numeric and alphanumeric modes with multiple
+                // characters so residual groups and padding affect the matrix.
+                for (i, byte) in data.iter_mut().enumerate() {
+                    *byte = b'0' + (i % 10) as u8;
+                }
+                assert_render_matches_fast_qr(&data, version);
+                for (i, byte) in data.iter_mut().enumerate() {
+                    *byte = b"AZ-9: /+.$%*"[i % 12];
+                }
+                assert_render_matches_fast_qr(&data, version);
+            }
+        }
+
+        for len in [1430, 1462] {
+            assert_render_matches_fast_qr(&frame_bytes(len), Version::V27);
+        }
+    }
+
+    #[test]
+    fn render_errors_preserve_output() {
+        let mut short = [0xFF; 125 * 125 - 1];
+        let err = encode_into(&frame_bytes(1462), &mut short).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::BufferTooShort { need, have } if need == 125 * 125 && have == short.len()
+        ));
+        assert!(short.iter().all(|&byte| byte == 0xFF));
+
+        let oversized = frame_bytes(QR_MAX_BYTES + 1);
+        assert!(encode_into(&oversized, &mut short).is_err());
+        assert!(short.iter().all(|&byte| byte == 0xFF));
+
+        let mut packed = vec![0xFF];
+        assert!(encode_append_packed(&oversized, &mut packed).is_err());
+        assert_eq!(packed, [0xFF]);
+    }
+
+    fn frame_bytes(len: usize) -> Vec<u8> {
+        let mut state = 123457u32;
+        b"AF\x02"
+            .iter()
+            .copied()
+            .chain(std::iter::from_fn(|| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                Some(state as u8)
+            }))
+            .take(len)
+            .collect()
+    }
+
+    fn assert_render_matches_fast_qr(data: &[u8], expected_version: Version) {
+        let reference = build_qr(data, min_version_for(data.len()).unwrap() as usize - 1).unwrap();
+        let size = expected_version.size();
+        assert_eq!(reference.size, size);
+        let count = size * size;
+        let expected: Vec<_> = reference.data[..count].iter().map(|m| m.value()).collect();
+
+        let matrix = encode(data).unwrap();
+        assert_eq!(matrix.size, size);
+        assert_eq!(
+            matrix.modules,
+            expected,
+            "{} bytes, {expected_version:?}",
+            data.len()
+        );
+
+        let expected_bytes: Vec<_> = expected.into_iter().map(u8::from).collect();
+        let mut into = vec![0xFF; count + 3];
+        assert_eq!(encode_into(data, &mut into).unwrap(), size);
+        assert_eq!(&into[..count], expected_bytes);
+        assert_eq!(&into[count..], &[0xFF; 3]);
+
+        let mut packed = vec![0xFF; 3];
+        assert_eq!(encode_append_packed(data, &mut packed).unwrap(), size);
+        assert_eq!(&packed[..3], &[0xFF; 3]);
+        assert_eq!(&packed[3..7], &(size as u32).to_le_bytes());
+        assert_eq!(&packed[7..], expected_bytes);
     }
 }

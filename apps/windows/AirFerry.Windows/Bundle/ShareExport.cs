@@ -134,7 +134,9 @@ public static class ShareExport
     }
 
     private static string ResolveRoot(string? rootDirectory) =>
-        rootDirectory ?? Path.Combine(Path.GetTempPath(), "AirFerry", "share");
+        // Single source of truth (audit round 2): the disposable share root
+        // is owned by DurablePaths, not re-derived here.
+        rootDirectory ?? AirFerry.Windows.Scan.DurablePaths.ShareRoot;
 
     private static bool IsExportDirectoryName(string name) =>
         name.Length == 32 && name.All(Uri.IsHexDigit);

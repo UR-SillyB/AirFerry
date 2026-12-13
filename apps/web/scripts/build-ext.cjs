@@ -10,6 +10,7 @@
 const fs = require("fs")
 const path = require("path")
 const { acquireWasmLock } = require("./wasm-lock.cjs")
+const { transferEngineSha256 } = require("./wasm-fingerprint.cjs")
 
 const root = path.resolve(__dirname, "..")
 
@@ -94,7 +95,10 @@ function generateManifest(target, version) {
     manifest.browser_specific_settings = {
       gecko: {
         id: "airferry@airferry.app",
-        strict_min_version: isMV2 ? "91.0" : "116.0",
+        // MV2 pins ES module workers ({ type: "module" }), which Firefox only
+        // supports from 114 — declaring 91 would install a build that crashes
+        // on every options-page worker spawn.
+        strict_min_version: isMV2 ? "114.0" : "116.0",
       },
     }
   }
@@ -102,23 +106,34 @@ function generateManifest(target, version) {
   return manifest
 }
 
-async function buildTarget(target, version, viteBuild, reactPlugin) {
-  const outDir = path.join(root, "build", `${target}-prod`)
-  console.log(`\n▶ Building target: ${target} → ${path.relative(root, outDir)}`)
-
-  fs.rmSync(outDir, { recursive: true, force: true })
-
-  // 1. Build options page + workers + WASM with Vite
-  await viteBuild({
-    root,
+/**
+ * Vite build options for the extension options page. Extracted from
+ * buildTarget() so tests can assert the security-critical pieces (the
+ * __WASM_TRANSFER_ENGINE_SHA256__ define pin, publicDir isolation) without
+ * running a build.
+ */
+function optionsPageBuildConfig({ rootDir, outDir, sha256 }) {
+  return {
+    root: rootDir,
     configFile: false,
-    plugins: [reactPlugin()],
+    plugins: [], // filled in by the caller (react plugin instance)
+    // The sender extension must NOT ship the receiver's public/ assets
+    // (airferry_zxing.*, SOURCE.sha256, favicon-receiver.png): the options
+    // page never references them and their presence widens the audited
+    // artifact for no reason.
+    publicDir: false,
     resolve: {
       alias: [
-        { find: "@/icons", replacement: path.resolve(root, "src/components/icons.tsx") },
-        { find: "@/", replacement: path.resolve(root, "src/") + "/" },
-        { find: "@airferry-wasm/", replacement: path.resolve(root, "wasm-pkg/") + "/" },
+        { find: "@/icons", replacement: path.resolve(rootDir, "src/components/icons.tsx") },
+        { find: "@/", replacement: path.resolve(rootDir, "src/") + "/" },
+        { find: "@airferry-wasm/", replacement: path.resolve(rootDir, "wasm-pkg/") + "/" },
       ],
+    },
+    // Pinned at build time; src/wasm/loader.ts refuses a wasm whose SHA-256
+    // differs. Without this define every extension target crashes at runtime
+    // with "ReferenceError: __WASM_TRANSFER_ENGINE_SHA256__ is not defined".
+    define: {
+      __WASM_TRANSFER_ENGINE_SHA256__: JSON.stringify(sha256),
     },
     worker: {
       format: "es",
@@ -130,16 +145,38 @@ async function buildTarget(target, version, viteBuild, reactPlugin) {
       target: ["chrome87", "firefox91"],
       rollupOptions: {
         input: {
-          options: path.resolve(root, "options.html"),
+          options: path.resolve(rootDir, "options.html"),
         },
       },
     },
+  }
+}
+
+async function buildTarget(target, version, viteBuild, reactPlugin) {
+  const outDir = path.join(root, "build", `${target}-prod`)
+  console.log(`\n▶ Building target: ${target} → ${path.relative(root, outDir)}`)
+
+  fs.rmSync(outDir, { recursive: true, force: true })
+
+  // 1. Build options page + workers + WASM with Vite
+  const optionsConfig = optionsPageBuildConfig({
+    rootDir: root,
+    outDir,
+    sha256: transferEngineSha256(),
   })
+  optionsConfig.plugins = [reactPlugin()]
+  await viteBuild(optionsConfig)
 
   // 2. Build background script as IIFE
   await viteBuild({
     root,
     configFile: false,
+    // Same integrity pin as the options page: any future loader import in the
+    // background script must see the same build-time digest.
+    define: {
+      __WASM_TRANSFER_ENGINE_SHA256__: JSON.stringify(transferEngineSha256()),
+    },
+    publicDir: false,
     build: {
       outDir,
       emptyOutDir: false,
@@ -200,7 +237,13 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("Build failed:", err)
-  process.exit(1)
-})
+// Exported for unit tests (test/build-ext-config.test.mjs); the CLI entry
+// only runs when this file is the process main module.
+module.exports = { generateManifest, optionsPageBuildConfig }
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("Build failed:", err)
+    process.exit(1)
+  })
+}

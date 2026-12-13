@@ -61,6 +61,16 @@ fn run_simulated_transfer(
             Ok(IngestEvent::ChunkReady { index, raw }) => {
                 received_chunks.insert(index, raw);
             }
+            Ok(IngestEvent::InlineComplete {
+                index,
+                raw,
+                relocked,
+            }) => {
+                if relocked {
+                    received_chunks.clear();
+                }
+                received_chunks.insert(index, raw);
+            }
             Ok(IngestEvent::Relocked) => {
                 received_chunks.clear();
             }
@@ -312,8 +322,24 @@ fn boundary_suite_4_channel_impairments_and_error_recovery() {
 #[test]
 fn boundary_suite_5_stream_switching_and_relock() {
     println!("\n--- Suite 5: Stream Switching and Relock Resistance ---");
-    let transfer_a = vec![0xAA; 4096];
-    let transfer_b = vec![0xBB; 4096];
+    let mut seed_a = 0xAAAA_1234u32;
+    let transfer_a: Vec<u8> = (0..4096)
+        .map(|_| {
+            seed_a ^= seed_a << 13;
+            seed_a ^= seed_a >> 17;
+            seed_a ^= seed_a << 5;
+            seed_a as u8
+        })
+        .collect();
+    let mut seed_b = 0xBBBB_5678u32;
+    let transfer_b: Vec<u8> = (0..4096)
+        .map(|_| {
+            seed_b ^= seed_b << 13;
+            seed_b ^= seed_b >> 17;
+            seed_b ^= seed_b << 5;
+            seed_b as u8
+        })
+        .collect();
 
     let mut sender_a = Af2Sender::new(
         vec![(1, "a.bin".into(), transfer_a.clone())],
@@ -332,7 +358,7 @@ fn boundary_suite_5_stream_switching_and_relock() {
     let f1 = sender_a.next_frame().unwrap();
     let f2 = sender_a.next_frame().unwrap();
     assert_eq!(rx.ingest(&f1).unwrap(), IngestEvent::RootLocked);
-    assert_eq!(rx.ingest(&f2).unwrap(), IngestEvent::Dropped); // Repeated root or meta
+    assert_eq!(rx.ingest(&f2).unwrap(), IngestEvent::Dropped); // Repeated root or bundle
 
     // Ingest 1 frame from B -> RootMismatch (streak 1), must NOT relock immediately
     let fb_root = sender_b.next_frame().unwrap();
@@ -361,7 +387,15 @@ fn boundary_suite_6_cross_instance_isolation_no_poisoning() {
     // Same payload, two senders with different T (yielding distinct Object IDs).
     // Alternating symbol/meta frames from both instances must NEVER poison the
     // receiver's active decoder — foreign symbols are dropped at the routing layer.
-    let payload = vec![0x5A; 8192];
+    let mut seed = 0x5A5A_4321u32;
+    let payload: Vec<u8> = (0..8192)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
     let mut sender_t512 = Af2Sender::new(
         vec![(1, "data.bin".into(), payload.clone())],
         SenderConfig {
@@ -382,20 +416,23 @@ fn boundary_suite_6_cross_instance_isolation_no_poisoning() {
     .unwrap();
 
     let mut rx = Af2Receiver::new();
-    // Ingest all frames from T=1024 while interleaving symbols from T=512
+    // Ingest all frames from T=2400 while interleaving symbols from T=512
     let mut chunk_recovered = false;
     for _ in 0..500 {
-        // Feed foreign T=512 frame: if it is a data frame it is dropped; if it
-        // is ROOT we skip it here so we specifically test symbol-level isolation.
+        // Feed foreign T=512 frame: if it is a data/meta frame it is dropped; if it
+        // carries a ROOT we skip it here so we specifically test symbol-level isolation.
         let f_other = sender_t512.next_frame().unwrap();
         let frame_parsed = af2::frame::Af2Frame::from_bytes(&f_other).unwrap();
-        if frame_parsed.frame_type != af2::frame::FrameType::Root {
+        if !matches!(
+            frame_parsed.frame_type,
+            af2::frame::FrameType::Root | af2::frame::FrameType::ControlBundle
+        ) {
             let _ = rx.ingest(&f_other);
         }
 
         let f_target = sender_t1024.next_frame().unwrap();
         let ev = rx.ingest(&f_target).unwrap();
-        if let IngestEvent::ChunkReady { raw, .. } = ev {
+        if let IngestEvent::ChunkReady { raw, .. } | IngestEvent::InlineComplete { raw, .. } = ev {
             assert_eq!(raw, payload);
             chunk_recovered = true;
             break;
@@ -412,7 +449,15 @@ fn boundary_suite_7_late_joiner_linear_convergence() {
     println!("\n--- Suite 7: §17 c) Late Joiner (Arbitrary Start Point) ---");
     // A receiver joining mid-broadcast after hundreds of frames have already
     // been emitted must synchronize and recover via subsequent fresh repair symbols.
-    let data = vec![0x7E; 12 * 1024];
+    let mut seed = 0x7E7E_9999u32;
+    let data: Vec<u8> = (0..12 * 1024)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
     let mut sender = Af2Sender::new(
         vec![(1, "late.bin".into(), data.clone())],
         SenderConfig {
@@ -433,7 +478,7 @@ fn boundary_suite_7_late_joiner_linear_convergence() {
     for _ in 0..600 {
         let f = sender.next_frame().unwrap();
         let ev = rx.ingest(&f).unwrap();
-        if let IngestEvent::ChunkReady { raw, .. } = ev {
+        if let IngestEvent::ChunkReady { raw, .. } | IngestEvent::InlineComplete { raw, .. } = ev {
             assert_eq!(raw, data);
             completed = true;
             break;
@@ -462,7 +507,7 @@ fn boundary_suite_8_manifest_post_verification_and_stream_gate() {
     for _ in 0..500 {
         let f = sender.next_frame().unwrap();
         let ev = rx.ingest(&f).unwrap();
-        if let IngestEvent::ChunkReady { raw, .. } = ev {
+        if let IngestEvent::ChunkReady { raw, .. } | IngestEvent::InlineComplete { raw, .. } = ev {
             staged_raw = Some(raw);
             break;
         }
@@ -620,7 +665,10 @@ fn boundary_suite_10_zero_byte_entries_in_streamed_selection() {
                 Err(e) => panic!("unexpected sender error: {e}"),
             }
         };
-        if let Ok(IngestEvent::ChunkReady { index, raw }) = rx.ingest(&frame) {
+        if let Ok(
+            IngestEvent::ChunkReady { index, raw } | IngestEvent::InlineComplete { index, raw, .. },
+        ) = rx.ingest(&frame)
+        {
             chunks.insert(index, raw);
             if chunks.len() >= chunk_count {
                 complete = true;

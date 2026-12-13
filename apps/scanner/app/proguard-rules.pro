@@ -10,7 +10,8 @@
 # --- JNI native method signatures -------------------------------------------
 # R8 must NOT rename native methods, or the C/C++ side (libtransfer_engine.so,
 # libairferry_zxing.so) cannot bind them. `-keepclasseswithmembernames` keeps
-# the method *names* while still allowing the class itself to be renamed.
+# the class AND the method *names* while still allowing obfuscation of
+# everything else (bodies, non-native members, shrinking within reason).
 -keepclasseswithmembernames class * {
     native <methods>;
 }
@@ -19,14 +20,17 @@
 # Keep the whole bridge objects (Kotlin `object` singletons). R8 could prune
 # these if it believes they are unreferenced; they are loaded via
 # System.loadLibrary + external funs, so pin the class + method names.
+# This is the ONLY package that needs a blanket keep: every other app class
+# (com.airferry.app.scan.*, ui.*, send.*) is reached through ordinary Kotlin
+# call graphs from the manifest-declared entry points, so R8 can shrink and
+# rename them freely. The former blanket `-keep class com.airferry.app.scan.**`
+# was over-broad and disabled shrinking for ~20 pure-Kotlin classes.
 -keep class com.airferry.app.nativelib.** { *; }
--keep class com.airferry.app.scan.** {
-    *;
-}
 
-# --- org.json reflection ----------------------------------------------------
-# org.json (org.json:json) relies on reflection / class-for-name in places.
--keep class org.json.** { *; }
+# NOTE: the former `-keep class org.json.** { *; }` was removed. The app no
+# longer bundles org.json (it is test-only now); the Android framework
+# provides org.json at runtime and framework classes are never shrunk, so the
+# rule was dead weight.
 
 # --- Remove debug logging from release (optional cleanliness) ---------------
 -assumenosideeffects class android.util.Log {

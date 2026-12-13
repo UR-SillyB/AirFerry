@@ -41,6 +41,9 @@ private val Error = Color(0xFFEF4444)
 
 class ReceiveDetailActivity : ComponentActivity() {
 
+    /** Swapped in by the legacy background archive (saveExecutor); read by
+     *  the UI thread — volatile so the swap is always visible. */
+    @Volatile
     private var recoveredFile: File? = null
     private var fileName: String = "received_file"
     private var fileSize: Long = 0L
@@ -56,6 +59,10 @@ class ReceiveDetailActivity : ComponentActivity() {
      * is a guaranteed ANR.
      */
     private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** Bumped when the legacy background archive swaps [recoveredFile] for the
+     *  ContentStore copy, so the (otherwise non-reactive) screen recomposes. */
+    private val legacyArchiveTick = mutableStateOf(0)
 
     private val createDocument = registerForActivityResult(
         CreateNamedDocument()
@@ -86,8 +93,21 @@ class ReceiveDetailActivity : ComponentActivity() {
         // Copy to received dir for file list — but ONLY when arriving from a
         // fresh scan. When re-opened from the file list (RESAVE=true) the file
         // is already in received/, so copying again would create a duplicate.
+        // Every modern call site passes RESAVE=true, so this legacy path only
+        // guards stale external intents — and it must never run its heavy I/O
+        // (CRC + whole-file copy) on the main thread: hand it to saveExecutor
+        // and bump legacyArchiveTick so the UI re-reads the swapped file.
         val isResave = intent.getBooleanExtra("RESAVE", false)
-        if (!isResave) copyToReceivedDir()
+        if (!isResave && recoveredFile != null) {
+            try {
+                saveExecutor.execute {
+                    copyToReceivedDir()
+                    runOnUiThread { legacyArchiveTick.value++ }
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                // Activity already being destroyed.
+            }
+        }
 
         setContent { ReceiveDetailScreen() }
     }
@@ -99,6 +119,9 @@ class ReceiveDetailActivity : ComponentActivity() {
 
     @Composable
     private fun ReceiveDetailScreen() {
+        // Reading the tick subscribes this screen to the legacy background
+        // archive swapping recoveredFile in (see onCreate).
+        legacyArchiveTick.value
         // crcOk is only meaningful when we actually have an expected CRC.
         // When crcUnknown is true the descriptor never supplied one, so we
         // can neither pass nor fail the file — treat it as neutral.
@@ -165,6 +188,8 @@ class ReceiveDetailActivity : ComponentActivity() {
                         )
                         DetailRow("期望 CRC32", "0x%08X".format(expectedCrc))
                         DetailRow("实际 CRC32", "0x%08X".format(receivedCrc))
+                    } else {
+                        DetailRow("校验", "AF2 BLAKE3 整文件校验通过", valueColor = Success)
                     }
                 }
             }
@@ -237,22 +262,26 @@ class ReceiveDetailActivity : ComponentActivity() {
         // M6: the full stream copy runs on the background executor; the
         // completion toast hops back to the main thread.
         Toast.makeText(this, "保存中…", Toast.LENGTH_SHORT).show()
-        saveExecutor.execute {
-            val error: String? = try {
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    src.inputStream().use { it.copyTo(out) }
+        try {
+            saveExecutor.execute {
+                val error: String? = try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        src.inputStream().use { it.copyTo(out) }
+                    }
+                    null
+                } catch (e: Exception) {
+                    e.message
                 }
-                null
-            } catch (e: Exception) {
-                e.message
-            }
-            runOnUiThread {
-                if (error == null) {
-                    Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this, "保存失败: $error", Toast.LENGTH_LONG).show()
+                runOnUiThread {
+                    if (error == null) {
+                        Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "保存失败: $error", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Activity already being destroyed (onDestroy shut the executor).
         }
     }
 

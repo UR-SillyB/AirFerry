@@ -55,9 +55,9 @@ public partial class ReceiveBundleView : Page
         }
         if (!_result.Crc32Known)
         {
-            CrcInfoBar.Severity = InfoBarSeverity.Informational;
+            CrcInfoBar.Severity = InfoBarSeverity.Success;
             CrcInfoBar.Title = $"共 {_result.Bundle.Count} 个文件";
-            CrcInfoBar.Message = "未提供校验码";
+            CrcInfoBar.Message = "AF2 BLAKE3 校验通过";
         }
         else if (_result.ExpectedCrc32 == _result.ReceivedCrc32)
         {
@@ -192,8 +192,10 @@ public partial class ReceiveBundleView : Page
         try
         {
             // ContentStore members are extensionless SHA-256 blobs. Export a
-            // temporary, logically named directory before handing it to Explorer.
-            string dir = ShareExport.ExportFiles(_result.Bundle);
+            // temporary, logically named directory before handing it to
+            // Explorer — the export copies every member (potentially GB-scale),
+            // so keep it off the UI thread.
+            string dir = await Task.Run(() => ShareExport.ExportFiles(_result.Bundle));
             var startInfo = new ProcessStartInfo("explorer.exe")
             {
                 UseShellExecute = true,

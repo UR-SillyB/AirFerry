@@ -3,6 +3,10 @@ package com.airferry.app.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.os.Bundle
 import android.view.WindowManager
@@ -13,8 +17,22 @@ import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraState
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import com.airferry.app.scan.CameraRateProbe
+import com.airferry.app.scan.CameraMode
+import com.airferry.app.scan.HeatLevel
+import com.airferry.app.scan.RateRange
+import com.airferry.app.scan.ScanTuning
+import com.airferry.app.scan.SensorCadence
+import com.airferry.app.scan.ThermalMonitor
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -47,6 +65,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.airferry.app.nativelib.NativeBridge
 import com.airferry.app.scan.Af2LedgerStore
+import com.airferry.app.scan.Af2TransferStorage
 import com.airferry.app.scan.ChunkSpillStore
 import com.airferry.app.scan.QrDecodePool
 import com.airferry.app.scan.QrStreamAnalyzer
@@ -72,7 +91,10 @@ class ScanActivity : ComponentActivity() {
         cause: Throwable,
     ) : java.io.IOException(message, cause)
 
-    private var session = ReceiverSessionManager()
+    private fun newReceiver() = ReceiverSessionManager(storageDir = {
+        Af2TransferStorage.root(filesDir)
+    })
+    private var session = newReceiver()
     /**
      * On-disk staging for completed chunks (bounded-memory ledger): chunks are
      * spilled + evicted as they complete on the ingest thread; recovery slices
@@ -87,6 +109,7 @@ class ScanActivity : ComponentActivity() {
     /** Resumed chunk indices awaiting post-manifest re-verification (§12:
      *  reopen must re-verify completed bits against the manifest table). */
     private var pendingReverify: MutableSet<Int>? = null
+    private var nextReverifyMs = 0L
     /**
      * Latch for "the Manifest object has been decoded" (status bit
      * ManifestReady is an EDGE event). Probing `session.snapshot().entries`
@@ -101,12 +124,32 @@ class ScanActivity : ComponentActivity() {
      *  (JNI assemble, CRC, disk writes, bundle unpacking) so it never blocks
      *  the main thread. The work runs under the decode pool's ingest lock. */
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    /** Dedicated single-thread spill/ledger writer outside `ingestLock` so 8 MiB flash
+     *  fsync never stalls parallel QR decode workers (bounded at 4 chunks in flight). */
+    private val commitExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "af2-spill-commit").apply { isDaemon = true }
+    }
+    private val commitSem = java.util.concurrent.Semaphore(4)
     private val closing = AtomicBoolean(false)
     private val receiverReady = AtomicBoolean(false)
     private val ownership = com.airferry.app.scan.ScannerOwnership()
     @Volatile private var ownershipToken = 0L
-    private var cameraStarted = false
-    private var previewView: PreviewView? = null
+    @Volatile private var cameraStarted = false
+    @Volatile private var previewView: PreviewView? = null
+    /** Held so onDestroy can unbind BEFORE the analyzer executor shuts down. */
+    @Volatile private var cameraProvider: ProcessCameraProvider? = null
+    @Volatile private var boundCamera: Camera? = null
+    private var cameraGeneration = 0L
+    private var boundMode: CameraMode? = null
+    private var removeCameraObserver: (() -> Unit)? = null
+    private var availableRates = emptyList<RateRange>()
+    private var targetFps = 0
+    @Volatile private var heat = HeatLevel.NORMAL
+    private val shortExposureEnabled = mutableStateOf(ScanTuning.SHORT_EXPOSURE_DEFAULT)
+    private var sensorCadence: SensorCadence? = null
+    private var rateProbe = CameraRateProbe()
+    private var canTryHd = false
+    private val zoomRatio = mutableStateOf(1.0f)
 
     /** Parallel QR decode pool (capture → queue → N workers → serialized ingest). */
     private var decodePool: QrDecodePool? = null
@@ -138,6 +181,10 @@ class ScanActivity : ComponentActivity() {
         val totalBlocks: Int = 0,
         val lossPct: Int = 0,
         val framesSeen: Long = 0,
+        val captureInfo: String = "",
+        val decodeInfo: String = "",
+        val advice: String = "",
+        val recoveryInfo: String = "",
         val decodePerSec: Int = 0,
         val framesDropped: Long = 0,
         val fileName: String = "",
@@ -321,6 +368,18 @@ class ScanActivity : ComponentActivity() {
                     ActionButton(Icons.Default.Settings, "设置") {
                         startActivity(Intent(this@ScanActivity, SettingsActivity::class.java))
                     }
+                    ActionButton(
+                        if (shortExposureEnabled.value) Icons.Default.ShutterSpeed else Icons.Default.AutoMode,
+                        if (shortExposureEnabled.value) "短曝光" else "自动曝光"
+                    ) {
+                        toggleShortExposure()
+                    }
+                    ActionButton(
+                        Icons.Default.ZoomIn,
+                        "%.1f×".format(zoomRatio.value)
+                    ) {
+                        cycleZoom()
+                    }
                     if (state.totalSymbols > 0 || state.complete) {
                         ActionButton(Icons.Default.Refresh, "重扫") { resetSession() }
                     }
@@ -360,25 +419,12 @@ class ScanActivity : ComponentActivity() {
                             modifier = Modifier.padding(bottom = 4.dp)
                         )
                     }
-                    // 大小行（原大小~压缩后大小）。压缩后大小来自描述符
-                    // （分段时为整条压缩流大小），不是线上含冗余的符号字节。
-                    val showOrig = state.fileSize > 0
-                    val showCompressed = state.compressedSize > 0
-                    if (showOrig || showCompressed) {
-                        val sizeStr = buildString {
-                            if (showOrig) {
-                                append(formatSize(state.fileSize))
-                                if (showCompressed) append("~压缩后 ")
-                            }
-                            if (showCompressed) append(formatSize(state.compressedSize))
-                        }
-                        InfoRow("大小", sizeStr)
-                    }
-                    // 分段传输：明确当前收的是第几段。
-                    if (state.segmentCount > 1) {
-                        InfoRow("分段", "${state.segmentIndex + 1} / ${state.segmentCount}")
-                    }
-                    InfoRow("已识别符号", "${state.receivedSymbols} / ${state.totalSymbols}")
+                    if (state.fileSize > 0) InfoRow("文件大小", formatSize(state.fileSize))
+                    if (state.totalBlocks > 1) InfoRow("已收分块", "${state.decodedBlocks} / ${state.totalBlocks}")
+                    InfoRow("有效进度估算", "${state.receivedSymbols} / ${state.totalSymbols} 符号")
+                    if (state.captureInfo.isNotEmpty()) InfoRow("采集", state.captureInfo)
+                    if (state.decodeInfo.isNotEmpty()) InfoRow("解码", state.decodeInfo)
+                    if (state.recoveryInfo.isNotEmpty()) InfoRow("断点", state.recoveryInfo)
                     InfoRow("解码速率", "${state.decodePerSec} 符号/秒")
                     // 传输用时 + 近几秒滑动窗口速度（非全程平均）
                     if (state.transferElapsedMs > 0) {
@@ -406,7 +452,7 @@ class ScanActivity : ComponentActivity() {
         // precedence over the "文件恢复完成" snapshot, so the user sees the
         // post-scan pipeline advancing instead of a frozen 100%.
         Text(
-            text = recovery ?: state.statusText,
+            text = recovery ?: (state.statusText + if (state.complete || state.advice.isBlank()) "" else "\n" + state.advice),
             color = if (recovery != null) Accent
                     else if (state.complete) Success else TextPrimary,
             fontSize = 16.sp,
@@ -497,12 +543,16 @@ class ScanActivity : ComponentActivity() {
     // ===== Camera + session logic =====
 
     private fun bindCameraIfNeeded(previewView: PreviewView) {
-        if (closing.get() || !ownership.isCurrent(ownershipToken)) return
+        // P3-3: assign BEFORE the ownership guard. A composition that lands
+        // before onStart (stale ownership token) must still hand the
+        // PreviewView to the activity — otherwise startCamera()'s
+        // `previewView ?: return` would find it null forever.
         this.previewView = previewView
+        if (closing.get() || !ownership.isCurrent(ownershipToken)) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
             PackageManager.PERMISSION_GRANTED
         ) return
-        if (cameraStarted) return
+        if (cameraStarted || heat == HeatLevel.CRITICAL) return
         cameraStarted = true
         startCameraWithView(previewView)
     }
@@ -535,76 +585,264 @@ class ScanActivity : ComponentActivity() {
 
     @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
     private fun startCameraWithView(previewView: PreviewView) {
+        val generation = ++cameraGeneration
         val cameraToken = ownershipToken
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
-            if (closing.get() || !ownership.isCurrent(cameraToken)) return@addListener
+            if (generation != cameraGeneration || closing.get() || !ownership.isCurrent(cameraToken)) return@addListener
             try {
                 val cameraProvider = cameraProviderFuture.get()
+                this.cameraProvider = cameraProvider
 
-                // Get/create the parallel decode pool. Each decoded payload is fed
-                // to the native receiver via handleFrameAsync, serialized by the
-                // pool's ingest lock so the non-thread-safe JNI handle is only ever
-                // touched by one thread at a time.
                 val pool = ensurePool()
-
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(previewView.surfaceProvider)
+                val selector = CameraSelector.DEFAULT_BACK_CAMERA
+                val cameraInfo = selector.filter(cameraProvider.availableCameraInfos).first()
+                val c2 = runCatching {
+                    Camera2CameraInfo.from(cameraInfo)
+                }.getOrNull()
+                availableRates = runCatching {
+                    c2?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                        ?.map { RateRange(it.lower, it.upper) }.orEmpty()
+                }.getOrDefault(emptyList())
+                if (availableRates.isEmpty()) {
+                    availableRates = runCatching {
+                        cameraInfo.supportedFrameRateRanges.map { RateRange(it.lower, it.upper) }
+                    }.getOrDefault(emptyList())
                 }
-
-                // Request a 1080p analysis stream so each QR module has more camera pixels,
-                // improving ZXing decode reliability — especially important with the
-                // reduced quiet zone on multi-QR. CameraX may pick the closest
-                // supported size.
-                val resolutionSelector = ResolutionSelector.Builder()
-                    .setResolutionStrategy(
-                        ResolutionStrategy(
-                            Size(1920, 1080),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                        )
-                    )
-                    .build()
-
-                fun buildAnalysis(fpsRange: Range<Int>): ImageAnalysis =
-                    ImageAnalysis.Builder()
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .setResolutionSelector(resolutionSelector)
-                        .also { builder ->
-                            // Pin the sensor frame-rate via Camera2Interop (CameraX
-                            // 1.3.x has no public ImageAnalysis#setTargetFrameRate).
-                            Camera2Interop.Extender(builder).setCaptureRequestOption(
-                                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                                fpsRange
-                            )
+                val yuv = android.graphics.ImageFormat.YUV_420_888
+                val durations = runCatching {
+                    val config = c2?.getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    config?.getOutputSizes(yuv)?.associate { size ->
+                        (size.width to size.height) to runCatching {
+                            config.getOutputMinFrameDuration(yuv, size)
+                        }.getOrDefault(0L)
+                    }.orEmpty()
+                }.getOrDefault(emptyMap())
+                val manualShort = shortExposureEnabled.value && heat < HeatLevel.HOT && runCatching {
+                    c2?.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                        ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
+                }.getOrDefault(false)
+                val normalPlans = ScanTuning.cameraModes(availableRates, durations, manualShort)
+                canTryHd = (1280 to 720) in durations || durations.isEmpty()
+                val fastProbe = android.os.Build.DEVICE == "lhasa" && heat < HeatLevel.HOT &&
+                    availableRates.none { it.high == 60 } && !rateProbe.testingHd
+                val plans = if (fastProbe) {
+                    listOf(CameraMode(1920, 1080, RateRange(60, 60))) + normalPlans
+                } else if (rateProbe.testingHd && canTryHd) {
+                    val hd = normalPlans.firstOrNull { it.width == 1280 } ?: CameraMode(1280, 720, null)
+                    // On rejection fall back to the previously working configuration.
+                    listOf(hd) + normalPlans.filterNot { it.width == 1280 }
+                } else normalPlans
+                fun bind(index: Int) {
+                    if (generation != cameraGeneration || !ownership.isCurrent(cameraToken) ||
+                        closing.get() || heat == HeatLevel.CRITICAL) return
+                    if (index >= plans.size) {
+                        updateUi { it.copy(statusText = "相机启动失败，请关闭其他相机应用后重试") }
+                        return
+                    }
+                    val mode = plans[index]
+                    try {
+                        clearCameraBinding()
+                        // Negotiate the preview and analysis streams together. Setting
+                        // only the repeating Camera2 request can leave Preview at 30 Hz.
+                        val cadence = SensorCadence()
+                        val preview = Preview.Builder().apply {
+                            // Do not let a high-resolution preview hold back the
+                            // independent YUV stream. Keep the last fallback plain.
+                            if (mode.width > 0) setResolutionSelector(ResolutionSelector.Builder()
+                                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                                .setResolutionStrategy(ResolutionStrategy(
+                                    Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                )).build())
+                            mode.range?.takeIf { it.high > 30 && it in availableRates }?.let { setTargetFrameRate(Range(it.low, it.high)) }
+                        }.build().also {
+                            it.setSurfaceProvider(previewView.surfaceProvider)
                         }
-                        .build()
-                        .also { it.setAnalyzer(cameraExecutor, QrStreamAnalyzer(pool)) }
-
-                // Pin a steady 60fps so low-light AE can't trade frame rate for a
-                // longer exposure (the on-screen QR is a bright emissive source, so
-                // a fixed 60 is usually fine and reduces motion / rolling-shutter
-                // smear). Some devices reject a fixed [60,60]; fall back to [30,60].
-                cameraProvider.unbindAll()
-                try {
-                    cameraProvider.bindToLifecycle(
-                        this, CameraSelector.DEFAULT_BACK_CAMERA, preview, buildAnalysis(Range(60, 60))
-                    )
-                } catch (e: Exception) {
-                    Log.w(TAG, "fixed 60fps bind failed; falling back to 30–60", e)
-                    cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
-                        this, CameraSelector.DEFAULT_BACK_CAMERA, preview, buildAnalysis(Range(30, 60))
-                    )
+                        val builder = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                        if (mode.width > 0) {
+                            builder.setResolutionSelector(ResolutionSelector.Builder()
+                                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                                .setResolutionStrategy(ResolutionStrategy(
+                                    Size(mode.width, mode.height),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                )).build())
+                        }
+                        // Start at the advertised high rate for cameras that choose
+                        // the sensor mode when the capture session is configured.
+                        // Never pin a 30 Hz AE range over the manual shutter.
+                        mode.range?.takeIf { it.high > 30 && heat < HeatLevel.HOT }?.let {
+                            Camera2Interop.Extender(builder).setCaptureRequestOption(
+                                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.low, it.high))
+                        }
+                        Camera2Interop.Extender(builder)
+                            .setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                                override fun onCaptureCompleted(
+                                    session: CameraCaptureSession,
+                                    request: CaptureRequest,
+                                    result: TotalCaptureResult
+                                ) {
+                                    result.get(CaptureResult.SENSOR_TIMESTAMP)?.let(cadence::record)
+                                }
+                            })
+                            .setCaptureRequestOption(
+                                CaptureRequest.CONTROL_AF_MODE,
+                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                            )
+                        val analysis = builder.build().also {
+                            it.setAnalyzer(cameraExecutor, QrStreamAnalyzer(pool))
+                        }
+                        val cam = cameraProvider.bindToLifecycle(this, selector, preview, analysis)
+                        boundCamera = cam
+                        boundMode = mode
+                        sensorCadence = cadence
+                        runCatching { cam.cameraControl.setZoomRatio(zoomRatio.value) }
+                        previewView.setOnTouchListener { v, ev ->
+                            if (ev.action == android.view.MotionEvent.ACTION_UP) {
+                                val pt = previewView.meteringPointFactory.createPoint(ev.x, ev.y)
+                                val action = FocusMeteringAction.Builder(pt).build()
+                                runCatching { cam.cameraControl.startFocusAndMetering(action) }
+                                v.performClick()
+                            }
+                            true
+                        }
+                        val states = cam.cameraInfo.cameraState
+                        val observer = androidx.lifecycle.Observer<CameraState> { state ->
+                            // CameraX can accept bindToLifecycle and fail later
+                            // when the HAL configures the combined streams.
+                            if (state.error?.code == CameraState.ERROR_STREAM_CONFIG) {
+                                previewView.post {
+                                    if (boundCamera === cam && boundMode === mode &&
+                                        generation == cameraGeneration) {
+                                        clearCameraBinding()
+                                        bind(index + 1)
+                                    }
+                                }
+                            }
+                        }
+                        removeCameraObserver = { states.removeObserver(observer) }
+                        states.observe(this, observer)
+                        applyExposureMode(cam, shortExposureEnabled.value)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Camera mode $mode rejected", e)
+                        bind(index + 1)
+                    }
                 }
+                bind(0)
             } catch (e: Exception) {
                 Log.e(TAG, "Camera bind failed", e)
-                cameraStarted = false
-                updateUi { it.copy(statusText = "相机启动失败") }
+                updateUi { it.copy(statusText = "相机启动失败，请返回重试") }
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
+    @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
+    private fun toggleShortExposure() {
+        val next = !shortExposureEnabled.value
+        shortExposureEnabled.value = next
+        boundCamera?.let { applyExposureMode(it, next) }
+        Toast.makeText(
+            this,
+            if (next) "已开启短曝光防果冻（若出现屏幕条纹请切回自动）" else "已切回自动曝光",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun cycleZoom() {
+        val cam = boundCamera
+        val maxZ = cam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 2.0f
+        val next = when {
+            zoomRatio.value < 1.3f && maxZ >= 1.5f -> 1.5f
+            zoomRatio.value < 1.8f && maxZ >= 2.0f -> 2.0f
+            else -> 1.0f
+        }
+        zoomRatio.value = next
+        runCatching { cam?.cameraControl?.setZoomRatio(next) }
+    }
+
+    @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
+    private fun applyExposureMode(camera: Camera, shortExp: Boolean) {
+        try {
+            val c2Control = Camera2CameraControl.from(camera.cameraControl)
+            val c2Info = Camera2CameraInfo.from(camera.cameraInfo)
+            val builder = CaptureRequestOptions.Builder()
+            val normal = boundMode?.range
+            val cap = if (heat >= HeatLevel.HOT && normal != null && normal.high > 30) {
+                ScanTuning.bestRange(availableRates, 45)
+                    ?: ScanTuning.bestRange(availableRates, 30)
+            } else null
+            val rate = cap ?: normal
+            targetFps = rate?.high ?: 0
+            var manual = false
+            // Leave unadvertised ISP modes and fallback configuration alone.
+            if (normal != null) {
+                if (c2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+                    ?.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) == true)
+                    builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+                if (c2Info.getCameraCharacteristic(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+                    ?.contains(CaptureRequest.EDGE_MODE_FAST) == true)
+                    builder.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                if (c2Info.getCameraCharacteristic(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                    ?.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) == true)
+                    builder.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+            }
+            if (shortExp) {
+                val expRange = c2Info.getCameraCharacteristic(
+                    CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE
+                )
+                val isoRange = c2Info.getCameraCharacteristic(
+                    CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE
+                )
+                val caps = c2Info.getCameraCharacteristic(
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+                )
+                val manualOk = caps?.contains(
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+                ) == true
+                if (manualOk && expRange != null && isoRange != null) {
+                    // 1/400 s (2.5 ms) sharply reduces rolling-shutter cross-frame smear on 60 Hz displays.
+                    // Explicitly set SENSOR_FRAME_DURATION because AE_TARGET_FPS_RANGE is ignored when AE is OFF.
+                    val targetNs = 2_500_000L.coerceIn(expRange.lower, expRange.upper)
+                    val targetIso = 400.coerceIn(isoRange.lower, isoRange.upper)
+                    manual = true
+                    targetFps = ScanTuning.manualFps(heat, targetNs)
+                    builder
+                        .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, targetNs)
+                        .setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, (1_000_000_000L / targetFps).coerceAtLeast(targetNs))
+                        .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                } else {
+                    val aeRange = c2Info.getCameraCharacteristic(
+                        CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE
+                    )
+                    val comp = aeRange?.let { (-2).coerceIn(it.lower, it.upper) } ?: 0
+                    builder
+                        .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        .setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, comp)
+                }
+            } else {
+                builder
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+            }
+            if (rate != null && (!manual || rate.high >= 60 || heat >= HeatLevel.HOT)) builder.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(rate.low, rate.high)
+            )
+            c2Control.captureRequestOptions = builder.build()
+        } catch (e: Exception) {
+            Log.w(TAG, "applyExposureMode($shortExp) failed", e)
+        }
+    }
+
+    /** Written by the ingest thread (throttle), reset by the main thread
+     *  (resetUi). Volatile so neither side ever reads a stale timestamp. */
+    @Volatile
     private var lastUiUpdate = 0L
+
+    /** Main-thread flag; volatile for the camera-restart paths. */
+    @Volatile
     private var foreground = false
     /** Once recovery completes, stop feeding the native receiver so the
      *  main-thread assemble() (a `&` borrow) can't race a worker ingest (`&mut`). */
@@ -642,21 +880,36 @@ class ScanActivity : ComponentActivity() {
      * lock. Unavailable candidates remain on disk and do not hide older work.
      */
     private fun tryResumeFromLedger() {
+        val root = Af2TransferStorage.root(filesDir)
         try {
-            Af2LedgerStore.sweepOrphanPartials(cacheDir)
+            Af2LedgerStore.sweepOrphanPartials(root)
         } catch (e: Exception) {
             Log.w(TAG, "resume orphan sweep failed", e)
         }
         val attempted = mutableSetOf<String>()
         while (true) {
             val led = try {
-                Af2LedgerStore.loadMostRecent(cacheDir, attempted)
+                Af2LedgerStore.loadMostRecent(root, attempted)
             } catch (e: Exception) {
                 Log.w(TAG, "ledger scan failed", e); null
             } ?: return
             if (!attempted.add(led.transferIdHex)) return
-            val spillFile = java.io.File(cacheDir, "af2-${led.transferIdHex}.partial")
-            if (!spillFile.isFile || !session.resume(led.rootFrameBytes, led.completedIndices)) {
+            val spillFile = java.io.File(root, "af2-${led.transferIdHex}.partial")
+            // Pre-filter before the native resume: a committed bit always has
+            // its spill bytes on disk (the journal commit follows
+            // pwrite+fsync), so an index whose canonical range starts beyond
+            // the spill file is obviously bogus (truncated/spill-loss) and
+            // must not poison the native chunk ledger. Anything borderline
+            // survives and is re-verified against the Manifest once it is in.
+            val crs = led.chunkRawSize.toLong().coerceAtLeast(1)
+            val spillLen = if (spillFile.isFile) spillFile.length() else 0L
+            val maxIndex = if (spillLen > 0) {
+                ((spillLen - 1) / crs).coerceAtMost(131_071L).toInt()
+            } else {
+                -1
+            }
+            val resumeIndices = led.completedIndices.filter { it in 0..maxIndex }.toIntArray()
+            if (!spillFile.isFile || !session.resume(led.rootFrameBytes, resumeIndices)) {
                 // A failed resume is not proof that the persisted bytes are
                 // disposable (the bridge or storage may be temporarily unavailable).
                 continue
@@ -671,12 +924,12 @@ class ScanActivity : ComponentActivity() {
                 // Reset the now-locked native receiver before trying an older
                 // candidate; otherwise every later resume would be rejected.
                 session.destroy()
-                session = ReceiverSessionManager()
+                session = newReceiver()
                 continue
             }
-            val completed = led.completedIndices.filter { it < resumed.chunkCount }.toIntArray()
+            val completed = resumeIndices.filter { it < resumed.chunkCount }.toIntArray()
             ledger = led
-            chunkSpill = ChunkSpillStore(cacheDir, led.transferIdHex)
+            chunkSpill = ChunkSpillStore(root, led.transferIdHex)
             chunkSpill?.markResumed(completed)
             pendingReverify = completed.toMutableSet()
             Log.i(TAG, "resumed transfer ${led.transferIdHex} with ${completed.size} chunks")
@@ -690,8 +943,13 @@ class ScanActivity : ComponentActivity() {
      * manifest-bound verify_chunk; failures are invalidated (the sender's
      * next epoch re-supplies them) instead of being discovered at publish.
      */
-    private fun reverifyResumedChunks() {
+    private fun reverifyResumedChunks(drain: Boolean) {
         val pend = pendingReverify ?: return
+        // A full spill scan under the ingest lock would drop the first several
+        // windows after a large resume. Interleave a single chunk per UI tick.
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!drain && now < nextReverifyMs) return
+        nextReverifyMs = now + 150
         val led = ledger ?: return
         val spill = chunkSpill ?: return
         val snap = session.snapshot()
@@ -714,7 +972,9 @@ class ScanActivity : ComponentActivity() {
                 spill.invalidate(i)
                 led.invalidate(i)
                 Log.w(TAG, "resumed chunk $i missing/corrupt; invalidated for re-supply")
+                break
             }
+            if (!drain) break
         }
         if (pend.isEmpty()) pendingReverify = null
     }
@@ -729,26 +989,29 @@ class ScanActivity : ComponentActivity() {
         // ingest() returns a lightweight status (no JSON) so the per-frame path
         // stays cheap; the full progress is fetched only on the throttled UI tick.
         val status = session.ingest(payload) ?: return
+        novelSymbols = status.receivedSymbols.toLong()
 
         // Bounded-memory ledger: spill + evict the chunk this frame completed so
         // native memory stays O(chunk) instead of O(whole object). The same
         // serialized ingest thread drains it, so no extra synchronization.
         if (status.relocked) {
-            // Relock only detaches. Foreign and corrected same-TID geometry
-            // must never inherit the old in-memory completed bits. A fresh
-            // durable header + fresh spill are created at the next chunk.
+            waitPendingSpillCommits()
             chunkSpill?.close()
             chunkSpill = null
+            ledger?.close()
             ledger = null
             pendingReverify = null
             manifestDecodedLatch = false
         }
         if (status.manifestReady) {
             manifestDecodedLatch = true
-            reverifyResumedChunks()
+            nextReverifyMs = 0
         }
-        if (status.chunkReady) {
-            try {
+        try {
+            if (manifestDecodedLatch && pendingReverify != null) {
+                reverifyResumedChunks(status.complete)
+            }
+            if (status.chunkReady) {
                 val snap = session.snapshot()
                 if (
                     snap.transferIdHex.isEmpty() ||
@@ -757,40 +1020,58 @@ class ScanActivity : ComponentActivity() {
                 ) {
                     throw java.io.IOException("AF2 snapshot unavailable for completed chunk")
                 }
-                val drained = session.drainLastChunk { index, chunkRawSize, bytes ->
-                    // Replace the old same-transfer ledger only after the new
-                    // header is durable. Windows also truncates a fresh spill,
-                    // so constructing it after the header closes the paired
-                    // ledger/spill crash window on both hosts.
-                    val led = ledger ?: Af2LedgerStore.create(
-                        cacheDir, snap.transferIdHex, snap.chunkRawSize, snap.rootFrameBytes
-                    ).also { ledger = it }
-                    val spill = chunkSpill ?: ChunkSpillStore(
-                        cacheDir, snap.transferIdHex, fresh = true
-                    ).also { chunkSpill = it }
-                    spill.write(index, chunkRawSize, bytes)
-                    // §12 commit order: chunk bytes are fsync'd into the spill
-                    // above; only then may the ledger journal record the bit.
-                    led.commit(index)
-                }
-                if (!drained) {
+                val chunkIdx = session.lastChunkIndex()
+                val chunkBytes = if (chunkIdx >= 0) session.takeChunk(chunkIdx) else null
+                if (chunkBytes == null) {
                     throw java.io.IOException("completed AF2 chunk could not be drained")
                 }
-            } catch (e: Exception) {
-                // Do not continue decoding into an ever-growing native fallback
-                // when durable storage or the snapshot/drain bridge fails. The
-                // just-completed chunk remains resident for diagnosis/restart.
-                ingestStopped.set(true)
-                Log.e(TAG, "chunk spill failed; reception paused", e)
-                runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        "临时存储写入失败，接收已暂停。请释放存储空间后重新接收。",
-                        Toast.LENGTH_LONG,
-                    ).show()
+                val led = ledger ?: Af2LedgerStore.create(
+                    Af2TransferStorage.root(filesDir), snap.transferIdHex, snap.chunkRawSize, snap.rootFrameBytes
+                ).also { ledger = it }
+                val spill = chunkSpill ?: ChunkSpillStore(
+                    Af2TransferStorage.root(filesDir), snap.transferIdHex, fresh = true
+                ).also { chunkSpill = it }
+                val crs = snap.chunkRawSize
+                commitSem.acquire()
+                try {
+                    commitExecutor.execute {
+                        try {
+                            spill.write(chunkIdx, crs, chunkBytes)
+                            led.commit(chunkIdx)
+                        } catch (e: Exception) {
+                            runCatching { decodePool?.runExclusive { if (ownership.isCurrent(token)) session.invalidateChunk(chunkIdx) } }
+                            ingestStopped.set(true)
+                            Log.e(TAG, "async chunk spill failed; reception paused", e)
+                            runOnUiThread {
+                                Toast.makeText(
+                                    this,
+                                    "临时存储写入失败，接收已暂停。请释放存储空间后重新接收。",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        } finally {
+                            commitSem.release()
+                        }
+                    }
+                } catch (e: Throwable) {
+                    commitSem.release()
+                    throw e
                 }
-                return
             }
+        } catch (e: Exception) {
+            // Do not continue decoding into an ever-growing native fallback
+            // when durable storage or the snapshot/drain bridge fails. The
+            // just-completed chunk remains resident for diagnosis/restart.
+            ingestStopped.set(true)
+            Log.e(TAG, "chunk spill failed; reception paused", e)
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    "临时存储写入失败，接收已暂停。请释放存储空间后重新接收。",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            return
         }
 
         // UI refresh throttle: ~7 Hz is plenty for a progress bar, and keeps the
@@ -799,10 +1080,11 @@ class ScanActivity : ComponentActivity() {
         // Manifest pending" window every frame re-announces complete=true, and
         // letting those through would run the full progress+snapshot JNI/JSON
         // chain at camera fps and starve symbol ingest.
-        val now = System.currentTimeMillis()
+        val now = android.os.SystemClock.elapsedRealtime()
+        val uiInterval = if (heat == HeatLevel.NORMAL) 150L else 350L
         if (status.complete) {
-            if (!manifestDecodedLatch && now - lastUiUpdate < 150) return
-        } else if (now - lastUiUpdate < 150) {
+            if (!manifestDecodedLatch && now - lastUiUpdate < uiInterval) return
+        } else if (now - lastUiUpdate < uiInterval) {
             return
         }
         lastUiUpdate = now
@@ -810,6 +1092,17 @@ class ScanActivity : ComponentActivity() {
         // On the UI tick (or completion), pull the full progress snapshot. This
         // is the only place the JSON is parsed — not every frame.
         val progress = session.progress() ?: return
+        if (progress.missingBytes > 0 && !progress.complete) {
+            ingestStopped.set(true)
+            val message = "存储不足，至少还需 " + formatSize(progress.missingBytes) + "。请释放空间后返回扫码。"
+            runOnUiThread {
+                if (!closing.get() && ownership.isCurrent(token)) {
+                    updateUi { it.copy(statusText = message) }
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                }
+            }
+            return
+        }
 
         // Read file metadata from session (JNI) — keep on this background thread.
         val fn = if (session.isInitialized) session.fileName() else ""
@@ -825,7 +1118,7 @@ class ScanActivity : ComponentActivity() {
         }
         val segIdx = if (segmented) session.segmentIndex() else 0
         val segCount = if (segmented) session.segmentCount() else 1
-        val legacy = if (session.isInitialized) session.snapshot().legacyPeerFrames else 0
+        val legacy = if (!progress.metaConfirmed && session.isInitialized) session.snapshot().legacyPeerFrames else 0
 
         // Completion requires the decoded Manifest: the core may report all
         // chunks done BEFORE the Manifest object is recovered (single small
@@ -836,9 +1129,11 @@ class ScanActivity : ComponentActivity() {
         // ingesting instead — the recurring MANIFEST META + interleave symbols
         // decode it, and every later frame re-announces complete=true.
         val manifestDecoded = manifestDecodedLatch
-        val completionEligible = status.complete && manifestDecoded
+        // Reverification above may have invalidated the final completion bit.
+        val completionEligible = status.complete && progress.complete && manifestDecoded &&
+            pendingReverify.isNullOrEmpty()
         val displayProgress =
-            if (status.complete && !manifestDecoded) progress.copy(complete = false) else progress
+            if (progress.complete && !completionEligible) progress.copy(complete = false) else progress
         val snapshot = FrameSnapshot(
             displayProgress, fn, fs, cs, segIdx, segCount, legacy,
             estimatedTotalSymbols = session.getEstimatedTotalSymbols(),
@@ -862,14 +1157,7 @@ class ScanActivity : ComponentActivity() {
     private fun applySnapshot(s: FrameSnapshot, handleCompletion: Boolean) {
         if (closing.get()) return
         val progress = s.progress
-        // Progress bar tracks *received (de-duplicated) symbols*, not decoded
-        // symbols. RaptorQ decodes a whole source block at once when it has
-        // collected enough independent symbols, so a "decoded fraction" bar sits
-        // flat near 0% for a long time and then jumps in steps — it reads as
-        // "stuck". The received-symbol count, by contrast, increments by one
-        // for every new symbol the receiver accepts, so the bar climbs ~linearly
-        // and matches what the user sees on screen. Fountain repair symbols can
-        // push receivedSymbols above totalSymbols K, so clamp to 100.
+        // Discarded equations and control symbols must not inflate progress.
         val pct = when {
             progress.complete -> 100
             progress.metaConfirmed || progress.totalSymbols > 0 -> {
@@ -877,8 +1165,8 @@ class ScanActivity : ComponentActivity() {
                     // Widen before scaling: receivedSymbols is an Int and
                     // `× 100` wraps negative past ~21.5M symbols, which the
                     // clamp then pins to 0% for the rest of a large transfer.
-                    (progress.receivedSymbols.toLong() * 100 / progress.totalSymbols)
-                        .coerceIn(0L, 100L).toInt()
+                    (progress.usefulSymbols.toLong() * 100 / progress.totalSymbols)
+                        .coerceIn(0L, 99L).toInt()
                 } else {
                     0
                 }
@@ -903,16 +1191,20 @@ class ScanActivity : ComponentActivity() {
                 "检测到旧版 v1 协议二维码（已拒 ${s.legacyPeerFrames} 帧），请将发送端升级到 AF2 版本"
             !progress.metaConfirmed && progress.receivedSymbols > 0 ->
                 "正在同步… 已缓存 ${progress.receivedSymbols} 符号 (~$pct%)"
-            progress.totalSymbols == 0 -> "等待二维码…"
+            progress.totalSymbols == 0 -> "等待传输码…"
             progress.receivedSymbols > 0 && progress.decodedBlocks == 0 ->
                 "接收中… ${progress.receivedSymbols}/${progress.totalSymbols} 符号 (等待解码)"
             else -> "恢复中… $pct%"
-        }
+        } + (if (s.legacyPeerFrames == 0 && !progress.complete && progress.totalBlocks > 1 &&
+            progress.firstMissingChunk in 0 until progress.totalBlocks
+        ) " · 首个缺块 ${progress.firstMissingChunk + 1}" else "") +
+            (if (!progress.complete && progress.observedSenderChunk >= 0) " · 发送第 ${progress.observedSenderChunk + 1} 块" else "") +
+            (if (!progress.complete && progress.senderEpoch > 1) " · 第 ${progress.senderEpoch} 轮补发" else "")
         // Sliding-window rates: decode symbols/s + wire bytes/s over RATE_WINDOW_MS.
         // UI ticks are already throttled (~7 Hz), so each sample is a fresh point;
         // prune anything older than the window and derive Δcount/Δt.
         val pool = decodePool
-        val nowMs = System.currentTimeMillis()
+        val nowMs = android.os.SystemClock.elapsedRealtime()
         // Rate math uses ≥1 so early pre-descriptor ticks don't div0; samples
         // store symbol counts so a late real symbolSize never rewrites history.
         // Read from the snapshot (worker-produced), NOT `session` — the main
@@ -967,7 +1259,7 @@ class ScanActivity : ComponentActivity() {
                 // which users read as "接收超过了源文件". Clamp the DISPLAY
                 // at the estimate; the raw count still drives the rate window.
                 receivedSymbols = if (progress.totalSymbols > 0)
-                    progress.receivedSymbols.coerceAtMost(progress.totalSymbols)
+                    progress.usefulSymbols.coerceAtMost(progress.totalSymbols)
                 else progress.receivedSymbols,
                 totalSymbols = progress.totalSymbols,
                 decodedBlocks = progress.decodedBlocks,
@@ -982,6 +1274,14 @@ class ScanActivity : ComponentActivity() {
                 segmentIndex = s.segmentIndex,
                 segmentCount = s.segmentCount,
                 statusText = statusMsg,
+                recoveryInfo = when {
+                    progress.stagingSpaceLow -> "保存空间可能不足，请及时清理。"
+                    progress.storageFaults > 0 || progress.evictions > 0 -> "缓存不足，请从首个缺块补播。"
+                    progress.restoredSymbols > 0 -> "已恢复 ${progress.restoredSymbols} 个符号"
+                    progress.totalBlocks > 4 && progress.scratchBytes == 0L -> "临时缓存不足，建议使用强恢复档。"
+                    progress.checkpointBytes > 0 -> "支持分块内续收"
+                    else -> ""
+                },
                 complete = progress.complete,
                 transferElapsedMs = elapsedMs,
                 symbolSize = symbolSize,
@@ -990,8 +1290,18 @@ class ScanActivity : ComponentActivity() {
         }
 
         if (handleCompletion && progress.complete) {
-            val poolAtEnqueue = decodePool ?: return
+            // Enqueue FIRST: the ticket owns the completion state from this
+            // instant. Reading decodePool before enqueueing left a window
+            // where a null pool (torn-down screen) silently dropped the
+            // completion — publication stayed Idle forever with the transfer
+            // fully received. With the ticket in hand, a missing pool fails
+            // retryably instead of losing the completion.
             val ticket = publication.enqueue() ?: return
+            val poolAtEnqueue = decodePool
+            if (poolAtEnqueue == null) {
+                publication.fail(ticket, retry = true)
+                return
+            }
             val token = ownershipToken
             ioExecutor.execute {
                 // A stopped generation may leave before dispatch. Its durable
@@ -1001,33 +1311,88 @@ class ScanActivity : ComponentActivity() {
                     return@execute
                 }
                 recoveryActive.set(true)
+                // P1-3: the ticket must NEVER be left `Queued` — the static
+                // ReceivePublication would then block every later completion
+                // (blocksIngest) until the process restarts. Track settlement
+                // and force-fail in `finally` for any exit path, including
+                // non-OOM Errors that slip past the catches below.
+                var ticketSettled = false
                 try {
                     var result: Intent? = null
                     poolAtEnqueue.runExclusive { result = recoverAndStage(s.fileName) }
                     if (result != null) {
                         publication.finish(ticket, result!!)
+                        ticketSettled = true
                         runOnUiThread { showPublishedResult() }
                     } else {
                         publication.fail(ticket, retry = true)
+                        ticketSettled = true
                     }
                 } catch (e: Exception) {
                     val retry = e is RecoveryPublicationException && !e.durableStage
-                    publication.fail(ticket, retry)
-                    ingestStopped.set(!retry)
-                    clearRecoveryStage()
+                    // P1-1: settle ingest/UI ONLY when this ticket still owned
+                    // the publication. A 重扫 (publication.reset) invalidates
+                    // the ticket while this recovery is in flight — a stale
+                    // task must never pause ingest or toast "恢复失败" over
+                    // the fresh session it no longer belongs to.
+                    val owned = publication.fail(ticket, retry)
+                    ticketSettled = true
+                    if (owned) {
+                        ingestStopped.set(!retry)
+                        clearRecoveryStage()
+                    }
                     Log.e(TAG, "recovery failed; breakpoint retained", e)
-                    runOnUiThread {
-                        if (!closing.get() && ownership.isCurrent(token)) {
-                            updateUi { it.copy(statusText = "恢复失败，断点已保留。返回扫码可重试，重扫会放弃当前任务。") }
-                            Toast.makeText(this, e.message ?: "保存接收内容失败", Toast.LENGTH_LONG).show()
+                    if (owned) {
+                        runOnUiThread {
+                            if (!closing.get() && ownership.isCurrent(token)) {
+                                updateUi { it.copy(statusText = "恢复失败，断点已保留。返回扫码可重试，重扫会放弃当前任务。") }
+                                Toast.makeText(this, e.message ?: "保存接收内容失败", Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
                 } catch (e: OutOfMemoryError) {
-                    publication.fail(ticket)
-                    ingestStopped.set(true)
-                    clearRecoveryStage()
+                    // P1-1: same stale-ticket gate as the Exception path.
+                    val owned = publication.fail(ticket)
+                    ticketSettled = true
+                    if (owned) {
+                        ingestStopped.set(true)
+                        clearRecoveryStage()
+                    }
                     Log.e(TAG, "recoverAndStage OOM; breakpoint retained", e)
+                } catch (t: Throwable) {
+                    // P1-3: any other Error (UnsatisfiedLinkError,
+                    // StackOverflowError, …) used to escape both catches and
+                    // strand the ticket in `Queued` forever. Retryable like
+                    // the transient-failure path — the durable journal keeps
+                    // the breakpoint.
+                    // P1-1: only the owning ticket may pause ingest / toast.
+                    val owned = runCatching { publication.fail(ticket, retry = true) }.getOrDefault(false)
+                    ticketSettled = true
+                    if (owned) {
+                        ingestStopped.set(true)
+                        clearRecoveryStage()
+                    }
+                    Log.e(TAG, "recovery failed (fatal); breakpoint retained", t)
+                    if (owned) {
+                        runOnUiThread {
+                            if (!closing.get() && ownership.isCurrent(token)) {
+                                updateUi { it.copy(statusText = "恢复失败，断点已保留。返回扫码可重试，重扫会放弃当前任务。") }
+                                Toast.makeText(this, t.message ?: "保存接收内容失败", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
                 } finally {
+                    if (!ticketSettled) {
+                        // Hard guarantee: even if a catch handler itself died
+                        // (e.g. an Error inside clearRecoveryStage), the
+                        // ticket can never stay `Queued`. P1-1: the force-fail
+                        // only applies while the ticket is still owned; a
+                        // reset-invalidated ticket is left to its successor.
+                        if (publication.isOwned(ticket)) {
+                            runCatching { publication.fail(ticket, retry = true) }
+                            Log.e(TAG, "recovery dispatch exited without settling the publication ticket")
+                        }
+                    }
                     recoveryActive.set(false)
                 }
             }
@@ -1039,11 +1404,17 @@ class ScanActivity : ComponentActivity() {
      * disk based on the Manifest entry table (kind = text / file / bundle).
      * Runs on a background thread under the decode pool's ingest lock.
      */
+    private fun waitPendingSpillCommits() {
+        runCatching { commitExecutor.submit {}.get() }
+    }
+
     private fun recoverAndStage(displayName: String): Intent? {
+        waitPendingSpillCommits()
         val intent = stageFromLedger(displayName)
         if (intent != null) {
             // Entries are in ContentStore now — the spill AND its ledger
             // journal have been consumed.
+            session.discardEquations()
             chunkSpill?.discard()
             chunkSpill = null
             ledger?.discard()
@@ -1097,7 +1468,20 @@ class ScanActivity : ComponentActivity() {
         val spill = chunkSpill
         val spillUsable =
             spill != null && snapshot.totalRawSize > 0 && snapshot.chunkCount > 0
-        val stream: ByteArray? = if (spillUsable) null else session.assemble()
+        val stream: ByteArray? = if (spillUsable) null else {
+            // Defensive in-memory fallback (sessions that completed without a
+            // spill): refuse sizes that cannot ever fit a ByteArray —
+            // attempting the allocation would OOM-crash the process instead
+            // of degrading. Guide the user to re-receive instead.
+            if (snapshot.totalRawSize > MAX_INMEMORY_ASSEMBLE_BYTES) {
+                throw IllegalStateException(
+                    "内容过大（${formatSize(snapshot.totalRawSize)}），超出内存组装上限 " +
+                        "${formatSize(MAX_INMEMORY_ASSEMBLE_BYTES)}，无法在此设备完成组装；" +
+                        "请返回扫码页点「重扫」重新接收"
+                )
+            }
+            session.assemble()
+        }
         if (stream == null && !spillUsable) {
             clearRecoveryStage()
             if (session.isComplete()) {
@@ -1216,12 +1600,13 @@ class ScanActivity : ComponentActivity() {
             ) st.copyOfRange(off.toInt(), (off + sz).toInt()) else ByteArray(0)
         }
 
-        fun stageRangeToTemp(off: Long, sz: Long, name: String): java.io.File {
+        fun stageRangeToTemp(off: Long, sz: Long, name: String): Pair<java.io.File, String?> {
             require(off >= 0 && sz >= 0 && off <= snapshot.totalRawSize &&
                 sz <= snapshot.totalRawSize - off) { "Manifest entry range out of bounds" }
             val temp = java.io.File(stageDir, "${java.util.UUID.randomUUID()}.partial")
+            var computedSha: String? = null
             if (spillUsable) {
-                if (!spill!!.copyRangeToFile(off, sz, temp)) {
+                if (!spill!!.copyRangeToFile(off, sz, temp) { computedSha = it }) {
                     throw java.io.IOException("无法从恢复缓存写出文件: $name")
                 }
             } else {
@@ -1229,12 +1614,15 @@ class ScanActivity : ComponentActivity() {
                 if (bytes.size.toLong() != sz) {
                     throw java.io.IOException("恢复文件范围不完整: $name")
                 }
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                md.update(bytes)
+                computedSha = md.digest().joinToString("") { "%02x".format(it) }
                 java.io.FileOutputStream(temp).use { output ->
                     output.write(bytes)
                     output.fd.sync()
                 }
             }
-            return temp
+            return temp to computedSha
         }
 
         // Persist one Manifest entry through a complete staged file. The spill
@@ -1248,16 +1636,14 @@ class ScanActivity : ComponentActivity() {
             bundleId: String? = null,
             bundleTitle: String? = null,
         ): com.airferry.app.scan.ContentStore.PutResult {
-            val temp = stageRangeToTemp(off, sz, name)
-            // The source is complete and fsync'd. Persist ownership before
-            // ContentStore starts publishing so abrupt process death cannot
-            // make startup cleanup erase the pre-index copy.
+            val (temp, shaHex) = stageRangeToTemp(off, sz, name)
             val request = com.airferry.app.scan.ContentStore.PutFileRequest(
                 name, temp,
                 crcUnknown = true, kind = kind,
                 bundleId = bundleId, bundleTitle = bundleTitle,
                 expectedSize = sz,
                 stableEntryId = stableEntryId(0),
+                expectedSha256Hex = shaHex,
             )
             markRecoveryStagePreserved(listOf(request))
             return try {
@@ -1325,11 +1711,14 @@ class ScanActivity : ComponentActivity() {
             // mid-bundle disk failure cannot leave a truncated bundle behind.
             val puts = run {
                 val temps = ArrayList<java.io.File>(totalFiles)
+                val shaHashes = ArrayList<String?>(totalFiles)
                 var preserveCompletedStage = false
                 try {
                     for ((index, e) in nonDirEntries.withIndex()) {
                         updateRecoveryStage("正在写出 ${index + 1}/$totalFiles 个文件…")
-                        temps.add(stageRangeToTemp(e.offset, e.size, e.path))
+                        val (file, shaHex) = stageRangeToTemp(e.offset, e.size, e.path)
+                        temps.add(file)
+                        shaHashes.add(shaHex)
                     }
                     updateRecoveryStage("正在保存 $totalFiles 个文件…")
                     val requests = nonDirEntries.mapIndexed { i, e ->
@@ -1339,6 +1728,7 @@ class ScanActivity : ComponentActivity() {
                             bundleId = bundleId, bundleTitle = bundleTitle,
                             expectedSize = e.size,
                             stableEntryId = stableEntryId(i),
+                            expectedSha256Hex = shaHashes[i],
                         )
                     }
                     markRecoveryStagePreserved(requests)
@@ -1365,24 +1755,16 @@ class ScanActivity : ComponentActivity() {
                 }
             }
 
-            val paths = ArrayList<String>()
-            val names = ArrayList<String>()
-            val sizes = ArrayList<String>()
-            val entryIds = ArrayList<String>()
-            for (p in puts) {
-                paths.add(p.path.absolutePath)
-                names.add(p.entry.name)
-                sizes.add(p.entry.size.toString())
-                entryIds.add(p.entry.id)
-            }
             val committedBundleId = puts.firstOrNull()?.entry?.bundleId ?: bundleId
             val committedBundleTitle = puts.firstOrNull()?.entry?.bundleTitle ?: bundleTitle
             clearRecoveryStage()
+            // P2: a bundle can carry up to 4096 members; the former parallel
+            // FILE_PATHS/FILE_NAMES/FILE_SIZES/ENTRY_IDS string-array extras
+            // overflowed the ~1 MiB Binder transaction limit and crashed
+            // startActivity with TransactionTooLargeException. Pass only
+            // lightweight scalars — ReceiveBundleActivity resolves the members
+            // from the ContentStore index by BUNDLE_ID.
             return Intent(this, ReceiveBundleActivity::class.java).apply {
-                putStringArrayListExtra("FILE_PATHS", paths)
-                putStringArrayListExtra("FILE_NAMES", names)
-                putStringArrayListExtra("FILE_SIZES", sizes)
-                putStringArrayListExtra("ENTRY_IDS", entryIds)
                 putExtra("BUNDLE_ID", committedBundleId)
                 putExtra("BUNDLE_TITLE", committedBundleTitle)
                 putExtra("TOTAL_FILES", totalFiles)
@@ -1441,8 +1823,10 @@ class ScanActivity : ComponentActivity() {
         ioExecutor.execute {
             if (closing.get() || !ownership.isCurrent(token)) return@execute
             pool.runExclusive {
+                waitPendingSpillCommits()
+                if (discard) session.discardEquations()
                 session.destroy()
-                session = ReceiverSessionManager()
+                session = newReceiver()
                 if (discard) {
                     chunkSpill?.discard()
                     ledger?.discard()
@@ -1515,9 +1899,21 @@ class ScanActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         if (!uiState.value.jniReady || closing.get()) return
+        // P1-3: register the thermal listener only while started (aligned
+        // with SendActivity's play-mode lifecycle) — a backgrounded scanner
+        // must never pop Toasts.
         val token = ownership.start()
         ownershipToken = token
         val pool = ensurePool()
+        rateProbe = CameraRateProbe()
+        lastCapture = 0
+        lastDecoded = 0
+        lastNovel = 0
+        novelSymbols = 0
+        lastDrop = 0
+        lastSampleMs = android.os.SystemClock.elapsedRealtime()
+        diagnostics.postDelayed(sampleRates, 2000)
+        thermalMonitor.start()
         cameraStarted = false
         startCamera()
         ioExecutor.execute {
@@ -1525,7 +1921,7 @@ class ScanActivity : ComponentActivity() {
             try {
                 pool.runExclusive {
                     if (!ownership.isCurrent(token)) return@runExclusive
-                    session = ReceiverSessionManager()
+                    session = newReceiver()
                     publication.reopen()
                     manifestDecodedLatch = false
                     if (!publication.blocksIngest()) tryResumeFromLedger()
@@ -1556,6 +1952,10 @@ class ScanActivity : ComponentActivity() {
 
     override fun onStop() {
         receiverReady.set(false)
+        thermalMonitor.stop()
+        diagnostics.removeCallbacks(sampleRates)
+        ++cameraGeneration
+        runCatching { clearCameraBinding() }
         ownership.stop()
         val pool = decodePool
         decodePool = null
@@ -1570,11 +1970,13 @@ class ScanActivity : ComponentActivity() {
         ownership.release {
             pool?.shutdown()
             val close = {
+                waitPendingSpillCommits()
                 try {
                     session.destroy()
                 } finally {
                     chunkSpill?.close()
                     chunkSpill = null
+                    ledger?.close()
                     ledger = null
                     pendingReverify = null
                     manifestDecodedLatch = false
@@ -1589,11 +1991,121 @@ class ScanActivity : ComponentActivity() {
         receiverReady.set(false)
         ownership.stop()
         super.onDestroy()
+        thermalMonitor.stop()
+        diagnostics.removeCallbacks(sampleRates)
+        ++cameraGeneration
+        runCatching { clearCameraBinding() }
+        // Unbind BEFORE shutting the analyzer executor down: a still-bound
+        // ImageAnalysis keeps posting frames to cameraExecutor, and a
+        // shutdown-then-deliver interleaving throws RejectedExecutionException
+        // inside the camera pipeline.
+        runCatching { cameraProvider?.unbindAll() }
+        cameraProvider = null
         cameraExecutor.shutdown()
         val pool = decodePool
         decodePool = null
         ioExecutor.execute { releaseReceiver(pool) }
         ioExecutor.shutdown()
+    }
+
+    private fun clearCameraBinding() {
+        removeCameraObserver?.invoke()
+        removeCameraObserver = null
+        boundCamera = null
+        boundMode = null
+        sensorCadence = null
+        targetFps = 0
+        cameraProvider?.unbindAll()
+    }
+
+    private val thermalMonitor by lazy {
+        ThermalMonitor(this) { level ->
+            val before = heat
+            heat = level
+            if (closing.get() || !ownership.isCurrent(ownershipToken)) return@ThermalMonitor
+            if (level == HeatLevel.CRITICAL) {
+                // Release the camera, keep the receiver alive, and flush the
+                // partial page off the UI thread before going idle.
+                ++cameraGeneration
+                clearCameraBinding()
+                cameraStarted = false
+                updateUi { it.copy(advice = ScanTuning.advice(level, 0, 0, 0, 0, 0, 0)) }
+                val token = ownershipToken
+                val pool = decodePool
+                ioExecutor.execute {
+                    pool?.runExclusive {
+                        if (ownership.isCurrent(token)) session.flushEquations()
+                    }
+                }
+            } else if (before == HeatLevel.CRITICAL) {
+                updateUi { it.copy(advice = "") }
+                startCamera()
+            } else if (before != level) {
+                boundCamera?.let { applyExposureMode(it, shortExposureEnabled.value) }
+            }
+        }
+    }
+
+    private val diagnostics = android.os.Handler(android.os.Looper.getMainLooper())
+    private var lastCapture = 0L
+    private var lastDrop = 0L
+    private var lastDecoded = 0L
+    private var lastNovel = 0L
+    private var lastSampleMs = 0L
+    @Volatile private var novelSymbols = 0L
+
+    // Separate clock: when the camera sees zero codes there are no ingest
+    // callbacks, precisely when an optical diagnostic is most useful.
+    private val sampleRates = object : Runnable {
+        override fun run() {
+            val pool = decodePool ?: return
+            if (!ownership.isCurrent(ownershipToken) || closing.get()) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            val elapsed = (now - lastSampleMs).coerceAtLeast(1)
+            val seen = pool.capturedCount()
+            val dropped = pool.droppedCount()
+            val decoded = pool.decodedCount()
+            val novel = novelSymbols
+            val count = (seen - lastCapture).coerceAtLeast(0)
+            val fps = ((count * 1000 + elapsed / 2) / elapsed).toInt()
+            val dropPct = ((dropped - lastDrop) * 100 / count.coerceAtLeast(1)).toInt().coerceIn(0, 100)
+            val (p95, workers) = pool.tune(heat, fps, dropPct)
+            val (w, h) = pool.snapshotAnalysisSize()
+            val codes = (decoded - lastDecoded).coerceAtLeast(0)
+            val codesPerFrame = "%.1f".format(codes.toDouble() / count.coerceAtLeast(1))
+            val sensor = sensorCadence?.sample()
+            val advice = ScanTuning.advice(heat, fps, targetFps, dropPct, decoded - lastDecoded,
+                (novel - lastNovel).coerceAtLeast(0), pool.snapshotMultiCount())
+            if (!ingestStopped.get() && !uiState.value.complete && foreground) {
+                val stalled = decoded == lastDecoded
+                updateUi {
+                    it.copy(
+                        captureInfo = if (w > 0) "$w×$h · 队列丢帧 $dropPct%" else "",
+                        decodeInfo = if (p95 > 0) "$codesPerFrame 码/帧 · P95 $p95 ms · $workers 线程" else "",
+                        advice = advice,
+                        recentWireBps = if (stalled) 0 else it.recentWireBps,
+                        decodePerSec = if (stalled) 0 else it.decodePerSec,
+                    )
+                }
+            }
+            if (boundCamera != null && foreground && !ingestStopped.get() &&
+                !uiState.value.complete && heat < HeatLevel.CRITICAL) {
+                val change = rateProbe.sample(w, targetFps, fps, dropPct,
+                    codes * 1000.0 / elapsed, heat, canTryHd)
+                val view = previewView
+                if (change != null && view != null) {
+                    Log.i(TAG, "Camera mode change $change: $w×$h sensor=$sensor analysis=$fps")
+                    // Rebind only CameraX. Pool, receiver and partial equations stay live.
+                    startCameraWithView(view)
+                }
+            }
+            lastSampleMs = now
+            lastCapture = seen
+            lastDrop = dropped
+            lastDecoded = decoded
+            lastNovel = novel
+            diagnostics.postDelayed(this, 2000)
+        }
     }
 
     companion object {
@@ -1615,6 +2127,12 @@ class ScanActivity : ComponentActivity() {
         private const val RATE_MIN_DT_MS = 300L
         /** Defensive fallback store name if a UTF8_TEXT entry ever arrives with an empty path. */
         private const val TEXT_RECEIVED_NAME = "文字消息.txt"
+
+        /** Upper bound for the defensive whole-stream in-memory assemble
+         *  fallback: beyond this a ByteArray cannot reasonably be allocated
+         *  on a phone, so recovery fails fast with a re-receive hint instead
+         *  of OOM-crashing. The bounded spill path has no such limit. */
+        private const val MAX_INMEMORY_ASSEMBLE_BYTES = 256L * 1024 * 1024
 
         fun formatSize(bytes: Long): String {
             if (bytes < 1024) return "$bytes B"

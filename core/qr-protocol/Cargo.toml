@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "QR frame format, chunking, compression and session logic for AirFerry."
+description = "QR matrix rendering and pure-Rust chunk compression codecs (zstd/xz family) for AirFerry AF2."
 
 [dependencies]
 raptorq-core.workspace = true
@@ -16,14 +16,20 @@ serde = { workspace = true, optional = true }
 # per-frame Reed-Solomon path); compiles to wasm32 for the browser sender.
 # Vendored with fixed-mask fast path (see [patch.crates-io] in workspace root).
 fast_qr = { version = "0.13", default-features = false }
-# zstd is only available on native/android targets; on wasm32 the C library
-# does not compile, so compression is performed on the JS side instead.
+# AF2 2.0 compresses in pure Rust on every target — there is no JS-side codec.
+# The C `zstd` library only builds for native/android targets; wasm32 uses the
+# pure-Rust decoders below (ruzstd / lzma-rs / zrip / lzma-rust2), so the
+# browser sender AND receiver share one wire-format codec stack.
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zstd = "0.13"
-# XZ/LZMA2 — extreme compression (native/Android only). The C library does not
-# compile on wasm32, and the browser compresses in JS anyway, so it stays gated.
-xz2 = "0.1"
+# XZ/LZMA2 — extreme compression via the C library on native/Android targets.
+# The C library does not compile on wasm32; the pure-Rust lzma-rs / lzma-rust2
+# deps below provide the same codecs there. `static` builds liblzma from the
+# vendored source and links it statically: without it, macOS arm64 wheels and
+# native binaries dynamically link the build host's Homebrew
+# /opt/homebrew/opt/xz/lib/liblzma.5.dylib, which is absent on user machines.
+xz2 = { version = "0.1", features = ["static"] }
 
 [target.wasm32-unknown-unknown.dependencies]
 lzma-rs = "0.3"

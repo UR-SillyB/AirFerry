@@ -25,6 +25,7 @@ set -euo pipefail
 #   airferry-sender-web-v<VER>.zip              网页发送端静态站点
 #   airferry-receiver-web-v<VER>.zip            网页接收端静态站点（receiver.html）
 #   airferry-sender-web-standalone-v<VER>.html  网页发送端单文件版（双击即用，file:// 可运行）
+#   airferry-receiver-web-standalone-v<VER>.html 网页接收端单文件版（Chromium file:// 双击即用）
 #
 # 签名输入必须位于 AIRFERRY_SIGNING_DIR（默认 .airferry-signing/），绝不
 # 放入 dist/。发布清单仍使用扩展名白名单，形成第二道防误传门禁。
@@ -37,6 +38,8 @@ set -euo pipefail
 #       - apps/scanner/app/build.gradle.kts  versionCode/versionName
 #       - apps/web/package.json               version
 #       - apps/windows/.../AirFerry.Windows.csproj  <Version>
+#       - scripts/version.mjs               [versionCodes] 表（Android versionCode 登记；
+#                                           升版本时须同步追加 {version, code} 条目）
 #   • Android versionCode 需随版本递增，versionName 与 VER 一致。
 # ====================================================================
 
@@ -95,7 +98,11 @@ detect_chrome_bin() {
 verify_apk_signature() {
   local apk="$1"
   local apksigner_bin=""
-  if command -v apksigner >/dev/null 2>&1; then
+  # 显式覆盖最优先：ANDROID_BUILD_TOOLS 指向具体 build-tools 版本目录
+  # （如 $ANDROID_HOME/build-tools/35.0.0），其中的 apksigner 直接可用。
+  if [[ -n "${ANDROID_BUILD_TOOLS:-}" && -x "${ANDROID_BUILD_TOOLS}/apksigner" ]]; then
+    apksigner_bin="${ANDROID_BUILD_TOOLS}/apksigner"
+  elif command -v apksigner >/dev/null 2>&1; then
     apksigner_bin="$(command -v apksigner)"
   else
     local sdk_root=""
@@ -113,9 +120,17 @@ verify_apk_signature() {
       fi
     done
     if [[ -n "$sdk_root" ]]; then
-      # Lexicographic ordering is portable across BSD/GNU sort and is
-      # sufficient for Android build-tools' fixed-width modern versions.
-      apksigner_bin="$(find "$sdk_root/build-tools" -type f -name apksigner 2>/dev/null | sort | tail -1 || true)"
+      # 按版本号排序选最新 build-tools：纯字典序在位数不同时会选错
+      # （"9.0.0" 字典序大于 "35.0.0"）。优先 `sort -V`（GNU coreutils）；
+      # BSD sort 无 -V 时兼容回退到字典序（对现代等宽版本号仍成立）。
+      local tools
+      tools="$(find "$sdk_root/build-tools" -type f -name apksigner 2>/dev/null || true)"
+      if [[ -n "$tools" ]]; then
+        apksigner_bin="$(printf '%s\n' "$tools" | sort -V 2>/dev/null | tail -1 || true)"
+        if [[ -z "$apksigner_bin" ]]; then
+          apksigner_bin="$(printf '%s\n' "$tools" | sort | tail -1 || true)"
+        fi
+      fi
     fi
   fi
   if [[ -z "$apksigner_bin" ]]; then
@@ -140,13 +155,38 @@ build_wasm() {
   info "编译 Rust WASM 单产物 (wasm-bindgen=0.2.92/标量 → wasm-pkg/) ..."
   cd "$ROOT/apps/web"
   npm run wasm 2>&1 | tail -3
+  WASM_BUILT=1
   info "WASM 产物编译完成"
+}
+
+# 跑一条构建命令并把完整日志落盘：失败时打印完整日志再错误退出（绝不吞错），
+# 成功时只打印匹配过滤器的关键行（过滤器同时包含 error/FAIL 类关键词，
+# 任何被打印的报错行都原样可见）。
+run_logged() {
+  local label="$1" filter="$2"; shift 2
+  local log
+  log="$(mktemp)"
+  if ! "$@" >"$log" 2>&1; then
+    cat "$log" >&2
+    rm -f "$log"
+    error "${label} 失败；完整日志如上"
+  fi
+  { grep -E "$filter" "$log" || true; } | while read -r line; do info "$line"; done
+  rm -f "$log"
 }
 
 build_sender() {
   info "构建浏览器发送端 (Chrome MV3/MV2 + Firefox MV3/MV2) ..."
   cd "$ROOT/apps/web"
-  npm run build:ext 2>&1 | grep -E 'built in|Building target|All targets built' | while read -r line; do info "$line"; done
+  # 干净机器上 wasm-pkg/ 尚不存在，而 build:ext 的 prebuild（prepare-wasm.cjs）
+  # 只校验存在、不编译 Rust WASM——必须先 build_wasm，否则一键构建必挂。
+  if [[ -z "${WASM_BUILT:-}" ]]; then
+    build_wasm
+  fi
+  # S2：不再用裸 grep 过滤吞掉报错——完整日志落盘，失败即打印全量日志。
+  run_logged "发送端构建 (npm run build:ext)" \
+    'built in|Building target|All targets built|error|Error|✖|FAIL' \
+    npm run build:ext
   WASM_BUILT=1
   info "发送端构建完成 → apps/web/build/"
 }
@@ -247,12 +287,12 @@ build_windows() {
 }
 
 build_web() {
-  info "构建网页端 — 发送端 dist/ + 接收端 dist-receiver/（各自独立 zip）..."
+  info "构建网页端 — 发送端 dist/ + 接收端 dist-receiver/ + 两个单文件版（各自独立产物）..."
 
   # 保证 web 打包的每个原生 lib 都来自最新源码，而非复用旧的中间产物：
   #  ① Rust WASM（transfer_engine_bg.wasm）— 单独跑 build_web 时重编 wasm-pkg/
   #     （prepare-wasm.cjs 只校验存在、不校验 freshness）；all/release 流程里
-  #     build_sender 的 `npm run build` 已编译过，直接跳过。
+  #     入口已通过 build_wasm 编译过（build_wasm 内部自置 WASM_BUILT=1），直接跳过。
   #  ② FAST ZXing-C++（airferry_zxing.js/.wasm）— emcc 可用时重编，防止 build-all.sh
   #     从不调用 build-fastzxing.sh 而把上一次遗留的旧 .wasm 打进接收端；emcc
   #     缺失即失败（FAST-only，zxing-wasm 回退已移除）。
@@ -269,21 +309,32 @@ build_web() {
     exit 1
   fi
 
-  # npm run build 已内嵌 prebuild（prepare-wasm.cjs）：校验 web 的
-  # wasm-pkg，再拷 wasm-zstd.wasm 与 FAST ZXing 到 public/。
+  # npm run build 已内嵌 prebuild（prepare-wasm.cjs）：校验 web 的 wasm-pkg 与
+  # FAST ZXing 产物（src/fastzxing/，2.0 由 Vite import 直接打包进 assets/，不再
+  # 拷 public/；2.0 也没有 wasm-zstd.wasm，压缩/解压全在 transfer_engine WASM 内）。
   # airferry_zxing.js/.wasm 缺失时脚本非零退出（FAST-only 硬要求），
   # npm run build 失败，set -e 中断。
   cd "$ROOT/apps/web"
+  # ①②③④ 统一走 run_logged：绝不用裸管道 `npm run build 2>&1 | grep ... | while ...`——
+  # set -euo pipefail 下 grep 无匹配（vite 输出恰好不含过滤词）会以退出码 1
+  # 触发 pipefail，set -e 把构建成功误判为失败中止（假失败陷阱）。run_logged
+  # 落盘全量日志：失败即打印完整日志，成功只打印过滤器命中的关键行。
   # ① 发送端：vite.config.ts 单入口 index.html → dist/
-  npm run build 2>&1 | grep -E 'built in|error|✖' | while read -r line; do info "$line"; done
+  run_logged "发送端网页构建 (npm run build)" \
+    'built in|error|Error|✖|FAIL' \
+    npm run build
   info "发送端网页构建完成 → apps/web/dist/（index.html）"
   # ② 接收端：vite.receiver.config.ts 单入口 receiver.html → dist-receiver/
-  npm run build:receiver 2>&1 | grep -E 'built in|error|✖' | while read -r line; do info "$line"; done
+  run_logged "接收端网页构建 (npm run build:receiver)" \
+    'built in|error|Error|✖|FAIL' \
+    npm run build:receiver
   info "接收端网页构建完成 → apps/web/dist-receiver/（receiver.html）"
   # ③ 发送端单文件版：vite.standalone.config.ts + build-standalone.cjs → dist-standalone/index.html
   #    产物按版本规范命名并复制到 dist/（airferry-sender-web-standalone-v<VER>.html），
   #    双击即可在 file:// 下运行（发送端，不含接收端）。
-  npm run build:standalone 2>&1 | grep -E 'Standalone|error|✖' | while read -r line; do info "$line"; done
+  run_logged "发送端单文件版构建 (npm run build:standalone)" \
+    'built in|standalone|Standalone|error|Error|✖|FAIL' \
+    npm run build:standalone
   if [[ -f "$ROOT/apps/web/dist-standalone/index.html" ]]; then
     mkdir -p "$ROOT/dist"
     cp "$ROOT/apps/web/dist-standalone/index.html" \
@@ -291,6 +342,22 @@ build_web() {
     info "发送端单文件版 → dist/airferry-sender-web-standalone-v${VER}.html（双击即用）"
   else
     warn "单文件版构建产物缺失：apps/web/dist-standalone/index.html，跳过复制到 dist/"
+  fi
+  # ④ 接收端单文件版：vite.receiver-standalone.config.ts + build-receiver-standalone.cjs
+  #    → dist-receiver-standalone/index.html。Rust WASM 只内联进 __RECEIVE_WORKER_CODE__、
+  #    FAST ZXing glue/wasm 只内联进 __QR_WORKER_CODE__（每个二进制负载恰好出现一次）。
+  #    Chromium 下 file:// 是安全上下文：getUserMedia 摄像头与 module Blob worker 均可用，
+  #    双击即收（Firefox/Safari 的摄像头仍需 HTTPS/localhost，用多文件版部署）。
+  run_logged "接收端单文件版构建 (npm run build:receiver:standalone)" \
+    'built in|standalone|Standalone|error|Error|✖|FAIL' \
+    npm run build:receiver:standalone
+  if [[ -f "$ROOT/apps/web/dist-receiver-standalone/index.html" ]]; then
+    mkdir -p "$ROOT/dist"
+    cp "$ROOT/apps/web/dist-receiver-standalone/index.html" \
+       "$ROOT/dist/airferry-receiver-web-standalone-v${VER}.html"
+    info "接收端单文件版 → dist/airferry-receiver-web-standalone-v${VER}.html（Chromium file:// 双击即用）"
+  else
+    warn "接收端单文件版构建产物缺失：apps/web/dist-receiver-standalone/index.html，跳过复制到 dist/"
   fi
 }
 
@@ -358,12 +425,15 @@ pack_dist() {
         "$ROOT/dist"/airferry-sender-web-*.zip \
         "$ROOT/dist"/airferry-sender-web-standalone-*.html \
         "$ROOT/dist"/airferry-receiver-web-*.zip \
+        "$ROOT/dist"/airferry-receiver-web-standalone-*.html \
         "$ROOT/dist"/airferry-web-*.zip
 
   # 扫码端 APK（仅当已构建时打包）
   local apk_src="$ROOT/apps/scanner/app/build/outputs/apk/release/app-release.apk"
   if [[ -f "$apk_src" ]]; then
     verify_apk_signature "$apk_src"
+    node "$ROOT/scripts/apk-manifest.mjs" check "$apk_src" "$VER" \
+      || error "APK AndroidManifest.xml 版本与当前版本 v${VER} 不一致，拒绝打包"
     cp "$apk_src" "$ROOT/dist/airferry-receiver-android-arm64-v${VER}.apk"
     info "Android 接收端 → dist/airferry-receiver-android-arm64-v${VER}.apk"
   else
@@ -402,14 +472,14 @@ pack_dist() {
   # 拆成两个独立 zip，各自自包含可独立部署：
   #   • airferry-sender-web-v{VER}.zip    ← dist/        （index.html 发送端）
   #   • airferry-receiver-web-v{VER}.zip  ← dist-receiver/（receiver.html 接收端）
-  # 发送端 zip 排除接收端 QR 解码专用资产：airferry_zxing.js/.wasm（FAST
-  # ZXing-C++ 后端，接收端唯一解码后端）——它们只被接收端 receiver.html 的
-  # qr-decode worker 使用，发送端 zip 不应带入。接收端自带 wasm-zstd.wasm
-  # （解压 zstd 载荷）+ airferry_zxing.*。与 Windows 同样用 warn 而非 error：
-  # 用户可能只想发扩展+APK 而不发网页端。
+  # 发送端 zip 排除接收端专用资产：airferry_zxing.js/.wasm（FAST ZXing-C++
+  # 后端，接收端唯一解码后端）与 SOURCE.sha256（其来源指纹文件）——它们只被
+  # 接收端 receiver.html 的 qr-decode worker 使用，发送端 zip 不应带入（2.0 由
+  # Vite import 打包，正常构建不会落进 dist/；排除项是防旧管线残留的第二道门）。
+  # 与 Windows 同样用 warn 而非 error：用户可能只想发扩展+APK 而不发网页端。
   local web_dist="$ROOT/apps/web/dist"
   if [[ -d "$web_dist" ]]; then
-    ( cd "$web_dist" && zip -r -q -X "$ROOT/dist/airferry-sender-web-v${VER}.zip" . -x 'airferry_zxing.js' -x 'airferry_zxing.wasm' )
+    ( cd "$web_dist" && zip -r -q -X "$ROOT/dist/airferry-sender-web-v${VER}.zip" . -x 'airferry_zxing.js' -x 'airferry_zxing.wasm' -x 'SOURCE.sha256' )
     info "发送端网页 → dist/airferry-sender-web-v${VER}.zip（index.html）"
   else
     warn "未找到发送端网页构建产物（${web_dist}）。如需打包，先运行: ./scripts/build-all.sh web"
@@ -432,6 +502,16 @@ pack_dist() {
     info "发送端单文件版 → dist/airferry-sender-web-standalone-v${VER}.html（双击即用）"
   else
     warn "未找到单文件版构建产物（${standalone_html}）。如需打包，先运行: ./scripts/build-all.sh web"
+  fi
+
+  # 接收端单文件版（Chromium file:// 双击即用）。与发送端单文件版同理：上方
+  # 清旧产物把它删掉了，此处按 warn 模式重建（缺失不中断）。
+  local receiver_standalone_html="$ROOT/apps/web/dist-receiver-standalone/index.html"
+  if [[ -f "$receiver_standalone_html" ]]; then
+    cp "$receiver_standalone_html" "$ROOT/dist/airferry-receiver-web-standalone-v${VER}.html"
+    info "接收端单文件版 → dist/airferry-receiver-web-standalone-v${VER}.html（Chromium file:// 双击即用）"
+  else
+    warn "未找到接收端单文件版构建产物（${receiver_standalone_html}）。如需打包，先运行: ./scripts/build-all.sh web"
   fi
 
   # 发送端：Chrome crx + zip，Firefox xpi（即 zip 改名）
@@ -479,16 +559,20 @@ release_upload_list() {
 
 build_release() {
   info "构建全部 + 打包到 dist/ ..."
-  build_sender
+  # 先构建 web（负责编译 FAST ZXing-C++ 解码后端与全部网页产物），再构建扩展与 Android。
   build_web
+  build_sender
   build_scanner
   pack_dist
 }
 
 case "$TARGET" in
   all)
-    build_sender
+    # 干净机器一键构建：先保证 Rust WASM 已构建，再由 build_web 准备 FAST ZXing
+    # 与全部网页产物，随后构建扩展与 Android。
+    if [[ -z "${WASM_BUILT:-}" ]]; then build_wasm; fi
     build_web
+    build_sender
     build_scanner
     ;;
   sender)
@@ -515,6 +599,8 @@ case "$TARGET" in
     exit 0
     ;;
   release)
+    # 同 all：入口处先保证 Rust WASM 已构建（build_release 内部幂等）。
+    if [[ -z "${WASM_BUILT:-}" ]]; then build_wasm; fi
     build_release
     ;;
   *)

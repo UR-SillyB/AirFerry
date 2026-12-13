@@ -1,4 +1,5 @@
 /** Shared types for the sender app. */
+import profiles from "../../../core/qr-protocol/profiles.json" with { type: "json" }
 
 export type Page = "select" | "settings" | "play" | "stats"
 export type CompressPhase = "reading" | "done" | "error"
@@ -26,6 +27,8 @@ export type PendingItem =
     }
   | { id: string; kind: "text"; name: string; content: string }
 
+export type CodeMode = "qr" | "afgrid"
+
 export interface TransferConfig {
   redundancyPct: number
   fps: number
@@ -33,14 +36,23 @@ export interface TransferConfig {
   brightness: number
   autoOptimize: boolean
   /**
-   * Number of QR codes rendered per screen frame (multi-QR mode).
-   * 1 = single code. 4 = four distinct symbols per tick, each rendered as a
-   * separate QR tiled on screen; a receiver that decodes all of them multiplies
-   * throughput by ~this factor. The receiver must also have multi-QR decoding
-   * enabled (it's on by default), or it will read only one code per frame.
-   * The UI now exposes this as an on/off switch: on → 4 codes, off → 1.
+   * Number of optical codes rendered per screen frame (1..=16).
+   * 6 (3×2) is the default; 1, 4 (2×2), 8 (4×2), 9 (3×3),
+   * 12 (4×3), or 16 (4×4) are also available.
    */
   multiQr: number
+  /**
+   * Optical code format on the sender:
+   * - "qr": standard ISO QR code for compatibility
+   * - "afgrid": default AF-Grid v1 (+16.6% capacity at same module size,
+   *   RS(255,239) ECC). Receivers auto-detect both with zero toggle.
+   */
+  codeMode: CodeMode
+  /**
+   * Optional quiet-zone override in modules (0 = automatic: 2 multi / 4 single;
+   * 6 recommended for remote desktop / VM to resist H.264 DCT ringing).
+   */
+  quietZone: number
   /**
    * Sub-pixel dithering: randomly shift each QR code by ±1px per frame to
    * break moiré patterns between the QR module grid and the camera sensor.
@@ -49,6 +61,32 @@ export interface TransferConfig {
    */
   ditherJitter: boolean
 }
+
+export type ScenarioPreset = keyof typeof profiles
+
+const labels: Record<ScenarioPreset, string> = {
+  phone: "手机扫码（默认）",
+  stable: "手持稳定",
+  recovery: "遮挡补偿",
+  remote: "远程桌面",
+  capture: "采集卡极速",
+  qr: "标准二维码",
+}
+
+function profile(id: ScenarioPreset) {
+  const p = profiles[id]
+  const codeMode: CodeMode = p.codeMode === "afgrid" ? "afgrid" : "qr"
+  return { ...p, codeMode, ditherJitter: false }
+}
+
+export const SCENARIO_PRESETS = (Object.keys(labels) as ScenarioPreset[]).map(id => {
+  const patch = profile(id)
+  const { codeMode, multiQr, symbolSize, fps, redundancyPct } = patch
+  return {
+    id, label: labels[id], patch,
+    blurb: `${codeMode === "afgrid" ? "AFGrid" : "QR"} · ${multiQr} 码 · ${symbolSize} B · ${fps} FPS · ${redundancyPct}% 冗余`,
+  }
+})
 
 /**
  * Speed presets bundle a (symbolSize, fps) pair into a single user-facing
@@ -60,29 +98,60 @@ export interface TransferConfig {
  * fps = 0 means "match every visible display refresh". Advancing more than
  * once between paints only discards optical symbols and inflates statistics.
  */
-export type SpeedPreset = "stable" | "fast" | "extreme" | "aggressive" | "turbo" | "max"
+export type SpeedPreset =
+  | "stable"
+  | "fast"
+  | "extreme"
+  | "aggressive"
+  | "v27"
+  | "afgrid125"
+  | "turbo"
+  | "max"
 
 /** AF2 protocol wire capacity for total raw content (4 TiB, §6/§15). */
 export const AF2_MAX_ORIGINAL_BYTES = 4 * 1024 * 1024 * 1024 * 1024
 
-/**
- * Current Web sender host cap.
- *
- * The preparation path is fully streamed (§9.3 single pass, one chunk in
- * memory at a time, play-time `stage_chunk`). Nevertheless this sender is
- * capped to the smallest bundled receiver budget (Web/WASM: 8 GiB): AF2 is a
- * one-way protocol with no capability handshake, so advertising the 1 TiB
- * chunk-table capacity would create valid broadcasts that a bundled receiver
- * silently cannot accept.
- */
+/** Default cap matches the smallest receiver. A native receiver must be
+ * explicitly selected for each larger transfer. Never persist this choice. */
 export const MAX_ORIGINAL_BYTES = 8 * 1024 * 1024 * 1024
 export const MAX_ORIGINAL_MIB = MAX_ORIGINAL_BYTES / (1024 * 1024)
 
-/**
- * Large-transfer confirmation threshold: content beyond this still sends
- * fine, but at typical optical throughputs (~0.5–2 MB/s) it takes a long
- * time — confirm before committing the user to it.
- */
+export const WEB_CHUNK_BYTES = 8 * 1024 * 1024
+export type ReceiverTarget = "universal" | "android" | "windows"
+export interface PlaybackStart {
+  firstChunk: number
+  target: ReceiverTarget
+  /** Per-playback protection only. Never saved over the user's settings. */
+  redundancyPct?: number
+}
+
+export function sendLimitBytes(target: ReceiverTarget = "universal"): number {
+  switch (target) {
+    case "android": return 16 * 1024 ** 3
+    case "windows": return 128 * 1024 ** 3
+    default: return MAX_ORIGINAL_BYTES
+  }
+}
+
+export function recommendedChunkBytes(totalRawBytes: number): number {
+  if (totalRawBytes <= 4 * 1024 * 1024) return 1024 * 1024
+  if (totalRawBytes <= 32 * 1024 * 1024) return 2 * 1024 * 1024
+  if (totalRawBytes <= 256 * 1024 * 1024) return 4 * 1024 * 1024
+  return WEB_CHUNK_BYTES
+}
+
+export function validPlaybackStart(
+  bytes: number,
+  start: PlaybackStart,
+  chunkBytes = WEB_CHUNK_BYTES,
+): boolean {
+  return Number.isSafeInteger(bytes) && bytes > 0 && bytes <= sendLimitBytes(start.target) &&
+    (start.redundancyPct === undefined || (Number.isInteger(start.redundancyPct) &&
+      start.redundancyPct >= 5 && start.redundancyPct <= 50)) &&
+    Number.isInteger(start.firstChunk) && start.firstChunk >= 0 &&
+    start.firstChunk < Math.ceil(bytes / chunkBytes)
+}
+
 export const LARGE_TRANSFER_BYTES = 256 * 1024 * 1024
 
 export interface SpeedPresetDef {
@@ -97,45 +166,59 @@ export interface SpeedPresetDef {
 export const SPEED_PRESETS: SpeedPresetDef[] = [
   {
     id: "stable",
-    label: "稳定（512B）",
-    symbolSize: 512,
+    label: "稳定（560B）",
+    symbolSize: 560,
     fps: 45,
-    blurb: "V16，最易扫",
+    blurb: "V16 紧凑满载（含完整 CRC-32），抗模糊/远程桌面最稳",
   },
   {
     id: "fast",
     label: "高速（896B）",
     symbolSize: 896,
     fps: 60,
-    blurb: "V22",
+    blurb: "V21",
   },
   {
     id: "extreme",
-    label: "极限（1008B）",
-    symbolSize: 1008,
+    label: "极限（1064B）",
+    symbolSize: 1064,
     fps: 60,
-    blurb: "V23",
+    blurb: "V23 紧凑满载",
   },
   {
     id: "aggressive",
-    label: "激进（1400B，默认）",
+    label: "经典（1400B）",
     symbolSize: 1400,
     fps: 60,
-    blurb: "V27，实测最快",
+    blurb: "V27（AF2 协议，需 v2.0 接收端）",
+  },
+  {
+    id: "v27",
+    label: "紧凑（1440B）",
+    symbolSize: 1440,
+    fps: 60,
+    blurb: "V27 紧凑满载（20B 帧头含完整 CRC-32），同码点大小吞吐最高",
+  },
+  {
+    id: "afgrid125",
+    label: "AFGrid 满载（1680B，默认）",
+    symbolSize: 1680,
+    fps: 60,
+    blurb: "AF-Grid 125×125 满载（RS(255,239) 抗噪，同 V27 密度 +16.6% 速率）",
   },
   {
     id: "turbo",
-    label: "极速（1904B）",
-    symbolSize: 1904,
+    label: "极速（1928B）",
+    symbolSize: 1928,
     fps: 60,
-    blurb: "V34，码密度极高",
+    blurb: "V32 紧凑满载，码密度极高",
   },
   {
     id: "max",
     label: "极限（2400B）",
     symbolSize: 2400,
     fps: 60,
-    blurb: "V39，接近上限",
+    blurb: "采集卡内录，需较高分辨率",
   },
 ]
 
@@ -145,19 +228,9 @@ export function presetForSymbolSize(symbolSize: number): SpeedPresetDef | null {
 }
 
 export const DEFAULT_CONFIG: TransferConfig = {
-  redundancyPct: 5,
-  fps: 60,
-  symbolSize: 1400,
+  ...profile("phone"),
   brightness: 1.0,
   autoOptimize: true,
-  // 4 = four codes tiled per frame (default). Multi-QR tiles N distinct symbols
-  // on screen per tick for ~N× throughput, at the cost of each code being
-  // smaller/harder to scan; the receiver has multi-QR decoding on by default.
-  // The UI exposes this as an on/off switch (on → 4, off → 1).
-  multiQr: 4,
-  // Sub-pixel dithering for moiré — off by default (can cause flicker on
-  // remote desktop / certain camera setups).
-  ditherJitter: false
 }
 
 /** localStorage key under which the sender's transfer config is persisted. */
@@ -177,7 +250,7 @@ export function loadConfig(): TransferConfig {
     const saved = JSON.parse(raw) as Partial<TransferConfig>
     // Merge over the defaults so a new field added in a later version picks up
     // its default instead of leaking through as undefined.
-    return normalizeConfig({ ...DEFAULT_CONFIG, ...saved })
+    return normalizeConfig({ ...DEFAULT_CONFIG, codeMode: "qr", ...saved })
   } catch {
     return { ...DEFAULT_CONFIG }
   }
@@ -210,13 +283,17 @@ export function normalizeConfig(config: TransferConfig): TransferConfig {
   const brightness = Number.isFinite(config.brightness)
     ? Math.min(1.5, Math.max(1, config.brightness))
     : DEFAULT_CONFIG.brightness
+  const quietZone = integer(config.quietZone, DEFAULT_CONFIG.quietZone, 0, 8)
+  const codeMode: CodeMode = config.codeMode === "afgrid" ? "afgrid" : "qr"
   return {
     redundancyPct,
     fps,
     symbolSize,
     brightness,
     autoOptimize: config.autoOptimize === true,
-    multiQr: config.multiQr === 4 ? 4 : 1,
+    multiQr: integer(config.multiQr, DEFAULT_CONFIG.multiQr, 1, 16),
+    codeMode,
+    quietZone,
     ditherJitter: config.ditherJitter === true,
   }
 }

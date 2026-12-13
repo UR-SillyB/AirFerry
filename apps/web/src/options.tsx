@@ -9,6 +9,8 @@ import {
   type Page,
   type PendingItem,
   type TransferConfig,
+  type PlaybackStart,
+  recommendedChunkBytes,
   loadConfig,
   saveConfig,
 } from "@/types"
@@ -17,16 +19,11 @@ import { SettingsPage } from "@/pages/SettingsPage"
 import { PlayPage } from "@/pages/PlayPage"
 import { StatsPage } from "@/pages/StatsPage"
 import {
-  ensureWasm,
-  SenderBuilderWasm,
-  type SenderSessionWasm,
-} from "@/wasm/loader"
-import {
   deleteCachedManifest,
   getCachedManifest,
   putCachedManifest,
 } from "@/lib/sender-cache"
-import { createChunkStager, type ChunkStager } from "@/lib/chunk-stager"
+import { createQrPlayback, type QrPlayback } from "@/lib/qr-playback"
 import { SettingsIcon } from "@/components/icons"
 import type { PreparedEntry } from "@/workers/compress.worker"
 import { itemsToFiles } from "@/lib/sender-path"
@@ -36,34 +33,55 @@ import "@/assets/app.css"
 const iconUrl = new URL("../assets/icon.png", import.meta.url).href
 
 function createCompressWorker(): Worker {
-  if (typeof globalThis !== "undefined" && (globalThis as any).__WORKER_CODE__) {
-    const blob = new Blob([(globalThis as any).__WORKER_CODE__], { type: "application/javascript" })
+  const g = globalThis as {
+    __WORKER_CODE__?: string
+    __AIRFERRY_STANDALONE__?: boolean
+    __WASM_TRANSFER_ENGINE__?: string
+  }
+  if (typeof g !== "undefined" && g.__WORKER_CODE__) {
+    // Standalone (file://) mode: the worker is a CLASSIC Blob worker, so it
+    // cannot fetch a sibling .wasm. Prepend the gate flag and re-expose the
+    // SAME base64 wasm constant the page already holds (the HTML carries it
+    // exactly once), so the worker's ensureWasm() goes straight
+    // base64 → init(buffer) with zero fetches.
+    const parts: string[] = []
+    if (g.__AIRFERRY_STANDALONE__) {
+      parts.push("globalThis.__AIRFERRY_STANDALONE__=true;")
+      if (g.__WASM_TRANSFER_ENGINE__) {
+        parts.push(
+          `globalThis.__WASM_TRANSFER_ENGINE__=${JSON.stringify(g.__WASM_TRANSFER_ENGINE__)};`
+        )
+      }
+    }
+    parts.push(g.__WORKER_CODE__)
+    const blob = new Blob([parts.join("\n")], { type: "text/javascript" })
     const url = URL.createObjectURL(blob)
-    return new Worker(url)
+    try {
+      return new Worker(url)
+    } finally {
+      URL.revokeObjectURL(url)
+    }
   }
   return new Worker(new URL("./workers/compress.worker.ts", import.meta.url), {
     type: "module",
   })
 }
 
-async function initializeCompressWorker(worker: Worker): Promise<void> {
-  worker.postMessage({ type: "wasm-init" })
-}
-
-/**
- * Streamed preparation payload: hash-only entry metadata + the chunk hash
- * table. Content bytes never cross this boundary — they stream into the WASM
- * sender chunk-by-chunk at play time via `stage_chunk` (bounded memory for
- * arbitrarily large transfers).
- */
 interface PreparedPayload {
   entries: PreparedEntry[]
-  chunkHashes: Uint8Array[]
-  chunkCount: number
   totalBytes: number
-  displayName: string
-  /** §9.3 cache hit: the worker skipped the whole read/hash/encode pass. */
+  cached: boolean
+}
+
+interface PrepareJob {
+  id: number
+  items: PendingItem[]
+  config: TransferConfig
+  start: PlaybackStart
+  chunkRawSize: number
+  bypassCache: boolean
   cachedManifestHex?: string
+  prepared?: PreparedPayload
 }
 
 export interface AppState {
@@ -71,25 +89,13 @@ export interface AppState {
   /** Page the settings screen was opened from; closing settings returns here. */
   settingsFrom: Page | null
   items: PendingItem[]
-  prepared: PreparedPayload | null
-  session: SenderSessionWasm | null
-  stager: ChunkStager | null
+  totalBytes: number
+  playback: QrPlayback | null
   config: TransferConfig
   initializing: boolean
   compressPhase: CompressPhase | null
   prepareProgress: PrepareProgress | null
   error: string | null
-}
-
-const freedSessions = new WeakSet<SenderSessionWasm>()
-function freeSenderSession(session: SenderSessionWasm | null | undefined): void {
-  if (!session || freedSessions.has(session)) return
-  freedSessions.add(session)
-  try {
-    session.free()
-  } catch (_) {
-    // Ignore double-free errors
-  }
 }
 
 export default function App() {
@@ -101,9 +107,8 @@ export default function App() {
     page: "select",
     settingsFrom: null,
     items: [],
-    prepared: null,
-    session: null,
-    stager: null,
+    totalBytes: 0,
+    playback: null,
     config: loadConfig(),
     initializing: false,
     compressPhase: null,
@@ -112,494 +117,257 @@ export default function App() {
   })
 
   const epoch = useRef(0)
-  const issuedEpoch = useRef(-1)
+  const jobRef = useRef<PrepareJob | null>(null)
   const workerRef = useRef<Worker | null>(null)
   const restartWorkerRef = useRef<() => void>(() => undefined)
-  const mountedRef = useRef(true)
-  const ownedSessionRef = useRef<SenderSessionWasm | null>(null)
-  const ownedStagerRef = useRef<ChunkStager | null>(null)
-  /** Latest probe-phase cache lookup, keyed by prepare jobId. */
-  const cachedManifestRef = useRef<{ jobId: number; hex: string } | null>(null)
-  const prepareProgressGate = useRef(createPrepareProgressGate())
-  /** One-shot cache bypass used when a cached manifest fails to build. */
-  const forceCacheMissJobRef = useRef<number | null>(null)
-  // Latest session builder. The worker "done" handler lives in a mount-time
-  // effect closure, so it must call through this ref to see fresh config.
-  const startPlaybackRef = useRef<(p: PreparedPayload, startEpoch: number) => Promise<void>>(
-    async () => undefined
-  )
+  const stopWorkerRef = useRef<() => void>(() => undefined)
+  const ownedPlayback = useRef<QrPlayback | null>(null)
+  const lastStart = useRef<PlaybackStart>({ target: "universal", firstChunk: 0 })
+  const progressGate = useRef(createPrepareProgressGate())
 
-  const releaseOwnedSession = useCallback(() => {
-    const s = ownedSessionRef.current
-    if (s) {
-      ownedSessionRef.current = null
-      freeSenderSession(s)
+  const cancelPlayback = useCallback(() => {
+    jobRef.current = null
+    ownedPlayback.current?.dispose()
+    ownedPlayback.current = null
+  }, [])
+
+  const beginPrepare = useCallback((
+    items: PendingItem[],
+    config: TransferConfig,
+    start: PlaybackStart,
+    bypassCache = false
+  ) => {
+    const worker = workerRef.current
+    if (!worker) {
+      setState((s) => ({
+        ...s, initializing: false, compressPhase: null, prepareProgress: null,
+        error: s.error ?? "文件处理线程尚未就绪，请重试",
+      }))
+      return
     }
-    const st = ownedStagerRef.current
-    if (st) {
-      ownedStagerRef.current = null
-      st.dispose()
+
+    const rawTotal = items.reduce(
+      (sum, item) => sum + (item.kind === "file"
+        ? item.file.size : new TextEncoder().encode(item.content).length),
+      0
+    )
+    const chunkRawSize = recommendedChunkBytes(rawTotal)
+    const job: PrepareJob = { id: ++epoch.current, items, config, start, chunkRawSize, bypassCache }
+    jobRef.current = job
+    lastStart.current = start
+    setState((s) => ({
+      ...s,
+      page: "select",
+      playback: null,
+      totalBytes: 0,
+      initializing: false,
+      compressPhase: "reading",
+      prepareProgress: null,
+      error: null,
+    }))
+
+    // Reuse the same codec policy during preparation and every later chunk read.
+    const channelBps = Math.round(
+      config.symbolSize * (config.fps || 60) * Math.max(1, config.multiQr || 1)
+    )
+    const forceFull = rawTotal <= chunkRawSize
+    const encodeParams = { channelBps, forceFull, chunkRawSize, ...start }
+    if (items.length === 1 && items[0].kind === "text") {
+      worker.postMessage({ jobId: job.id, text: items[0].content, name: items[0].name, encodeParams })
+    } else {
+      worker.postMessage({ jobId: job.id, files: itemsToFiles(items), encodeParams })
     }
   }, [])
 
-  // The worker-error handler lives in a mount-time effect closure (empty
-  // deps), so it must call through this ref to release a live playback
-  // session instead of capturing the callback.
-  const releaseOwnedSessionRef = useRef(releaseOwnedSession)
-  releaseOwnedSessionRef.current = releaseOwnedSession
-
   useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      releaseOwnedSession()
-    }
-  }, [releaseOwnedSession])
-
-  useEffect(() => {
-    if (typeof window === "undefined") return
     let worker: Worker | null = null
-    let disposed = false
-    const handler = (e: MessageEvent) => {
-      const msg = e.data
-      if (!msg || typeof msg.phase !== "string") return
-      if (typeof msg.jobId === "number") {
-        if (msg.jobId !== epoch.current || issuedEpoch.current !== epoch.current) return
-      } else if (issuedEpoch.current !== epoch.current) {
-        return
-      }
+    let encoderWorker: Worker | null = null
+
+    const handler = ({ data: msg }: MessageEvent) => {
+      const job = jobRef.current
+      const instance = worker
+      if (!job || !instance || msg?.jobId !== job.id || typeof msg.phase !== "string") return
 
       if (msg.phase === "error") {
-        issuedEpoch.current = -1
+        cancelPlayback()
         setState((s) => ({
-          ...s,
-          compressPhase: null,
-          prepareProgress: null,
+          ...s, initializing: false, compressPhase: null, prepareProgress: null,
           error: msg.message || "文件准备失败",
         }))
         return
       }
 
-      if (msg.phase === "reading") {
-        setState((s) => ({
-          ...s,
-          compressPhase: "reading",
-          prepareProgress: null,
-          error: null,
-        }))
-        return
-      }
-
       if (msg.phase === "probe") {
-        // Metadata-only probe finished (no disk reads yet): decide whether
-        // the §9.3 resend cache can skip the whole content pass.
-        const worker = workerRef.current
-        if (!worker) return
-        const jobId = msg.jobId as number
-        const probeEntries = msg.entries as PreparedEntry[]
-        if (forceCacheMissJobRef.current === jobId) {
-          forceCacheMissJobRef.current = null
-          cachedManifestRef.current = null
-          worker.postMessage({ type: "prepareContinue", jobId, useCache: false })
+        // The metadata-only probe lets a resend skip the content hash pass.
+        if (job.bypassCache) {
+          instance.postMessage({ type: "prepareContinue", jobId: job.id, useCache: false })
           return
         }
+        const entries: PreparedEntry[] = msg.entries
         void (async () => {
-          let useCache = false
-          let hit: { jobId: number; hex: string } | null = null
-          try {
-            const cached = await getCachedManifest(probeEntries, 8 * 1024 * 1024)
-            if (cached && cached.chunkRawSize === 8 * 1024 * 1024) {
-              hit = { jobId, hex: cached.manifestHex }
-              useCache = true
-            }
-          } catch {
-            /* cache is advisory */
-          }
-          if (disposed || workerRef.current !== worker ||
-              epoch.current !== jobId || issuedEpoch.current !== jobId) return
-          cachedManifestRef.current = hit
-          worker.postMessage({ type: "prepareContinue", jobId, useCache })
+          const cached = await getCachedManifest(entries, job.chunkRawSize).catch(() => null)
+          if (jobRef.current !== job || worker !== instance) return
+          job.cachedManifestHex = cached?.chunkRawSize === job.chunkRawSize
+            ? cached.manifestHex : undefined
+          instance.postMessage({
+            type: "prepareContinue", jobId: job.id, useCache: job.cachedManifestHex !== undefined,
+          })
         })()
         return
       }
 
       if (msg.phase === "progress") {
-        // Worker emits chunk counters; the gate keeps at most one paint per 150 ms
-        // and discards stale/malformed counters before touching React state.
-        const progress = prepareProgressGate.current(msg, epoch.current, issuedEpoch.current)
-        if (!progress) return
-        setState((s) => ({ ...s, prepareProgress: progress }))
+        const progress = progressGate.current(msg, job.id, job.id)
+        if (progress) setState((s) => ({ ...s, prepareProgress: progress }))
         return
       }
 
       if (msg.phase === "done") {
-        issuedEpoch.current = -1
-        const cacheRef = cachedManifestRef.current
-        const cacheHit =
-          msg.cached === true && cacheRef != null && cacheRef.jobId === msg.jobId
-            ? cacheRef.hex
-            : undefined
-        const payload: PreparedPayload = {
-          entries: msg.entries as PreparedEntry[],
-          chunkHashes: msg.chunkHashes as Uint8Array[],
-          chunkCount: Number(msg.chunkCount) || 0,
-          totalBytes: msg.totalBytes as number,
-          displayName: msg.displayName as string,
-          cachedManifestHex: cacheHit,
-        }
+        job.prepared = { entries: msg.entries, totalBytes: msg.totalBytes, cached: msg.cached === true }
         setState((s) => ({
-          ...s,
-          prepared: payload,
-          compressPhase: null,
-          prepareProgress: null,
-          error: null,
+          ...s, initializing: true, compressPhase: null, prepareProgress: null, error: null,
         }))
-        // Files are ready — build the encoder session and jump straight to the
-        // QR play page (no intermediate params step in the main flow).
-        void startPlaybackRef.current(payload, epoch.current)
+        instance.postMessage({
+          type: "startPlayback",
+          jobId: job.id,
+          symbolSize: job.config.symbolSize,
+          redundancyPct: job.start.redundancyPct ?? job.config.redundancyPct,
+          codeMode: job.config.codeMode,
+          cachedManifestHex: job.prepared.cached ? job.cachedManifestHex : undefined,
+        })
+        return
+      }
+
+      if (msg.phase === "playbackReady" && job.prepared) {
+        const { entries, totalBytes } = job.prepared
+        const playback = createQrPlayback(instance, job.id)
+        ownedPlayback.current = playback
+        setState((s) => ({ ...s, playback, totalBytes, page: "play", initializing: false }))
+        if (typeof msg.manifestHex === "string") {
+          void putCachedManifest(entries, msg.manifestHex, job.chunkRawSize).catch(() => undefined)
+          job.prepared = undefined
+        }
+        return
+      }
+
+      if (msg.phase === "playbackError") {
+        const message = String(msg.message)
+        const changed = msg.kind === "stage" && /hash mismatch|disagree with the manifest/i.test(message)
+        const prepared = job.prepared
+        if ((changed || msg.kind === "cache") && prepared?.cached && !job.bypassCache) {
+          // A cache hit can be stale even when a file kept its size and mtime.
+          // Retry once with a fresh read and replace the stale manifest.
+          ownedPlayback.current?.dispose()
+          ownedPlayback.current = null
+          setState((s) => ({
+            ...s, playback: null, page: "select", initializing: true, error: null,
+          }))
+          void (async () => {
+            await deleteCachedManifest(prepared.entries, job.chunkRawSize).catch(() => undefined)
+            if (jobRef.current !== job || worker !== instance) return
+            beginPrepare(job.items, job.config, job.start, true)
+          })()
+          return
+        }
+        cancelPlayback()
+        let error = `编码器错误：${message}`
+        if (changed) error = "源文件内容已发生变化，请重新选择并发送"
+        else if (msg.kind === "stage") error = `分块准备失败，请重新发送。${message}`
+        setState((s) => ({
+          ...s, playback: null, page: "select", initializing: false, error,
+        }))
       }
     }
 
     const failWorker = (message: string) => {
-      if (disposed) return
-      // A crashed worker orphans any LIVE streamed playback: the stager keeps
-      // posting stage requests into a terminated worker and the render loop
-      // spins on AF2_CHUNK_NOT_STAGED forever — a frozen QR stream the
-      // receiver can never complete, with no send-side error surfaced. Tear
-      // the session down with an actionable message; the restart below
-      // re-arms the worker for the next prepare pass.
-      if (ownedSessionRef.current != null) {
-        releaseOwnedSessionRef.current()
-        setState((s) => ({
-          ...s,
-          session: null,
-          stager: null,
-          page: "select",
-          compressPhase: null,
-          error: `文件处理线程崩溃，播放已停止: ${message}。请重新发送。`,
-        }))
-      } else {
-        setState((s) => ({
-          ...s,
-          compressPhase: null,
-          error: `文件处理线程错误: ${message}，正在重启…`,
-        }))
-      }
-      startWorker()
+      const playing = ownedPlayback.current !== null
+      cancelPlayback()
+      stopWorker()
+      setState((s) => ({
+        ...s,
+        playback: null,
+        page: playing ? "select" : s.page,
+        initializing: false,
+        compressPhase: null,
+        prepareProgress: null,
+        error: `文件处理线程错误，请重新发送。${message}`,
+      }))
     }
-
     const errorHandler = (e: ErrorEvent) => {
       e.preventDefault()
-      failWorker(e.message || "worker crashed")
+      failWorker(e.message)
     }
-    const messageErrorHandler = () => failWorker("无法解析 worker 消息")
-    const startWorker = () => {
+    const messageErrorHandler = () => failWorker("无法解析 Worker 消息")
+    const stopWorker = () => {
       worker?.removeEventListener("message", handler)
       worker?.removeEventListener("error", errorHandler)
       worker?.removeEventListener("messageerror", messageErrorHandler)
       worker?.terminate()
+      worker = null
+      workerRef.current = null
+      encoderWorker?.terminate()
+      encoderWorker = null
+    }
+    const startWorker = () => {
+      stopWorker()
       try {
         worker = createCompressWorker()
         workerRef.current = worker
         worker.addEventListener("message", handler)
         worker.addEventListener("error", errorHandler)
         worker.addEventListener("messageerror", messageErrorHandler)
-        void initializeCompressWorker(worker).catch((e) =>
-          failWorker(e instanceof Error ? e.message : String(e))
-        )
-      } catch (e) {
-        worker = null
-        workerRef.current = null
-        setState((s) => ({
-          ...s,
-          compressPhase: null,
-          error: `无法启动文件处理线程: ${e instanceof Error ? e.message : String(e)}`,
-        }))
+        // Dedicated sibling worker for off-thread chunk compression so multi-second
+        // WASM xz/zstd runs never block 60/120fps QR rendering on the playback thread.
+        if (typeof MessageChannel !== "undefined") {
+          try {
+            encoderWorker = createCompressWorker()
+            const channel = new MessageChannel()
+            encoderWorker.addEventListener("error", () => {
+              // Helper worker crashed/OOM'd: tell playback worker to release
+              // pending encodes and fall back to inline encoding instead of hanging.
+              worker?.postMessage({ type: "detachEncoderPort" })
+              encoderWorker?.terminate()
+              encoderWorker = null
+            })
+            worker.postMessage({ type: "attachEncoderPort", port: channel.port1 }, [channel.port1])
+            encoderWorker.postMessage({ type: "encoderRole", port: channel.port2 }, [channel.port2])
+          } catch {
+            encoderWorker?.terminate()
+            encoderWorker = null
+          }
+        }
+      } catch (error) {
+        failWorker(String(error))
       }
     }
     restartWorkerRef.current = startWorker
+    stopWorkerRef.current = stopWorker
     startWorker()
     return () => {
-      disposed = true
       restartWorkerRef.current = () => undefined
-      worker?.terminate()
-      workerRef.current = null
+      stopWorkerRef.current = () => undefined
+      cancelPlayback()
+      stopWorker()
     }
-  }, [])
+  }, [beginPrepare, cancelPlayback])
 
   const onItemsChange = useCallback((items: PendingItem[]) => {
-    releaseOwnedSession()
-    epoch.current += 1
-    forceCacheMissJobRef.current = null
-    cachedManifestRef.current = null
-    if (issuedEpoch.current >= 0) restartWorkerRef.current()
-    issuedEpoch.current = -1
+    const wasActive = jobRef.current !== null
+    cancelPlayback()
+    if (wasActive) stopWorkerRef.current()
     setState((s) => ({
-      ...s,
-      items,
-      prepared: null,
-      session: null,
-      stager: null,
-      compressPhase: null,
-      prepareProgress: null,
-      error: null,
+      ...s, items, totalBytes: 0, playback: null, initializing: false,
+      compressPhase: null, prepareProgress: null, error: null,
     }))
-  }, [releaseOwnedSession])
+  }, [cancelPlayback])
 
-  const startPlaybackWithPayload = useCallback(async (p: PreparedPayload, startEpoch: number) => {
-    const cfg = state.config
-    const chunkRawSize = 8 * 1024 * 1024
-    const retryPrepareWithoutCache = (): boolean => {
-      const worker = workerRef.current
-      const items = state.items
-      if (!worker || items.length === 0) return false
-      epoch.current += 1
-      const retryEpoch = epoch.current
-      issuedEpoch.current = retryEpoch
-      forceCacheMissJobRef.current = retryEpoch
-      cachedManifestRef.current = null
-      releaseOwnedSession()
-      setState((s) => ({
-        ...s,
-        prepared: null,
-        session: null,
-        stager: null,
-        page: "select",
-        initializing: false,
-        compressPhase: "reading",
-        prepareProgress: null,
-        error: null,
-      }))
-      const channelBps = Math.round(
-        cfg.symbolSize * (cfg.fps || 60) * Math.max(1, cfg.multiQr || 1)
-      )
-      const forceFull = items.reduce(
-        (sum, it) =>
-          sum +
-          (it.kind === "file"
-            ? it.file.size
-            : new TextEncoder().encode(it.content).length),
-        0
-      ) <= chunkRawSize
-      const encodeParams = { channelBps, forceFull }
-      if (items.length === 1 && items[0].kind === "text") {
-        worker.postMessage({
-          jobId: retryEpoch,
-          text: items[0].content,
-          name: items[0].name,
-          encodeParams,
-        })
-      } else {
-        worker.postMessage({
-          jobId: retryEpoch,
-          files: itemsToFiles(items),
-          encodeParams,
-        })
-      }
-      return true
-    }
-    setState((s) => ({ ...s, initializing: true, error: null }))
-    try {
-      await ensureWasm()
-      if (!mountedRef.current || epoch.current !== startEpoch) {
-        if (mountedRef.current) {
-          setState((s) => ({ ...s, initializing: false }))
-        }
-        return
-      }
-      // Streamed build: only kind/path/size + BLAKE3 digests cross into the
-      // core — the canonical stream never materializes (bounded memory).
-      // Content reaches the sender per chunk at play time via stage_chunk.
-      const buildFromMeta = () => {
-        const builder = new SenderBuilderWasm()
-        for (const en of p.entries) {
-          builder.add_meta(en.kind, en.path, en.size, en.hash)
-        }
-        for (const h of p.chunkHashes) {
-          builder.add_chunk_hash(h)
-        }
-        return builder
-      }
-      const buildFromCachedMeta = () => {
-        const builder = new SenderBuilderWasm()
-        for (const en of p.entries) {
-          builder.add_cached_meta(en.kind, en.path, en.size)
-        }
-        return builder
-      }
-      let session: SenderSessionWasm | null = null
-      if (p.cachedManifestHex) {
-        // Probe-phase cache hit: the worker already skipped the content
-        // pass. If the cached manifest itself is unusable, retry the prepare
-        // once with cache bypass rather than attempting to build from the
-        // probe's intentionally-empty hash placeholders.
-        try {
-          session = buildFromCachedMeta().build_streamed_cached(
-            p.cachedManifestHex,
-            cfg.symbolSize,
-            chunkRawSize,
-            cfg.redundancyPct
-          )
-        } catch (e) {
-          console.warn("cached manifest unusable, retrying full prepare:", e)
-          // A cache-hit worker intentionally skipped the content pass, so
-          // p.entries/p.chunkHashes contain probe placeholders and CANNOT be
-          // used for a metadata rebuild here. Start one fresh prepare job and
-          // bypass the cache exactly once; that job will read/hash/encode the
-          // sources and overwrite the bad cache entry with a valid manifest.
-          if (!retryPrepareWithoutCache()) throw e
-          return
-        }
-      }
-      if (!session) {
-        session = buildFromMeta().build_streamed(
-          cfg.symbolSize,
-          chunkRawSize,
-          cfg.redundancyPct
-        )
-        try {
-          await putCachedManifest(p.entries, session.manifest_json(), chunkRawSize)
-        } catch {
-          // advisory
-        }
-      }
-      if (!mountedRef.current || epoch.current !== startEpoch) {
-        freeSenderSession(session)
-        releaseOwnedSession()
-        if (mountedRef.current) {
-          setState((s) => ({ ...s, session: null, initializing: false }))
-        }
-        return
-      }
-      releaseOwnedSession()
-      ownedSessionRef.current = session
-      // Play-time chunk staging: the prepare worker still holds the item
-      // sources + chunk plan; startEpoch doubles as the stage request's
-      // currency guard (it equals the prepare jobId).
-      const worker = workerRef.current
-      const stager =
-        worker && p.chunkCount > 0
-          ? createChunkStager({
-              worker,
-              session,
-              jobId: startEpoch,
-              chunkCount: p.chunkCount,
-              isLive: () =>
-                mountedRef.current &&
-                epoch.current === startEpoch &&
-                ownedSessionRef.current === session &&
-                workerRef.current === worker,
-              onFatal: (message) => {
-                if (epoch.current !== startEpoch) return
-                // A stage can only fail terminally when the source bytes
-                // disagree with the prepare-time manifest hashes (file
-                // modified/moved between prepare and playback) or its slice
-                // read failed — either way continuing is pointless: every
-                // later stage of this session would fail the same gate.
-                // Tear the session down with an actionable message instead
-                // of an endless stage-retry loop.
-                const changed =
-                  /hash mismatch|disagree with the manifest/i.test(message)
-                if (changed && p.cachedManifestHex) {
-                  // Metadata cache fingerprints can be stale when content was
-                  // rewritten without changing size/mtime. Evict the poisoned
-                  // entry and transparently perform one real read/hash pass.
-                  releaseOwnedSession()
-                  setState((s) => ({
-                    ...s,
-                    session: null,
-                    stager: null,
-                    page: "select",
-                    initializing: true,
-                    error: null,
-                  }))
-                  void (async () => {
-                    await deleteCachedManifest(p.entries, chunkRawSize)
-                    if (epoch.current !== startEpoch) return
-                    if (!retryPrepareWithoutCache()) {
-                      setState((s) => ({
-                        ...s,
-                        initializing: false,
-                        error: "缓存校验失败，且文件处理线程不可用，请重新发送",
-                      }))
-                    }
-                  })()
-                  return
-                }
-                const userMessage = changed
-                  ? "源文件内容与准备传输时不一致（可能已被修改），请重新选择并发送"
-                  : `分块读取失败（源文件可能已被移动或修改），请重新发送。${message}`
-                releaseOwnedSession()
-                setState((s) => ({
-                  ...s,
-                  session: null,
-                  stager: null,
-                  page: "select",
-                  error: userMessage,
-                  initializing: false,
-                }))
-              },
-            })
-          : null
-      if (stager) {
-        ownedStagerRef.current = stager
-      }
-      setState((s) => ({ ...s, session, stager, page: "play", initializing: false }))
-    } catch (e: any) {
-      console.error("WASM session creation failed:", e)
-      setState((s) => ({
-        ...s,
-        initializing: false,
-        error: `编码器初始化失败: ${e?.message || e}`,
-      }))
-    }
-  }, [state.config, state.items, releaseOwnedSession])
-
-  startPlaybackRef.current = startPlaybackWithPayload
-
-  const onPlay = useCallback(() => {
-    const items = state.items
-    if (items.length === 0) return
-    if (state.compressPhase != null || state.initializing) return
-    const worker = workerRef.current
-    if (!worker) {
-      setState((s) => ({ ...s, error: "文件处理线程尚未就绪，请重试" }))
-      return
-    }
-    epoch.current += 1
-    const e = epoch.current
-    issuedEpoch.current = e
-    releaseOwnedSession()
-    setState((s) => ({
-      ...s,
-      session: null,
-      stager: null,
-      compressPhase: "reading",
-      prepareProgress: null,
-      error: null,
-    }))
-    // Balanced-encode params captured NOW (from the live config): the worker
-    // reuses them verbatim for every play-time re-stage — determinism keeps
-    // the staged encoded_hash (and thus the chunk object_id) stable.
-    const channelBps = Math.round(
-      state.config.symbolSize * (state.config.fps || 60) * Math.max(1, state.config.multiQr || 1)
-    )
-    const forceFull = items.reduce(
-      (s, it) => s + (it.kind === "file" ? it.file.size : new TextEncoder().encode(it.content).length),
-      0
-    ) <= 8 * 1024 * 1024
-    const encodeParams = { channelBps, forceFull }
-    if (items.length === 1 && items[0].kind === "text") {
-      worker.postMessage({
-        jobId: e,
-        text: items[0].content,
-        name: items[0].name,
-        encodeParams,
-      })
-    } else {
-      worker.postMessage({ jobId: e, files: itemsToFiles(items), encodeParams })
-    }
-  }, [state.items, state.compressPhase, state.initializing, state.config, releaseOwnedSession])
+  const onPlay = useCallback((start: PlaybackStart = { target: "universal", firstChunk: 0 }) => {
+    if (state.items.length === 0 || state.compressPhase != null || state.initializing) return
+    const wasActive = jobRef.current !== null
+    cancelPlayback()
+    if (wasActive || !workerRef.current) restartWorkerRef.current()
+    beginPrepare(state.items, state.config, start)
+  }, [state.items, state.compressPhase, state.initializing, state.config, cancelPlayback, beginPrepare])
 
   const updateConfig = useCallback(
     (patch: Partial<TransferConfig>) =>
@@ -612,34 +380,62 @@ export default function App() {
   )
 
   const stopPlayback = useCallback(() => {
-    setState((s) => ({
-      ...s,
-      page: "stats",
-      initializing: false,
-      error: null,
-    }))
-  }, [])
+    // Terminate outstanding work and release the worker's WASM and chunk cache.
+    // The disposed playback object retains the last presented statistics.
+    cancelPlayback()
+    stopWorkerRef.current()
+    setState((s) => ({ ...s, page: "stats", initializing: false, error: null }))
+  }, [cancelPlayback])
+
+  const settingsEncoderSnapRef = useRef<{
+    codeMode: TransferConfig["codeMode"]
+    symbolSize: number
+    redundancyPct: number
+  } | null>(null)
 
   const openSettings = useCallback(() => {
-    setState((s) => ({ ...s, settingsFrom: s.page, page: "settings" }))
+    if (jobRef.current && !ownedPlayback.current) return
+    ownedPlayback.current?.pause()
+    setState((s) => {
+      settingsEncoderSnapRef.current =
+        s.page === "play"
+          ? {
+              codeMode: s.config.codeMode,
+              symbolSize: s.config.symbolSize,
+              redundancyPct: s.config.redundancyPct,
+            }
+          : null
+      return { ...s, settingsFrom: s.page, page: "settings" }
+    })
   }, [])
 
   const closeSettings = useCallback(() => {
+    const snap = settingsEncoderSnapRef.current
+    settingsEncoderSnapRef.current = null
+    const needRestart =
+      state.settingsFrom === "play" &&
+      snap !== null &&
+      (snap.codeMode !== state.config.codeMode ||
+        snap.symbolSize !== state.config.symbolSize ||
+        snap.redundancyPct !== state.config.redundancyPct)
+    if (needRestart && state.items.length > 0) {
+      cancelPlayback()
+      restartWorkerRef.current()
+      setState((s) => ({ ...s, settingsFrom: null, page: "select" }))
+      beginPrepare(state.items, state.config, lastStart.current)
+      return
+    }
     setState((s) => ({ ...s, page: s.settingsFrom ?? "select", settingsFrom: null }))
-  }, [])
+  }, [state.settingsFrom, state.config, state.items, cancelPlayback, beginPrepare])
 
   const closeStats = useCallback(() => {
-    releaseOwnedSession()
+    const wasActive = jobRef.current !== null
+    cancelPlayback()
+    if (wasActive) stopWorkerRef.current()
     setState((s) => ({
-      ...s,
-      session: null,
-      stager: null,
-      page: "select",
-      prepared: null,
-      initializing: false,
-      error: null,
+      ...s, playback: null, totalBytes: 0, page: "select", initializing: false, error: null,
     }))
-  }, [releaseOwnedSession])
+  }, [cancelPlayback])
 
   const busyLabel =
     state.compressPhase === "reading"
@@ -650,22 +446,26 @@ export default function App() {
       ? "正在准备编码…"
       : null
 
-  // Step-bar navigation: every finished step is clickable to go back /
-  // forward between the pages of the CURRENT transfer session. Guarded while
-  // a preparation pass runs (reading / encoder init) so the clicks cannot
-  // race startPlaybackWithPayload's epoch checks.
+  // Navigation away from playback pauses the queue; returning resumes it.
+  // The stop button releases the worker and replay prepares a fresh session.
   const stepsBusy = state.compressPhase != null || state.initializing
-  const canPlay = state.session != null && state.prepared != null
+  const canPlay = state.playback != null
   const gotoSelect = () => {
     if (stepsBusy || state.page === "select") return
+    ownedPlayback.current?.pause()
     setState((s) => ({ ...s, page: "select" }))
   }
   const gotoPlay = () => {
     if (stepsBusy || !canPlay || state.page === "play") return
+    if (!ownedPlayback.current) {
+      onPlay(lastStart.current)
+      return
+    }
     setState((s) => ({ ...s, page: "play" }))
   }
   const gotoStats = () => {
-    if (stepsBusy || state.session == null || state.page === "stats") return
+    if (stepsBusy || state.playback == null || state.page === "stats") return
+    ownedPlayback.current?.pause()
     setState((s) => ({ ...s, page: "stats" }))
   }
 
@@ -681,6 +481,7 @@ export default function App() {
         {state.page !== "settings" && (
           <button
             type="button"
+            disabled={stepsBusy}
             className="btn secondary btn-sm settings-btn"
             onClick={openSettings}
             title="传输设置"
@@ -693,7 +494,7 @@ export default function App() {
       {state.page !== "settings" && (
         <div className="steps">
           <div
-            className={`step ${state.page === "select" ? "active" : state.session ? "done" : ""} ${
+            className={`step ${state.page === "select" ? "active" : state.playback ? "done" : ""} ${
               stepsBusy || state.page === "select" ? "disabled" : ""
             }`}
             onClick={gotoSelect}
@@ -720,12 +521,12 @@ export default function App() {
           <div className="step-line" />
           <div
             className={`step ${state.page === "stats" ? "active" : ""} ${
-              stepsBusy || state.session == null || state.page === "stats" ? "disabled" : ""
+              stepsBusy || state.playback == null || state.page === "stats" ? "disabled" : ""
             }`}
             onClick={gotoStats}
             role="button"
-            aria-disabled={stepsBusy || state.session == null || state.page === "stats"}
-            title={state.session ? "查看传输统计" : "尚未开始传输"}
+            aria-disabled={stepsBusy || state.playback == null || state.page === "stats"}
+            title={state.playback ? "查看传输统计" : "尚未开始传输"}
           >
             <span className="step-dot">3</span>
             <span className="step-label">传输统计</span>
@@ -740,9 +541,11 @@ export default function App() {
         )}
         {state.page === "select" && (
           <FileSelectPage
+            worker={workerRef.current}
             items={state.items}
             onItemsChange={onItemsChange}
             onPlay={onPlay}
+            config={state.config}
             busyLabel={busyLabel}
           />
         )}
@@ -753,19 +556,18 @@ export default function App() {
             onBack={closeSettings}
           />
         )}
-        {state.page === "play" && state.session && state.prepared && (
+        {state.page === "play" && state.playback && (
           <PlayPage
-            session={state.session}
-            stager={state.stager}
+            playback={state.playback}
             config={state.config}
-            totalBytes={state.prepared.totalBytes}
+            totalBytes={state.totalBytes}
             onStop={stopPlayback}
           />
         )}
-        {state.page === "stats" && state.session && (
+        {state.page === "stats" && state.playback && (
           <StatsPage
-            session={state.session}
-            fileSize={state.prepared?.totalBytes ?? 0}
+            stats={state.playback.stats()}
+            fileSize={state.totalBytes}
             onClose={closeStats}
           />
         )}

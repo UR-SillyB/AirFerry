@@ -13,12 +13,17 @@
 
 use af2::{Af2Sender, SenderConfig, SenderError};
 
-/// Upper bound on simultaneously rendered QR tiles (matches the web sender).
-pub const MAX_UI_QR_COUNT: usize = 4;
+/// Upper bound on simultaneously rendered optical code tiles (1..=16).
+pub const MAX_UI_QR_COUNT: usize = 16;
 const MAX_QR_SIDE_MODULES: usize = 177;
 /// Scratch capacity for one packed batch: count word + per-tile side+matrix.
 pub const QR_BATCH_MAX_BYTES: usize =
     4 + MAX_UI_QR_COUNT * (4 + MAX_QR_SIDE_MODULES * MAX_QR_SIDE_MODULES);
+
+/// Optical code rendering mode on the sender (receivers auto-detect both).
+pub const CODE_MODE_QR: u8 = CodeMode::Qr as u8;
+pub const CODE_MODE_AF_GRID: u8 = CodeMode::AfGrid as u8;
+use qr_protocol::CodeMode;
 
 /// Error from [`SenderSession::next_qr_batch`]. `NotStaged` carries the chunk
 /// index the host must stage before retrying (the failed call has no side
@@ -34,6 +39,7 @@ pub enum NextQrError {
 /// the receiver session).
 pub struct SenderSession {
     inner: Af2Sender,
+    code_mode: CodeMode,
     frames_emitted: u64,
     bytes_emitted: u64,
     start_ms: u64,
@@ -52,14 +58,34 @@ impl SenderSession {
         let manifest =
             af2::manifest::build_manifest_from_hashes(metas, config.chunk_raw_size, chunk_hashes)
                 .map_err(|e| format!("AF2 streamed manifest build failed: {e}"))?;
-        let inner = Af2Sender::from_manifest_streamed(manifest, config)
+        let mut inner = Af2Sender::from_manifest_streamed(manifest, config)
             .map_err(|e| format!("AF2 streamed sender build failed: {e}"))?;
+        inner.enable_inline_fec();
         Ok(Self {
             inner,
+            code_mode: CodeMode::Qr,
             frames_emitted: 0,
             bytes_emitted: 0,
             start_ms: crate::time::now_ms(),
         })
+    }
+
+    pub fn set_code_mode(&mut self, mode: u8) {
+        self.code_mode = CodeMode::from_host(mode);
+    }
+
+    pub fn code_mode(&self) -> u8 {
+        self.code_mode as u8
+    }
+
+    pub fn set_start_chunk(&mut self, index: u32) -> Result<(), String> {
+        self.inner
+            .set_start_chunk(index)
+            .map_err(|e| format!("AF2 set_start_chunk({index}) failed: {e}"))
+    }
+
+    pub fn first_pass_position(&self) -> u64 {
+        self.inner.first_pass_position()
     }
 
     pub fn transfer_id_hex(&self) -> String {
@@ -106,11 +132,9 @@ impl SenderSession {
             };
             self.frames_emitted = self.frames_emitted.saturating_add(1);
             self.bytes_emitted = self.bytes_emitted.saturating_add(frame_bytes.len() as u64);
-            let matrix = qr_protocol::qr_render::encode(&frame_bytes)
-                .map_err(|e| NextQrError::Failed(format!("qr encode failed: {e:?}")))?;
-            debug_assert!(matrix.size <= MAX_QR_SIDE_MODULES);
-            out.extend_from_slice(&(matrix.size as u32).to_le_bytes());
-            out.extend(matrix.modules.iter().map(|&dark| dark as u8));
+            let size = self.code_mode.encode_append_packed(&frame_bytes, &mut out)
+                .map_err(|e| NextQrError::Failed(format!("optical encode failed: {e:?}")))?;
+            debug_assert!(size <= MAX_QR_SIDE_MODULES);
             produced += 1;
         }
         out[..4].copy_from_slice(&produced.to_le_bytes());
@@ -140,6 +164,10 @@ impl SenderSession {
     /// during bootstrap. Hosts prefetch the next chunk from this.
     pub fn current_chunk_index(&self) -> Option<u32> {
         self.inner.current_chunk_index()
+    }
+
+    pub fn next_chunk_index(&self) -> u32 {
+        self.inner.next_chunk_index()
     }
 
     /// 1-based broadcast epoch.
@@ -190,7 +218,7 @@ pub fn encode_chunk_balanced_packed(raw: &[u8], channel_bps: u64, force_full: bo
 
 /// Parse a packed hash table (`32 × N` bytes) into position-indexed digests.
 pub fn parse_hash_table(bytes: &[u8]) -> Result<Vec<[u8; 32]>, String> {
-    if bytes.len() % 32 != 0 {
+    if !bytes.len().is_multiple_of(32) {
         return Err(format!(
             "hash table length {} is not a multiple of 32",
             bytes.len()

@@ -1,7 +1,7 @@
 //! `QRCode` need a way to define if they are readable, using a
 //! scoring system. The lesser, the better.
 
-#![warn(missing_docs)]
+#![allow(missing_docs)]
 
 #[cfg(test)]
 use crate::default::transpose;

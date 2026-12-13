@@ -32,6 +32,20 @@ public sealed class ZxingDecoderTests
         Assert.Empty(ZxingDecoder.ParseMulti([.. valid, 0xFF]));
     }
 
+    [Fact]
+    public void ParseMulti_DecodesSixteenTrackedCodes()
+    {
+        var items = Enumerable.Range(0, 16)
+            .Select(i => (new byte[] { 0x41, 0x46, 0x02, 0x06, (byte)i }, new[] { i * 100, 10, i * 100 + 80, 90 }))
+            .ToArray();
+        byte[] packed = Pack(items);
+
+        List<ZxingDecoder.MultiResult> decoded = ZxingDecoder.ParseMulti(packed);
+
+        Assert.Equal(16, decoded.Count);
+        Assert.Equal((byte)15, decoded[15].Payload[4]);
+    }
+
     private static byte[] Pack(params (byte[] Payload, int[] Bbox)[] results)
     {
         int length = 4 + results.Sum(result => 4 + result.Payload.Length + 16);

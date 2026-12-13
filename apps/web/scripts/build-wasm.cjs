@@ -14,8 +14,8 @@
  * measured, SIMD/externref gave no speedup on the scalar raptorq/fast_qr hot
  * path while doubling the build matrix and the compatibility surface. The
  * single 0.2.92 scalar artifact loads everywhere from Chrome 87 to current.
- * FAST ZXing (-msimd128) lives in the web RECEIVER bundle only and is built
- * separately by scripts/build-fastzxing.sh.
+ * FAST ZXing (scalar, built without -msimd128) lives in the web RECEIVER bundle
+ * only and is built separately by scripts/build-fastzxing.sh.
  */
 const { execFileSync } = require("child_process")
 const fs = require("fs")
@@ -39,6 +39,19 @@ function isolatedWorkspace() {
     recursive: true,
     filter: (source) => !source.split(path.sep).includes("target"),
   })
+  // Mirror non-core workspace member manifests (e.g. apps/python) so `cargo
+  // metadata` resolves the root Cargo.toml / Cargo.lock verbatim.
+  const pySrc = path.join(repoRoot, "apps", "python")
+  if (fs.existsSync(path.join(pySrc, "Cargo.toml"))) {
+    fs.mkdirSync(path.join(temp, "apps", "python"), { recursive: true })
+    fs.copyFileSync(
+      path.join(pySrc, "Cargo.toml"),
+      path.join(temp, "apps", "python", "Cargo.toml")
+    )
+    fs.cpSync(path.join(pySrc, "src"), path.join(temp, "apps", "python", "src"), {
+      recursive: true,
+    })
+  }
   return temp
 }
 

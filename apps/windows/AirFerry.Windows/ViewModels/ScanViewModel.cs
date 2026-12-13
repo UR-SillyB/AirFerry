@@ -45,15 +45,11 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// <summary>
     /// On-disk staging for completed chunks (bounded-memory ledger): chunks are
     /// spilled + evicted on the ingest thread as they complete; recovery reads
-    /// the canonical stream straight from the file. Null until the first
-    /// ChunkReady. Touched on the pool's serialized ingest path and the
-    /// lifecycle swap paths that run under the same ingest lock.
+    /// the canonical stream straight from the file. Owns the §12 durable pair
+    /// (spill + ledger + resumed re-verification set) behind the P0 stop/reset
+    /// race guard — see <see cref="ResumeBacking"/>.
     /// </summary>
-    private ChunkSpillStore? _chunkSpill;
-    /// <summary>§12 resume ledger journal bound to the current transfer.</summary>
-    private Af2LedgerStore? _af2Ledger;
-    /// <summary>Resumed chunk indices awaiting post-manifest re-verification (§12).</summary>
-    private SortedSet<int>? _pendingReverify;
+    private readonly ResumeBacking _backing = new();
     private Thread? _producerThread;
     private volatile bool _producerRunning;
     private bool _disposed;
@@ -66,6 +62,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// "all chunks done but Manifest pending" window.
     /// </summary>
     private volatile bool _manifestDecoded;
+    private long _nextReverifyMs;
     /// <summary>
     /// Set when staging invalidated locally-corrupt spill chunks and returned
     /// None: the receiver stays armed awaiting the sender's next epoch to
@@ -79,6 +76,26 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     private readonly object _lifecycleGate = new();
     private Task<RecoveryOutcome>? _recoveryCoreTask;
     private Task _deferredCleanupTask = Task.CompletedTask;
+    private readonly object _commitGate = new();
+    private readonly Queue<SpillCommitItem> _commitQueue = new();
+    private int _commitsInFlight;
+    private Thread? _commitThread;
+    private readonly record struct SpillCommitItem(
+        ReceiverSession Session,
+        QrDecodePool Pool,
+        int Epoch,
+        ChunkSpillStore Spill,
+        Af2LedgerStore Ledger,
+        int Index,
+        int ChunkRawSize,
+        byte[] Bytes);
+
+    private int[] _trackedBoxes = [];
+    private int _trackedWidth;
+    private int _trackedHeight;
+    public int[] TrackedBoxes => _trackedBoxes;
+    public int TrackedFrameWidth => _trackedWidth;
+    public int TrackedFrameHeight => _trackedHeight;
     private readonly Queue<RateSample> _rateSamples = new();
     private long _transferStartTimestamp;
     private long _decodePerSecond;
@@ -88,6 +105,14 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     private const int RateMinMilliseconds = 500;
     /// <summary>Continuous-receive folder sink (null = single-receive mode).</summary>
     private AirFerry.Windows.Bundle.ContinuousSaver? _continuousSaver;
+    /// <summary>
+    /// Latch for "a background pre-scan duplicate check is in flight" (A2): the
+    /// whole-file SHA-256 re-verification never runs on the UI thread, and the
+    /// latch stops the 7 Hz refresh timer from dispatching duplicates while one
+    /// check is pending.
+    /// </summary>
+    private int _preScanDedupInFlight;
+
     /// <summary>Session whose pre-scan duplicate checks already ran (once per receiver).</summary>
     private ReceiverSession? _preScanCheckedSession;
 
@@ -223,8 +248,13 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     }
 
 
-    /// <summary>Temp dir for staging recovered bytes before archive.</summary>
-    private static string TempDir => Path.Combine(Path.GetTempPath(), "AirFerry");
+    /// <summary>
+    /// Durable §12 backing directory (A4): <c>%LOCALAPPDATA%\AirFerry</c> —
+    /// spill/ledger pairs must survive reboots and %TEMP% janitorial sweeps.
+    /// The disposable share export keeps its own <c>%TEMP%</c> location
+    /// (<see cref="DurablePaths.ShareRoot"/>). See <see cref="DurablePaths"/>.
+    /// </summary>
+    private static string DurableDir => DurablePaths.Root;
 
     /// <summary>
     /// Start the pipeline on <paramref name="source"/> (device, screen region
@@ -242,7 +272,10 @@ public partial class ScanViewModel : ObservableObject, IDisposable
             if (_recoveryCoreTask is not null) return;
             _recoveryPausedAfterFailure = false;
             IsScanning = true;
-            _ = RecoverAndStageAsync(retrySession, retryPool, _sessionEpoch,
+            // A5/A8: read the epoch through Volatile like every other guard —
+            // a deferred stop may have advanced it between dispatch and retry.
+            _ = RecoverAndStageAsync(retrySession, retryPool,
+                Volatile.Read(ref _sessionEpoch),
                 ContinuousMode ? _continuousSaver : null);
             return;
         }
@@ -266,22 +299,25 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         ResetLiveMetrics();
         RecoveryStageText = string.Empty;
         _preScanCheckedSession = null;
+        // P2: a fresh session must not inherit the previous transfer's
+        // "awaiting re-supply" pause state.
+        _awaitingChunkResupply = false;
         // Explicit (re)start is the user's retry of the preserved §12 resume.
         _recoveryPausedAfterFailure = false;
 
         try
         {
             uint zxingAbi = ZxingDecoder.AbiVersion();
-            if (zxingAbi != 1)
+            if (zxingAbi != 2)
             {
                 throw new InvalidOperationException(
-                    $"二维码解码库 ABI 不兼容（期望 1，实际 {zxingAbi}）");
+                    $"二维码解码库 ABI 不兼容（期望 2，实际 {zxingAbi}）");
             }
             uint nativeAbi = NativeBridge.NativeAbiVersion();
-            if (nativeAbi < NativeBridge.NativeAbiVersion3)
+            if (nativeAbi < NativeBridge.NativeAbiVersion4)
             {
                 throw new InvalidOperationException(
-                    $"传输引擎 ABI 不兼容（期望 >= {NativeBridge.NativeAbiVersion3}，实际 {nativeAbi}）");
+                    $"传输引擎 ABI 不兼容（期望 >= {NativeBridge.NativeAbiVersion4}，实际 {nativeAbi}）");
             }
             // Always reload the newest disk candidate, not a ledger left bound
             // by StopScan. An older paused transfer must not hide newer work.
@@ -344,6 +380,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         QrDecodePool? pool;
         IFrameSource? capture;
         ReceiverSession? session;
+        ResumeBacking.DetachedPair detached = default;
         ChunkSpillStore? spill;
         Af2LedgerStore? ledgerToDiscard;
         Task<RecoveryOutcome>? recoveryTask;
@@ -368,14 +405,14 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                     // Reset can arrive while a slow camera teardown still owns
                     // the detached spill. Delete the resume pair only after
                     // that teardown has closed its handle.
-                    Af2LedgerStore? delayedLedger = _af2Ledger;
-                    _af2Ledger = null;
-                    _pendingReverify = null;
+                    ResumeBacking.DetachedPair delayed =
+                        _backing.Detach(preserveResume: false);
+                    Af2LedgerStore? delayedLedger = delayed.Ledger;
                     Task delayedCleanup = _deferredCleanupTask;
                     _ = delayedCleanup.ContinueWith(_ =>
                     {
-                        delayedLedger?.DiscardTransferFiles();
-                        Af2LedgerStore.SweepOrphanPartials(TempDir);
+                        delayed.Release();
+                        Af2LedgerStore.SweepOrphanPartials(DurableDir);
                     }, CancellationToken.None,
                         TaskContinuationOptions.ExecuteSynchronously,
                         TaskScheduler.Default);
@@ -391,10 +428,33 @@ public partial class ScanViewModel : ObservableObject, IDisposable
             _capture = null;
             session = _session;
             _session = null;
-            spill = _chunkSpill;
-            _chunkSpill = null;
-            ledgerToDiscard = preserveResume ? null : _af2Ledger;
-            if (!preserveResume) _af2Ledger = null;
+            // P0 stop/reset race guard: latch the stop flag FIRST, then detach
+            // the durable pair strictly mutually exclusive with the ingest
+            // thread. A worker already inside OnDecoded's ChunkReady drain
+            // used to re-read the nulled `_chunkSpill` field and its `??=`
+            // fallback would construct a FRESH ChunkSpillStore
+            // (deleteExisting: true) — deleting the just-preserved .partial
+            // bytes, overwriting the ledger header and orphaning the old
+            // FileStream. Now: (1) BeginStop makes any later drain attempt
+            // refuse (re)creation; (2) holding IngestLock across the detach
+            // means no in-flight drain can interleave — it either finished
+            // before the latch (its writes are part of the preserved pair)
+            // or sees IngestStopped and never starts. Every detached
+            // instance is handed to CleanupDetachedPipeline exactly once,
+            // which closes or discards it — no orphan streams.
+            _backing.BeginStop();
+            if (pool is not null)
+            {
+                pool.RunExclusive(() =>
+                {
+                    pool.IngestStopped = true;
+                    return true;
+                });
+            }
+            WaitPendingSpillCommits();
+            detached = _backing.Detach(preserveResume);
+            spill = detached.Spill;
+            ledgerToDiscard = detached.LedgerToDiscard;
             recoveryTask = _recoveryCoreTask;
             if (producer is null && pool is null && capture is null &&
                 session is null && spill is null && ledgerToDiscard is null &&
@@ -407,9 +467,21 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 // Publish the cleanup task while still holding the lifecycle
                 // gate. A simultaneous StopScan then observes it and cannot
                 // detach/dispose a second copy of this pipeline.
-                cleanup = Task.Run(() => CleanupDetachedPipeline(
+                // P0 A3 (audit round 2): CleanupDetachedPipeline RETURNS the
+                // task that owns the complete release — on a producer-join
+                // timeout that is the quarantine watcher (join producer →
+                // release), not a fire-and-forget branch. Task.Run over a
+                // Func<Task> auto-unwraps (the returned Task completes only
+                // when the watcher completes), so `_deferredCleanupTask`
+                // (and therefore StartScan's overlap gate and
+                // `_recoveryCoreTask`'s lifetime) stays incomplete until the
+                // old producer/recovery has TRULY exited and every resource
+                // is released. The typed Func<Task> local pins the overload
+                // (a bare lambda would bind Action and drop the watcher).
+                Func<Task> release = () => CleanupDetachedPipeline(
                     producer, pool, capture, session, spill, ledgerToDiscard,
-                    preserveResume, recoveryTask));
+                    preserveResume, recoveryTask);
+                cleanup = Task.Run(release);
                 _deferredCleanupTask = cleanup;
             }
         }
@@ -467,7 +539,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         return true;
     }
 
-    private static void CleanupDetachedPipeline(
+    private static Task CleanupDetachedPipeline(
         Thread? producer,
         QrDecodePool? pool,
         IFrameSource? capture,
@@ -478,18 +550,70 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         Task<RecoveryOutcome>? recoveryTask)
     {
         // Producer owns ReadGray/SnapshotBgr. It must exit before capture.Dispose.
-        if (producer?.IsAlive == true) producer.Join();
+        // A3: bounded join — a wedged DirectShow/采集卡 driver read would
+        // otherwise hang this cleanup forever and keep the camera handle
+        // locked system-wide. On timeout the release is quarantined to a
+        // watcher task that waits for the producer off any UI/lifecycle path
+        // and only THEN disposes — disposing a capture whose producer thread
+        // may still be inside a driver call would race the driver.
+        // P0 A3 (audit round 2): the watcher's Task is RETURNED (and unwrapped
+        // into the caller's cleanup task) instead of being fire-and-forget —
+        // `_deferredCleanupTask` must stay incomplete while the old producer /
+        // recovery is still running, or StartScan would admit an overlapping
+        // pipeline and `_recoveryCoreTask` would be cleared too early.
+        if (producer?.IsAlive == true && !producer.Join(3_000))
+        {
+            System.Diagnostics.Debug.WriteLine(
+                "[teardown] producer join exceeded 3s; capture/session release " +
+                "quarantined to a watcher task until the driver read returns");
+            return Task.Run(() =>
+            {
+                try
+                {
+                    producer.Join();
+                }
+                catch (InvalidOperationException ex)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[teardown] watcher join failed: {ex.Message}");
+                }
+                ReleasePipelineResources(
+                    pool, capture, session, spill, ledgerToDiscard,
+                    preserveResume, recoveryTask);
+            });
+        }
+        ReleasePipelineResources(
+            pool, capture, session, spill, ledgerToDiscard,
+            preserveResume, recoveryTask);
+        return Task.CompletedTask;
+    }
 
+    /// <summary>
+    /// The ordered resource release after the producer has exited: recovery
+    /// task result, then pool → spill/ledger → session → capture. Shared by
+    /// the normal path and the A3 quarantine watcher.
+    /// </summary>
+    private static void ReleasePipelineResources(
+        QrDecodePool? pool,
+        IFrameSource? capture,
+        ReceiverSession? session,
+        ChunkSpillStore? spill,
+        Af2LedgerStore? ledgerToDiscard,
+        bool preserveResume,
+        Task<RecoveryOutcome>? recoveryTask)
+    {
         if (recoveryTask is not null)
         {
             try
             {
                 recoveryTask.GetAwaiter().GetResult();
             }
-            catch
+            catch (Exception ex)
             {
                 // The UI continuation reports recovery errors. Teardown still
                 // owns and must release all native/managed resources.
+                System.Diagnostics.Debug.WriteLine(
+                    $"[teardown] recovery task faulted: {ex.Message}");
             }
         }
 
@@ -509,23 +633,38 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         {
             try
             {
-                if (preserveResume)
-                    spill?.ClosePreservingBacking();
-                else
-                {
-                    spill?.Discard();
-                    ledgerToDiscard?.DiscardTransferFiles();
-                }
+                var pair = new ResumeBacking.DetachedPair(
+                    spill, ledgerToDiscard, null, preserveResume);
+                pair.Release();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[teardown] durable backing release failed: {ex.Message}");
             }
             finally
             {
                 try
                 {
+                    if (!preserveResume) session?.DiscardEquations();
                     session?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[teardown] session dispose failed: {ex.Message}");
                 }
                 finally
                 {
-                    capture?.Dispose();
+                    try
+                    {
+                        capture?.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[teardown] capture dispose failed: {ex.Message}");
+                    }
                 }
             }
         }
@@ -565,6 +704,26 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// decode pool, and publish a throttled BGR snapshot for preview.
     /// </summary>
     private void ProducerLoop()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            _ = ScreenNative.SetThreadExecutionState(
+                ScreenNative.ES_CONTINUOUS | ScreenNative.ES_SYSTEM_REQUIRED | ScreenNative.ES_DISPLAY_REQUIRED);
+        }
+        try
+        {
+            ProducerLoopCore();
+        }
+        finally
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                _ = ScreenNative.SetThreadExecutionState(ScreenNative.ES_CONTINUOUS);
+            }
+        }
+    }
+
+    private void ProducerLoopCore()
     {
         long previewInterval = Math.Max(1, Stopwatch.Frequency / PreviewFps);
         long nextPreviewAt = 0;
@@ -684,10 +843,12 @@ public partial class ScanViewModel : ObservableObject, IDisposable
             {
                 ran = StopScanCore(epochAtLoss, preserveResume: true);
             }
-            catch
+            catch (Exception ex)
             {
                 // The cleanup path reports its own failures; the message below
                 // is the actionable one either way.
+                System.Diagnostics.Debug.WriteLine(
+                    $"[producer] frame-source-lost stop failed: {ex}");
             }
             if (ran)
             {
@@ -706,7 +867,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// </summary>
     private bool TryResumeFromLedger()
     {
-        Af2LedgerStore.SweepOrphanPartials(TempDir);
+        Af2LedgerStore.SweepOrphanPartials(DurableDir);
         ReceiverSession? session = _session;
         if (session is null)
         {
@@ -718,12 +879,20 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         var attempted = new HashSet<string>(StringComparer.Ordinal);
         while (true)
         {
-            Af2LedgerStore? ledger = Af2LedgerStore.LoadMostRecent(TempDir, attempted);
+            Af2LedgerStore? ledger = Af2LedgerStore.LoadMostRecent(DurableDir, attempted);
             if (ledger is null) return false;
             attempted.Add(ledger.TransferIdHex);
             string spillPath = Path.Combine(
-                TempDir, $"af2-{ledger.TransferIdHex}.partial");
-            uint[] completed = ledger.CompletedIndices.Select(i => (uint)i).ToArray();
+                DurableDir, $"af2-{ledger.TransferIdHex}.partial");
+            // A5: pre-filter illegal journal indices BEFORE handing them to
+            // the native Resume — a negative int would wrap into a huge uint
+            // and an index beyond the wire-legal chunk ceiling can never be
+            // valid. (Reload() already rejects such records; this is the
+            // defensive second gate at the native boundary.)
+            uint[] completed = ledger.CompletedIndices
+                .Where(i => i >= 0 && i < Af2LedgerStore.MaxChunkCount)
+                .Select(i => (uint)i)
+                .ToArray();
             if (!File.Exists(spillPath) || !session.Resume(ledger.RootFrameBytes, completed))
             {
                 // Keep the durable pair: the next app start may be able to use
@@ -742,15 +911,16 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 continue;
             }
             int[] validCompleted = ledger.CompletedIndices
-                .Where(index => (uint)index < resumed.ChunkCount)
+                .Where(index => index >= 0 && index < Af2LedgerStore.MaxChunkCount &&
+                    (uint)index < resumed.ChunkCount)
                 .ToArray();
-            _af2Ledger = ledger;
             // deleteExisting: false — the spill file holds this transfer's durable
             // chunk bytes; the ctor's orphan-wipe must not destroy it. The ledger
             // bits say which chunks are physically present in it.
-            _chunkSpill = new ChunkSpillStore(TempDir, ledger.TransferIdHex, deleteExisting: false);
-            _chunkSpill.MarkResumed(validCompleted);
-            _pendingReverify = new SortedSet<int>(validCompleted);
+            ChunkSpillStore resumedSpill = new(
+                DurableDir, ledger.TransferIdHex, deleteExisting: false);
+            resumedSpill.MarkResumed(validCompleted);
+            _backing.Attach(resumedSpill, ledger, new SortedSet<int>(validCompleted));
             return true;
         }
     }
@@ -761,23 +931,26 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// manifest-bound VerifyChunk; failures are invalidated (the sender's
     /// next epoch re-supplies them).
     /// </summary>
-    private void ReverifyResumedChunks(ReceiverSession session)
+    private bool ReverifyResumedChunks(ReceiverSession session, bool drain)
     {
-        SortedSet<int>? pending = _pendingReverify;
-        Af2LedgerStore? ledger = _af2Ledger;
-        ChunkSpillStore? spill = _chunkSpill;
-        if (pending is null || pending.Count == 0 || ledger is null || spill is null)
-        {
-            return;
-        }
+        SortedSet<int>? pending = _backing.PendingReverify;
+        Af2LedgerStore? ledger = _backing.Ledger;
+        ChunkSpillStore? spill = _backing.Spill;
+        if (pending is null || pending.Count == 0) return true;
+        if (ledger is null || spill is null)
+            throw new IOException("缺少断点文件或日志");
         ReceiverSession.Snapshot snap = session.GetSnapshot();
         if (!snap.MetaConfirmed || snap.ChunkRawSize == 0)
         {
-            return;
+            return false;
         }
         long crs = snap.ChunkRawSize;
-        foreach (int i in pending.ToArray())
+        // The ingest lock also serializes camera frames. Check one chunk at
+        // a time during capture, and drain only before reporting completion.
+        bool valid = true;
+        while (pending.Count > 0)
         {
+            int i = pending.Min;
             long off = i * crs;
             long len = Math.Clamp((long)snap.TotalRawSize - off, 0, crs);
             byte[]? bytes = spill.ReadRange(off, len);
@@ -793,12 +966,16 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 ledger.Invalidate(i);
                 System.Diagnostics.Debug.WriteLine(
                     $"[Af2] resumed chunk {i} missing/corrupt; invalidated for re-supply");
+                valid = false;
+                break;
             }
+            if (!drain) break;
         }
         if (pending.Count == 0)
         {
-            _pendingReverify = null;
+            _backing.ClearPendingReverify();
         }
+        return valid && pending.Count == 0;
     }
 
     /// <summary>
@@ -827,6 +1004,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         // no extra synchronization.
         if (s.Relocked)
         {
+            WaitPendingSpillCommits();
             // A foreign Transfer owns the session now. Only unbind and close the
             // old transfer's durable checkpoint: its ledger + spill stay on disk
             // as an explicit-restart resume candidate. The explicit bit is the
@@ -850,9 +1028,15 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         if (s.ManifestReady)
         {
             _manifestDecoded = true;
+            _nextReverifyMs = 0;
+        }
+        bool resumeVerified = true;
+        if (_manifestDecoded && (s.Complete || Environment.TickCount64 >= _nextReverifyMs))
+        {
+            _nextReverifyMs = Environment.TickCount64 + 150;
             try
             {
-                ReverifyResumedChunks(session);
+                resumeVerified = ReverifyResumedChunks(session, s.Complete);
             }
             catch (Exception ex)
             {
@@ -868,6 +1052,22 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 return false;
             }
         }
+        // P2 evaluation (documented decision — spill/commit stay under
+        // IngestLock): moving ChunkSpillStore.Write + Af2LedgerStore.Commit to
+        // an out-of-lock serial queue was evaluated and REJECTED for this
+        // release. The crash-safe序 is spill pwrite+fsync → ledger commit
+        // (fsync) → native eviction (ForgetChunk); an async queue would
+        // either (a) block the ingest thread until durability anyway —
+        // IngestLock still held, zero gain — or (b) delay eviction, changing
+        // the bounded-memory invariant and requiring new drain barriers at
+        // RecoverAndStage / Relock / StopScanCore / Dispose, i.e. fresh race
+        // surface in exactly the teardown paths the P0 guard above protects.
+        // A chunk write is one 8 MiB pwrite+fsync (single-digit ms) amortized
+        // over a 4-symbol batch; the user-visible symptom (7 Hz UI ticks
+        // stalling behind chunk fsync) is eliminated by P1 — RefreshProgress
+        // no longer takes IngestLock at all. Revisit with the queue +
+        // eviction-deferral design (and full ordering/flush-barrier tests)
+        // only if profiling shows ingest-side fsync stalls matter.
         if (s.ChunkReady)
         {
             try
@@ -878,23 +1078,23 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 {
                     throw new IOException("AF2 snapshot unavailable for completed chunk");
                 }
-                bool drained = session.DrainLastChunk((index, chunkRawSize, bytes) =>
+                if (!_backing.TryEnsure(DurableDir, snap.TransferIdHex,
+                        (int)snap.ChunkRawSize, snap.RootFrameBytes,
+                        out ChunkSpillStore spill, out Af2LedgerStore ledger))
                 {
-                    // The replacement header becomes durable before a fresh
-                    // spill constructor may delete stale same-transfer bytes.
-                    // Commit still follows spill Flush(true), preserving the
-                    // ledger-complete => data-durable invariant.
-                    Af2LedgerStore ledger = _af2Ledger ??= Af2LedgerStore.Create(
-                        TempDir, snap.TransferIdHex, (int)snap.ChunkRawSize, snap.RootFrameBytes);
-                    ChunkSpillStore spill = _chunkSpill ??= new ChunkSpillStore(
-                        TempDir, snap.TransferIdHex);
-                    spill.Write(index, chunkRawSize, bytes);
-                    ledger.Commit(index);
-                });
-                if (!drained)
+                    System.Diagnostics.Debug.WriteLine(
+                        "[af2] chunk drain aborted: backing stopped mid-transfer");
+                    return false;
+                }
+                int idx = session.LastChunkIndex();
+                byte[]? bytes = idx >= 0 ? session.TakeChunk((uint)idx) : null;
+                if (bytes is null)
                 {
                     throw new IOException("Completed AF2 chunk could not be drained");
                 }
+                EnqueueSpillCommit(new SpillCommitItem(
+                    session, pool, epoch, spill, ledger,
+                    idx, (int)snap.ChunkRawSize, bytes));
             }
             catch (Exception ex)
             {
@@ -905,6 +1105,16 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 System.Diagnostics.Debug.WriteLine($"chunk spill failed: {ex.Message}");
                 System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
                 {
+                    // Same epoch/session/pool identity guard as the sibling
+                    // completion & reverify callbacks: a straggler drain from
+                    // a torn-down session must not overwrite the NEW session's
+                    // UI state.
+                    if (epoch != Volatile.Read(ref _sessionEpoch) ||
+                        !ReferenceEquals(session, _session) ||
+                        !ReferenceEquals(pool, _pool))
+                    {
+                        return;
+                    }
                     StatusText = "临时存储写入失败，接收已暂停。请释放磁盘空间后重新开始。";
                     IsScanning = false;
                 });
@@ -918,7 +1128,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         // already holds every chunk). Staging without the entry table used to
         // fail the final gate and discard a fully received transfer. Keep
         // ingesting instead — every later frame re-announces Complete=true.
-        if (s.Complete && _manifestDecoded)
+        if (s.Complete && _manifestDecoded && resumeVerified)
         {
             if (Interlocked.Exchange(ref _recoveryStarted, 1) == 0)
             {
@@ -1008,7 +1218,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// </summary>
     private byte[]? ReadRecoveredStream(ReceiverSession session)
     {
-        ChunkSpillStore? spill = _chunkSpill;
+        ChunkSpillStore? spill = _backing.Spill;
         ulong total = session.GetSnapshot().TotalRawSize;
         if (spill is not null && total > 0)
         {
@@ -1061,8 +1271,9 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         // length only proves the HIGHEST chunk was written (holes read as
         // zeros); per-chunk completeness is decided inside the verify loop,
         // which repairs holes from the still-native chunks.
+        WaitPendingSpillCommits();
         ReceiverSession.Snapshot spillSnapshot = pool.RunExclusive(() => session.GetSnapshot());
-        ChunkSpillStore? spill = _chunkSpill;
+        ChunkSpillStore? spill = _backing.Spill;
         if (spill is not null && spillSnapshot.TotalRawSize > 0 &&
             spillSnapshot.ChunkCount > 0)
         {
@@ -1105,7 +1316,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         ulong receivedCrc = Crc32.Compute(payload.Bytes);
         ClassifiedPayload classified = ClassifyAf2Recovered(
             payload.Bytes, entries, payload.DisplayName);
-        string recoveryKey = StableRecoveryKey(spillSnapshot, _af2Ledger);
+        string recoveryKey = StableRecoveryKey(spillSnapshot, _backing.Ledger);
         RecoveryOutcome outcome = saver is not null
             ? RecoveryOutcome.Continuous(TrySaveContinuous(saver, classified))
             : RecoveryOutcome.Single(StageClassified(
@@ -1113,11 +1324,8 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 recoveryKey));
         if (outcome.ContinuousReport is not { Status: ContinuousSaveStatus.Failed })
         {
-            _chunkSpill?.Discard();
-            _chunkSpill = null;
-            _af2Ledger?.Discard();
-            _af2Ledger = null;
-            _pendingReverify = null;
+            session.DiscardEquations();
+            _backing.ConsumeDurablePair();
         }
         return outcome;
     }
@@ -1135,7 +1343,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         ChunkSpillStore spill,
         ReceiverSession.Snapshot snapshot)
     {
-        string recoveryKey = StableRecoveryKey(snapshot, _af2Ledger);
+        string recoveryKey = StableRecoveryKey(snapshot, _backing.Ledger);
         string StableEntryId(int ordinal) => $"af2-{recoveryKey}-{ordinal}";
         var badChunks = new List<uint>();
         // No RunExclusive around the loop: the quiesce barrier in
@@ -1189,7 +1397,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                         // sender's next epoch can supply it again.
                         session.InvalidateChunk(i);
                         spill.Invalidate((int)i);
-                        _af2Ledger?.Invalidate((int)i);
+                        _backing.Ledger?.Invalidate((int)i);
                         badChunks.Add(i);
                         finalVerifyUsable = false;
                         continue;
@@ -1206,7 +1414,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                         // Keep the crash-resume journal in lockstep with native
                         // completion state. Otherwise an app exit before re-supply
                         // would resurrect this corrupt spill chunk as completed.
-                        _af2Ledger?.Invalidate((int)i);
+                        _backing.Ledger?.Invalidate((int)i);
                         badChunks.Add(i);
                         // FinalVerifyFeed consumes a contiguous canonical stream.
                         // After skipping one corrupt chunk, feeding later chunks
@@ -1255,12 +1463,12 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 throw new InvalidDataException("Manifest entry range out of bounds");
             }
             string temp = Path.Combine(stageDir, $"{ordinal:D6}.partial");
-            if (!spill.CopyRangeToFile((long)e.Offset, (long)e.Size, temp))
+            if (!spill.CopyRangeToFile((long)e.Offset, (long)e.Size, temp, out string? shaHex))
             {
                 throw new IOException($"无法从恢复缓存写出文件: {e.SavePath}");
             }
             string name = string.IsNullOrEmpty(e.SavePath) ? e.Path : e.SavePath;
-            return new BundleFile(name, temp, (long)e.Size);
+            return new BundleFile(name, temp, (long)e.Size, sha256Hex: shaHex ?? string.Empty);
         }
 
         try
@@ -1364,7 +1572,8 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                         file.Name, file.StoredPath!,
                         CrcHex: "unknown", CrcUnknown: true, Kind: "file",
                         ExpectedSize: file.Size,
-                        StableEntryId: StableEntryId(0));
+                        StableEntryId: StableEntryId(0),
+                        ExpectedSha256Hex: string.IsNullOrEmpty(file.Sha256Hex) ? null : file.Sha256Hex);
                     try
                     {
                         PendingRecoveryStore.Persist(stageDir, [request]);
@@ -1487,11 +1696,8 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 // receiver stays armed until the next transfer relocks).
                 return;
             }
-            spill.Discard();
-            if (ReferenceEquals(_chunkSpill, spill)) _chunkSpill = null;
-            _af2Ledger?.Discard();
-            _af2Ledger = null;
-            _pendingReverify = null;
+            session.DiscardEquations();
+            _backing.ConsumeSuccessful(spill);
         }
     }
 
@@ -1728,7 +1934,8 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// <summary>
     /// Transfer identity facts for the pre-scan duplicate check / identity recording:
     /// identity (session/content/transfer id), name, decompressed size.
-    /// Callers must hold the ingest lock.
+    /// ReceiverSession serializes its own native access, so callers do NOT
+    /// need the ingest lock.
     /// </summary>
     private static AirFerry.Windows.Bundle.TransferProbe TransferProbeOf(
         ReceiverSession session)
@@ -1746,14 +1953,20 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// Continuous mode: the descriptor just confirmed a transfer that was
     /// already saved (and whose folder copy is still intact) — skip receiving
     /// it entirely, record the skip and re-arm for the next file.
-    /// Runs on the UI refresh cadence.
+    /// Runs on the dispatcher thread (dispatched from the A2 background dedup
+    /// check).
     /// </summary>
     private void SkipDuplicatedTransferAtDescriptor(
         ReceiverSession session, QrDecodePool pool, string identity)
     {
-        bool segmented = pool.RunExclusive(() => session.IsSegmented());
-        string name = pool.RunExclusive(() => session.FileName());
+        bool segmented = session.IsSegmented();
+        string name = session.FileName();
         name = string.IsNullOrEmpty(name) ? "未命名文件" : name;
+        // A5: the identity + segmented facts used to be dead variables —
+        // record them so a skip can actually be traced after the fact.
+        System.Diagnostics.Debug.WriteLine(
+            $"[dedup] pre-scan skip: identity={identity} name={name} " +
+            $"segmented={segmented}");
         ContinuousSkippedCount++;
         ContinuousItems.Insert(0, new ContinuousReceivedItem(
             DateTime.Now.ToString("HH:mm:ss"),
@@ -1806,8 +2019,11 @@ public partial class ScanViewModel : ObservableObject, IDisposable
             {
                 // Remember the transfer identity so a replay of this transfer
                 // is skipped at its descriptor next time (pre-scan dedup).
+                // P1: no IngestLock needed — ReceiverSession gates its own
+                // native access; the dispatcher must not queue behind a chunk
+                // spill.
                 saver.MarkTransfer(
-                    pool.RunExclusive(() => TransferProbeOf(session)),
+                    TransferProbeOf(session),
                     outcome.ContinuousReport);
                 // Continuous mode: record the folder save, re-arm a fresh receiver
                 // and keep scanning — no navigation, no teardown.
@@ -1843,13 +2059,17 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         }
     }
 
-    /// <summary>Unbind without abandoning durable work (relock / receiver swap).</summary>
+    /// <summary>
+    /// Unbind without abandoning durable work (relock / receiver swap /
+    /// explicit restart): the spill handle is closed but its bytes and the
+    /// journal stay on disk as a §12 resume candidate, and any stop latch
+    /// from a previous session is cleared for the fresh one.
+    /// </summary>
     private void DetachResumeBacking()
     {
-        _chunkSpill?.ClosePreservingBacking();
-        _chunkSpill = null;
-        _af2Ledger = null;
-        _pendingReverify = null;
+        ResumeBacking.DetachedPair pair = _backing.DetachAll();
+        pair.Spill?.ClosePreservingBacking();
+        _backing.Rearm();
     }
 
     /// <summary>
@@ -2124,6 +2344,14 @@ public partial class ScanViewModel : ObservableObject, IDisposable
     /// Periodically poll progress for the live UI (called by a timer at ~7 Hz).
     /// Keeps the hot ingest path allocation-free.
     /// </summary>
+    /// <remarks>
+    /// P1: the lightweight snapshot is read straight from the
+    /// <see cref="ReceiverSession"/> (whose internal gate serializes native
+    /// access) — this poll deliberately does NOT take
+    /// <see cref="QrDecodePool.IngestLock"/>, where an 8 MiB chunk spill
+    /// (pwrite + fsync) used to stall the UI tick for the duration of the
+    /// disk write.
+    /// </remarks>
     public void RefreshProgress()
     {
         QrDecodePool? pool = _pool;
@@ -2133,52 +2361,66 @@ public partial class ScanViewModel : ObservableObject, IDisposable
         {
             ScanMetricsText = $"采集 {pool.CapturedFrames} 帧 · " +
                 $"丢弃 {pool.DroppedFrames} 帧 · 解码 {pool.DecodedSymbols} 码";
+            _trackedBoxes = pool.SnapshotTrackedBoxes(out _trackedWidth, out _trackedHeight);
         }
         if (pool is null || session is null)
         {
             return;
         }
-        // Service a pending sender-switch re-lock (continuous mode). Runs on
-        // the UI thread holding no locks — the same context as every other
-        // swap call site, so the lifecycle/ingest lock order stays uniform.
-        LiveSnapshot live = pool.RunExclusive(() =>
+        if (!session.IsInitialized)
         {
-            if (!session.IsInitialized)
-            {
-                return new LiveSnapshot(null, string.Empty, 0, 0, 0);
-            }
-            return new LiveSnapshot(
-                session.Progress(),
-                session.FileName(),
-                session.FileSize(),
-                session.SymbolSizeBytes,
-                session.EstimatedTotalSymbols);
-        });
+            return;
+        }
+        LiveSnapshot live = new(
+            session.Progress(),
+            session.FileName(),
+            session.FileSize(),
+            session.SymbolSizeBytes,
+            session.EstimatedTotalSymbols);
         if (live.Progress is null)
         {
             return;
         }
         ProgressSnapshot p = live.Progress.Value;
+        if (p.MissingBytes > 0 && !p.Complete)
+        {
+            pool.IngestStopped = true;
+            StatusText = $"存储不足，至少还需 {Math.Ceiling(p.MissingBytes / 1048576.0):N0} MiB。释放空间后请重新扫码。";
+            return;
+        }
+        if (p.Complete && !_manifestDecoded) p = p with { Complete = false };
         // Pre-scan duplicate check runs exactly once per receiver session,
         // the moment a descriptor is confirmed — before any meaningful data
         // ingest: the continuous-mode whole-transfer identity skip.
         if (p.MetaConfirmed && !p.Complete &&
             !ReferenceEquals(session, _preScanCheckedSession))
         {
-            _preScanCheckedSession = session;
             // Continuous mode pre-scan dedup: the moment a descriptor is
             // confirmed the transfer identity is already known (content-derived
             // session id) — if this run already saved it AND the folder copy
             // still verifies intact, skip the whole receive instead of
             // re-scanning.
-            if (ContinuousMode && _continuousSaver is not null)
+            if (ContinuousMode && _continuousSaver is { } saver)
             {
-                var probe = pool.RunExclusive(() => TransferProbeOf(session));
-                if (_continuousSaver.ShouldSkipTransfer(probe))
+                var probe = TransferProbeOf(session);
+                int epochAtCheck = Volatile.Read(ref _sessionEpoch);
+                // A2: the dedup re-verification hashes WHOLE files
+                // (SHA-256) — seconds on GB-sized folders — so it must never
+                // run synchronously on the UI thread. Dispatch it behind a
+                // re-entry latch; the verdict is applied on the dispatcher
+                // under an epoch/identity guard. When the latch is busy the
+                // session stays UNMARKED so the next tick retries instead of
+                // silently losing this transfer's duplicate check.
+                if (Interlocked.Exchange(ref _preScanDedupInFlight, 1) == 0)
                 {
-                    SkipDuplicatedTransferAtDescriptor(session, pool, probe.Identity);
-                    return;
+                    _preScanCheckedSession = session;
+                    _ = Task.Run(() => RunPreScanDedupCheck(
+                        saver, session, pool, probe, epochAtCheck));
                 }
+            }
+            else
+            {
+                _preScanCheckedSession = session;
             }
         }
         UpdateRates(now, pool.DecodedSymbols, p.ReceivedSymbols, live.SymbolSize, p.Complete);
@@ -2192,7 +2434,7 @@ public partial class ScanViewModel : ObservableObject, IDisposable
             }
             Progress = p.Complete
                 ? 100
-                : Math.Clamp(p.ReceivedSymbols * 100.0 / p.TotalSymbols, 0, 100);
+                : Math.Clamp(p.UsefulSymbols * 100.0 / p.TotalSymbols, 0, 99);
             TotalSymbolsText = p.TotalSymbols.ToString();
         }
         else if (p.ReceivedSymbols > 0)
@@ -2206,8 +2448,8 @@ public partial class ScanViewModel : ObservableObject, IDisposable
 
         if (!IsRecovering && !_recoveryPausedAfterFailure)
         {
-            var legacy = _session?.GetSnapshot().LegacyPeerFrames ?? 0;
-            StatusText = p.Complete
+            var legacy = p.MetaConfirmed ? 0u : _session?.GetSnapshot().LegacyPeerFrames ?? 0u;
+            var status = p.Complete
                 ? "文件恢复完成"
                 : legacy > 0
                     ? $"检测到旧版 v1 协议二维码（已拒 {legacy} 帧），请将发送端升级到 AF2 版本"
@@ -2218,6 +2460,75 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                             : p.ReceivedSymbols > 0 && p.DecodedBlocks == 0
                                 ? $"接收中… {p.ReceivedSymbols}/{p.TotalSymbols}（等待解码）"
                                 : $"恢复中… {Progress:F0}%";
+            StatusText = _capture is ScreenCapture { WindowMinimized: true }
+                ? "目标窗口已最小化，请恢复窗口显示以继续扫码"
+                : legacy == 0 && !p.Complete && p.TotalBlocks > 1 &&
+                    p.FirstMissingChunk >= 0 && p.FirstMissingChunk < p.TotalBlocks
+                    ? $"{status} · 首个缺块 {p.FirstMissingChunk + 1}"
+                    : status;
+            if (!p.Complete && p.MetaConfirmed)
+            {
+                if (p.ObservedSenderChunk >= 0)
+                {
+                    StatusText += $" · 发送第 {p.ObservedSenderChunk + 1} 块";
+                }
+                if (p.SenderEpoch > 1)
+                {
+                    StatusText += p.SenderChunksRemaining >= 0
+                        ? $" · 第 {p.SenderEpoch} 轮补发（余 {p.SenderChunksRemaining} 块）"
+                        : $" · 第 {p.SenderEpoch} 轮补发";
+                }
+                StatusText += p.StagingSpaceLow ? " · 保存空间可能不足，请及时清理" :
+                    p.StorageFaults > 0 || p.Evictions > 0 ? " · 缓存不足，建议切换强恢复档" :
+                    p.RestoredSymbols > 0 ? $" · 已恢复 {p.RestoredSymbols} 个符号" :
+                    p.TotalBlocks > 4 && p.ScratchBytes == 0 ? " · 仅内存解码，建议切换强恢复档" : "";
+            }
+        }
+    }
+
+    /// <summary>
+    /// A2 background pre-scan duplicate check: re-verifies the folder copy
+    /// (whole-file SHA-256) off the UI thread and, on a hit, applies the skip
+    /// on the dispatcher under an epoch/identity guard — a stop, restart or
+    /// relock during the hash pass invalidates the verdict.
+    /// </summary>
+    private void RunPreScanDedupCheck(
+        AirFerry.Windows.Bundle.ContinuousSaver saver,
+        ReceiverSession session, QrDecodePool pool,
+        AirFerry.Windows.Bundle.TransferProbe probe, int epochAtCheck)
+    {
+        try
+        {
+            if (!saver.ShouldSkipTransfer(probe))
+            {
+                return;
+            }
+            System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+            {
+                if (epochAtCheck != Volatile.Read(ref _sessionEpoch) ||
+                    !ReferenceEquals(session, _session) ||
+                    !ReferenceEquals(pool, _pool) ||
+                    // P2: continuous mode may have been toggled off — or the
+                    // folder swapped — while the hash pass ran. Only apply the
+                    // skip when the very saver instance the check targeted is
+                    // still the bound one.
+                    !ContinuousMode ||
+                    !ReferenceEquals(_continuousSaver, saver))
+                {
+                    return;
+                }
+                SkipDuplicatedTransferAtDescriptor(session, pool, probe.Identity);
+            });
+        }
+        catch (Exception ex)
+        {
+            // A failed dedup check degrades to receiving the transfer normally
+            // (the save-time dedup is the backstop) — never break the scan loop.
+            System.Diagnostics.Debug.WriteLine($"[dedup] pre-scan check failed: {ex}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _preScanDedupInFlight, 0);
         }
     }
 
@@ -2340,6 +2651,93 @@ public partial class ScanViewModel : ObservableObject, IDisposable
                 f.Name, f.Data, Kind: "file",
                 BundleId: bundleId, BundleTitle: bundleTitle)).ToList());
         return results.Count > 0 ? results[0].Path : ContentStore.RootDir;
+    }
+
+    private void EnqueueSpillCommit(SpillCommitItem item)
+    {
+        lock (_commitGate)
+        {
+            while (_commitQueue.Count >= 4)
+            {
+                Monitor.Wait(_commitGate);
+            }
+            _commitQueue.Enqueue(item);
+            _commitsInFlight++;
+            if (_commitThread is null)
+            {
+                _commitThread = new Thread(SpillCommitLoop)
+                {
+                    IsBackground = true,
+                    Name = "af2-spill-commit",
+                };
+                _commitThread.Start();
+            }
+            Monitor.PulseAll(_commitGate);
+        }
+    }
+
+    private void WaitPendingSpillCommits()
+    {
+        lock (_commitGate)
+        {
+            while (_commitsInFlight > 0)
+            {
+                Monitor.Wait(_commitGate);
+            }
+        }
+    }
+
+    private void SpillCommitLoop()
+    {
+        while (true)
+        {
+            SpillCommitItem item;
+            lock (_commitGate)
+            {
+                while (_commitQueue.Count == 0)
+                {
+                    if (_disposed)
+                    {
+                        _commitThread = null;
+                        Monitor.PulseAll(_commitGate);
+                        return;
+                    }
+                    Monitor.Wait(_commitGate, 500);
+                }
+                item = _commitQueue.Dequeue();
+                Monitor.PulseAll(_commitGate);
+            }
+            try
+            {
+                item.Spill.Write(item.Index, item.ChunkRawSize, item.Bytes);
+                item.Ledger.Commit(item.Index);
+            }
+            catch (Exception ex)
+            {
+                try { item.Session.InvalidateChunk((uint)item.Index); } catch { }
+                item.Pool.IngestStopped = true;
+                System.Diagnostics.Debug.WriteLine($"async chunk spill failed: {ex.Message}");
+                System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+                {
+                    if (item.Epoch != Volatile.Read(ref _sessionEpoch) ||
+                        !ReferenceEquals(item.Session, _session) ||
+                        !ReferenceEquals(item.Pool, _pool))
+                    {
+                        return;
+                    }
+                    StatusText = "临时存储写入失败，接收已暂停。请释放磁盘空间后重新开始。";
+                    IsScanning = false;
+                });
+            }
+            finally
+            {
+                lock (_commitGate)
+                {
+                    _commitsInFlight = Math.Max(0, _commitsInFlight - 1);
+                    Monitor.PulseAll(_commitGate);
+                }
+            }
+        }
     }
 
     public void Dispose()

@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.airferry.app.scan.Af2LedgerStore
+import com.airferry.app.scan.Af2TransferStorage
 import com.airferry.app.scan.ContentStore
 import com.airferry.app.scan.CreateNamedDocument
 import com.airferry.app.scan.FileTransfer
@@ -84,6 +85,10 @@ class FileListActivity : ComponentActivity() {
     private val saveQueue = ArrayDeque<Pair<File, String>>()
     private var pendingSave: Pair<File, String>? = null
     private var pendingTreeSave: List<Pair<File, String>> = emptyList()
+    /** P3-2: whether any save of the CURRENT batch actually completed. A
+     *  batch whose saves all failed (or were cancelled) must not end with a
+     *  contradictory "已保存" toast right after "保存失败: …". */
+    private var saveQueueHadSuccess = false
     private var indexErrorShown = false
 
     /**
@@ -121,6 +126,8 @@ class FileListActivity : ComponentActivity() {
                     runOnUiThread {
                         if (error != null) {
                             Toast.makeText(this, "保存失败: $error", Toast.LENGTH_LONG).show()
+                        } else {
+                            saveQueueHadSuccess = true
                         }
                         advanceSaveQueue()
                     }
@@ -171,7 +178,11 @@ class FileListActivity : ComponentActivity() {
     private fun advanceSaveQueue() {
         if (isFinishing || isDestroyed) return
         if (saveQueue.isEmpty()) {
-            Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
+            // P3-2: only confirm when this batch actually saved something —
+            // never follow "保存失败: …" (or a cancel) with "已保存".
+            if (saveQueueHadSuccess) {
+                Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
+            }
         } else {
             launchNextSave()
         }
@@ -212,7 +223,12 @@ class FileListActivity : ComponentActivity() {
             try {
                 bgExecutor.execute {
                     val loaded = loadRows(filter)
-                    val pending = if (filter == null) Af2LedgerStore.listPendingTransfers(cacheDir) else emptyList()
+                    // Active §12 breakpoints live under the durable filesDir
+                    // root (same location ScanActivity resumes from) — never
+                    // the trimmable cacheDir.
+                    val pending = if (filter == null) {
+                        Af2LedgerStore.listPendingTransfers(Af2TransferStorage.root(filesDir))
+                    } else emptyList()
                     runOnUiThread {
                         if (gen == rowsGeneration) {
                             rows = loaded
@@ -345,7 +361,9 @@ class FileListActivity : ComponentActivity() {
                                     }
                                     bgExecutor.execute {
                                         val cleared = com.airferry.app.scan.TransferMaintenance.whenIdle {
-                                            Af2LedgerStore.discardAllPending(cacheDir)
+                                            // Durable filesDir root — mirrors
+                                            // ScanActivity's resume location.
+                                            Af2LedgerStore.discardAllPending(Af2TransferStorage.root(filesDir))
                                         }
                                         runOnUiThread {
                                             if (cleared) refresh() else Toast.makeText(
@@ -597,6 +615,8 @@ class FileListActivity : ComponentActivity() {
             Toast.makeText(this, "没有可保存的文件", Toast.LENGTH_SHORT).show()
             return
         }
+        // P3-2: every new batch starts without a confirmed save.
+        saveQueueHadSuccess = false
         // A directory picker is both less tedious for multi-save and the only
         // SAF flow that can preserve a bundle member such as `dir/a.txt` as an
         // actual subdirectory. Keep ACTION_CREATE_DOCUMENT for a lone flat file.
@@ -673,30 +693,36 @@ class FileListActivity : ComponentActivity() {
                 return
             }
         }
-        Thread {
-            // M4: stream the CRC (64 KiB buffer, O(1) memory). The previous
-            // `file.readBytes()` whole-loaded blobs of up to hundreds of MiB
-            // and OOM-crashed — an Error the old `catch (Exception)` could not
-            // intercept. CRC is display-only here, so any failure (including
-            // OOM) just degrades to "unknown" (-1).
-            val receivedCrc = try {
-                ScanActivity.crc32OfFile(file)
-            } catch (t: Throwable) {
-                -1L
+        // M4: stream the CRC (64 KiB buffer, O(1) memory). The previous
+        // `file.readBytes()` whole-loaded blobs of up to hundreds of MiB
+        // and OOM-crashed — an Error the old `catch (Exception)` could not
+        // intercept. CRC is display-only here, so any failure (including
+        // OOM) just degrades to "unknown" (-1). Runs on the page's existing
+        // single bgExecutor instead of a naked Thread per tap (ordered behind
+        // the save queue, shut down with the activity).
+        try {
+            bgExecutor.execute {
+                val receivedCrc = try {
+                    ScanActivity.crc32OfFile(file)
+                } catch (t: Throwable) {
+                    -1L
+                }
+                val expectedCrc = e.crcHex.toLongOrNull(16) ?: 0L
+                val intent = Intent(this, ReceiveDetailActivity::class.java).apply {
+                    putExtra("FILE_PATH", file.absolutePath)
+                    putExtra("FILE_NAME", e.name)
+                    putExtra("FILE_SIZE", e.size)
+                    putExtra("ENTRY_ID", e.id)
+                    putExtra("CRC32", expectedCrc)
+                    putExtra("CRC32_RECEIVED", receivedCrc)
+                    putExtra("CRC32_UNKNOWN", e.crcUnknown)
+                    putExtra("RESAVE", true)
+                }
+                runOnUiThread { startActivity(intent) }
             }
-            val expectedCrc = e.crcHex.toLongOrNull(16) ?: 0L
-            val intent = Intent(this, ReceiveDetailActivity::class.java).apply {
-                putExtra("FILE_PATH", file.absolutePath)
-                putExtra("FILE_NAME", e.name)
-                putExtra("FILE_SIZE", e.size)
-                putExtra("ENTRY_ID", e.id)
-                putExtra("CRC32", expectedCrc)
-                putExtra("CRC32_RECEIVED", receivedCrc)
-                putExtra("CRC32_UNKNOWN", e.crcUnknown)
-                putExtra("RESAVE", true)
-            }
-            runOnUiThread { startActivity(intent) }
-        }.start()
+        } catch (_: RejectedExecutionException) {
+            // Activity is already being destroyed.
+        }
     }
 
     @OptIn(ExperimentalFoundationApi::class)

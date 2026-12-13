@@ -32,7 +32,10 @@ fun parseQrBatch(buf: ByteArray): QrBatch {
         require(pos <= buf.size - 4) { "truncated tile header" }
         val side = leInt(buf, pos)
         pos += 4
-        require(side in 21..177 && side % 4 == 1) { "bad QR side $side" }
+        // QR is 4k+1, but AFGrid includes 4k+3 sides (e.g. 95 at T=896).
+        require(side in 21..177 && (side % 4 == 1 || (side >= 33 && side % 2 == 1))) {
+            "bad optical tile side $side"
+        }
         require(pos + side * side <= buf.size) { "tile overruns buffer" }
         tiles += QrTile(side, buf, pos)
         pos += side * side

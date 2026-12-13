@@ -1,5 +1,6 @@
 package com.airferry.app.scan
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -71,5 +72,45 @@ class CacheCleanupTest {
         assertEquals(listOf("dir/a.bin", "dir/b.txt"), restored.map { it.displayName })
         assertEquals(listOf(2L, 1L), restored.map { it.expectedSize })
         assertTrue(restored.all { it.bundleId == "bundle-a" })
+    }
+
+    @Test
+    fun legacyAf2TransfersMigrateToDurableRootAndOrphansAreSwept() {
+        val cache = tmp.newFolder("cache")
+        val durable = java.io.File(tmp.root, "files/af2-transfers")
+        // Referenced pair → migrated to the durable root.
+        java.io.File(cache, "af2-tid1.ledger.jsonl").writeText("{}\n")
+        java.io.File(cache, "af2-tid1.partial").writeBytes(byteArrayOf(1, 2, 3))
+        // Orphan partial (no ledger sibling) → swept.
+        java.io.File(cache, "af2-orphan.partial").writeBytes(byteArrayOf(9))
+        // Stray atomic-header temp → swept.
+        java.io.File(cache, "af2-tid1.ledger.jsonl.abc.tmp").writeText("x")
+        // Unrelated legacy file → untouched by the migration.
+        java.io.File(cache, "recovered_old").mkdir()
+
+        val moved = CacheCleanup.migrateLegacyAf2Transfers(cache, durable)
+
+        assertEquals(1, moved)
+        assertTrue(java.io.File(durable, "af2-tid1.ledger.jsonl").isFile)
+        assertArrayEquals(byteArrayOf(1, 2, 3), java.io.File(durable, "af2-tid1.partial").readBytes())
+        assertFalse(java.io.File(cache, "af2-tid1.ledger.jsonl").exists())
+        assertFalse(java.io.File(cache, "af2-orphan.partial").exists())
+        assertFalse(java.io.File(cache, "af2-tid1.ledger.jsonl.abc.tmp").exists())
+        assertTrue(java.io.File(cache, "recovered_old").isDirectory)
+    }
+
+    @Test
+    fun legacyLedgerAlreadyOwnedByDurableRootIsDropped() {
+        val cache = tmp.newFolder("cache")
+        val durable = java.io.File(tmp.root, "durable").apply { mkdirs() }
+        java.io.File(cache, "af2-tid2.ledger.jsonl").writeText("legacy\n")
+        java.io.File(durable, "af2-tid2.ledger.jsonl").writeText("durable\n")
+
+        val moved = CacheCleanup.migrateLegacyAf2Transfers(cache, durable)
+
+        assertEquals(0, moved)
+        assertEquals("durable\n", java.io.File(durable, "af2-tid2.ledger.jsonl").readText())
+        // The duplicate legacy copy is swept, never merged.
+        assertFalse(java.io.File(cache, "af2-tid2.ledger.jsonl").exists())
     }
 }

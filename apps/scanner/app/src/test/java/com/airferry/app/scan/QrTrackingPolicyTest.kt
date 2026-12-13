@@ -1,17 +1,30 @@
 package com.airferry.app.scan
 
-import org.junit.Assert.assertEquals
+import org.junit.Assert.*
 import org.junit.Test
 
+/** Android adapter tests. The actual shared C++ policy runs in the FAST WASM suite. */
 class QrTrackingPolicyTest {
-    @Test
-    fun completeRoiHitCancelsPartialFullScanAging() {
-        var streak = 1 // periodic full scan saw only 3/4
-        streak = QrTrackingPolicy.shrinkStreakAfterTrackedResult(streak, 4, 4)
-        assertEquals(0, streak)
-
-        streak += 1
-        streak = QrTrackingPolicy.shrinkStreakAfterTrackedResult(streak, 3, 4)
-        assertEquals(1, streak)
+    @Test fun stateIsBoundedAndPublishedHintsRemainImmutableAcrossParallelWorkers() {
+        val ops = mutableListOf<Int>()
+        val tracker = QrTrackingPolicy { state, op, n ->
+            assertEquals(134, state.size)
+            ops.add(op)
+            if (op == 0) {
+                if (state[0] == 0) 1 else 0
+            } else {
+                state[0] = n
+                state.copyInto(state, 6, 70, 70 + 4 * n)
+                n
+            }
+        }
+        assertNull(tracker.plan())
+        val one = ZxingDecoder.MultiResult(byteArrayOf(), intArrayOf(1, 2, 3, 4))
+        tracker.observe(listOf(one), full = true)
+        val inflight = tracker.plan()
+        tracker.observe(List(20) { one.copy(bbox = intArrayOf(20, 21, 22, 23)) }, full = false)
+        assertEquals(64, tracker.plan()?.size)
+        assertArrayEquals(one.bbox, inflight)
+        assertEquals(listOf(0, 2, 0, 1, 0), ops)
     }
 }

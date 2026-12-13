@@ -51,6 +51,7 @@ public sealed class ScreenCapture : IFrameSource
 
     private bool _disposed;
     private bool _terminated;
+    private bool _timerPeriodActive;
     private int _consecutiveFailures;
     private long _nextFrameAt;
 
@@ -60,6 +61,7 @@ public sealed class ScreenCapture : IFrameSource
     public int Height { get; private set; }
 
     public bool IsOpen => !_disposed && !_terminated;
+    public bool WindowMinimized { get; private set; }
 
     public ScreenCapture(ScreenRegionSource region, int fps = 60)
     {
@@ -69,7 +71,8 @@ public sealed class ScreenCapture : IFrameSource
         }
         _region = region;
         _frameInterval = Math.Max(1, Stopwatch.Frequency / Math.Max(1, fps));
-        _memDc = ScreenNative.CreateCompatibleDC(IntPtr.Zero);
+        _memDc = CreateMemDcOrThrow();
+        _timerPeriodActive = ScreenNative.timeBeginPeriod(1) == 0;
     }
 
     public ScreenCapture(WindowSource window, int fps = 60)
@@ -80,7 +83,25 @@ public sealed class ScreenCapture : IFrameSource
         }
         _window = window;
         _frameInterval = Math.Max(1, Stopwatch.Frequency / Math.Max(1, fps));
-        _memDc = ScreenNative.CreateCompatibleDC(IntPtr.Zero);
+        _memDc = CreateMemDcOrThrow();
+        _timerPeriodActive = ScreenNative.timeBeginPeriod(1) == 0;
+    }
+
+    /// <summary>
+    /// A5: a failed CreateCompatibleDC (desktop/session limit reached) used to
+    /// surface much later as a silent "capture keeps failing" termination.
+    /// Throw a clear, actionable exception at construction instead.
+    /// </summary>
+    private static IntPtr CreateMemDcOrThrow()
+    {
+        IntPtr dc = ScreenNative.CreateCompatibleDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero)
+        {
+            throw new InvalidOperationException(
+                "创建屏幕捕获上下文失败（CreateCompatibleDC 返回空），" +
+                "请重试或重启应用释放 GDI 资源。");
+        }
+        return dc;
     }
 
     /// <summary>
@@ -131,6 +152,11 @@ public sealed class ScreenCapture : IFrameSource
             return;
         }
         _disposed = true;
+        if (_timerPeriodActive)
+        {
+            _timerPeriodActive = false;
+            _ = ScreenNative.timeEndPeriod(1);
+        }
         if (_bitmap != IntPtr.Zero)
         {
             // A bitmap selected into a DC cannot be deleted — deselect first.
@@ -163,9 +189,27 @@ public sealed class ScreenCapture : IFrameSource
         ScreenNative.RECT rect;
         if (_window is not null)
         {
+            if (ScreenNative.IsIconic(_window.Hwnd))
+            {
+                WindowMinimized = true;
+                return false;
+            }
+            WindowMinimized = false;
             if (!ScreenNative.IsWindow(_window.Hwnd))
             {
                 _terminated = true;
+                return false;
+            }
+            // P1: a minimized target is a transient state, not a capture
+            // failure. PrintWindow/BitBlt cannot produce usable pixels while
+            // the window is iconic, so counting those misses would terminate
+            // the source after MaxConsecutiveFailures even though the user
+            // only minimized it. Return a plain miss WITHOUT RegisterFailure
+            // and keep polling until the window is restored; the IsWindow
+            // check above still terminates promptly when it is genuinely
+            // closed.
+            if (ScreenNative.IsIconic(_window.Hwnd))
+            {
                 return false;
             }
             // PrintWindow renders the full window (frame included) at (0,0)
@@ -329,9 +373,14 @@ public sealed class ScreenCapture : IFrameSource
     }
 
     /// <summary>
-    /// Sleep/spin until the next frame slot. Sleep(1) while more than ~2 ms
-    /// remain (the timer resolution makes longer sleeps overshoot), then spin
-    /// the last stretch for a stable ~60 fps.
+    /// Sleep/spin until the next frame slot. P4: hybrid wait — Sleep(1)
+    /// parks the core for the whole coarse stretch (&gt; 1 ms remaining;
+    /// the system timer resolution makes finer sleeps overshoot anyway),
+    /// and only the final sub-millisecond micro-tuning spins. The old
+    /// threshold burned SpinWait(64) rounds across the last 2 ms of EVERY
+    /// frame slot (~12% of a 60 fps budget in pure spin); the spin share is
+    /// now bounded to &lt; 1 ms per slot with the clock re-checked each
+    /// round.
     /// </summary>
     private void Throttle()
     {
@@ -344,7 +393,7 @@ public sealed class ScreenCapture : IFrameSource
         while ((now = Stopwatch.GetTimestamp()) < _nextFrameAt)
         {
             long msLeft = (_nextFrameAt - now) * 1000 / Stopwatch.Frequency;
-            if (msLeft > 2)
+            if (msLeft > 1)
             {
                 Thread.Sleep(1);
             }

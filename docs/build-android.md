@@ -60,7 +60,9 @@ EOF
 
 `ScanActivity` 启动自检在创建/销毁一个 receiver 之前，先调用
 `NativeBridge.nativeAbiVersion()` 并断言其 `>= NativeBridge.NATIVE_ABI_VERSION`
-（= `2`，对应 `AIRFERRY_NATIVE_ABI_VERSION`，即 AF2 快照化 FFI 版本）。
+（= `4`，对应 `core/transfer-engine/src/jni.rs` 的 `AIRFERRY_NATIVE_ABI_VERSION`：
+4 = 发送端绑定（sender*/blake3*/encodeChunkBalanced），3 = 增量式 §13 终验，
+2 = AF2 快照化 FFI；与 `NativeBridge.kt` / [api.md](api.md) 一致）。
 
 旧 `.so` 要么没有该符号（调用抛 `UnsatisfiedLinkError`）要么报更低版本——两种
 情况都会在加载相机前直接进入 `ErrorScreen`「原生库版本过旧」，而**不会**让
@@ -148,6 +150,13 @@ FetchContent_Declare(zxing
 
 **注意**：首次构建需要网络访问；构建缓存后离线可用。
 
+**纯离线构建（`ZXING_SRC_DIR`）**：`core/zxing-decoder/zxing-source.cmake`（Android/Web/Windows
+三端共用的依赖身份机制）支持 `-DZXING_SRC_DIR=<zxing-cpp 源码树路径>`：目录已存在源码时，
+先经 `.airferry-verified-source` 戳（固定 commit + 归档 SHA-256）验证同一性，验证通过即直接使用、
+**全程零网络下载**；验证失败则 FATAL_ERROR 报错，绝不静默使用陈旧/被篡改源码。日常可用
+`./scripts/build-fastzxing.sh --use-cache` 复用 Android `.cxx` 缓存里的 zxing-src（通用 find 探测，
+不硬编码机器哈希路径）。完全离线环境只需预先放置固定 commit 的 zxing-cpp 源码树并传入该参数。
+
 ### 16 KiB page size 对齐（重要）
 
 Android 15+ 支持以 16 KiB page size 运行的设备，2025 年的旗舰机（如 Android 16 的小米新机）
@@ -155,15 +164,35 @@ Android 15+ 支持以 16 KiB page size 运行的设备，2025 年的旗舰机（
 `System.loadLibrary` 会抛 `UnsatisfiedLinkError`，ZXing 解码库加载失败后**所有 QR 解码静默
 失败，表现为扫码端完全扫不出任何码**。
 
-`CMakeLists.txt` 通过链接器选项强制 LOAD 段对齐到 16 KiB：
+16 KiB 对齐**不是 LLVM/cargo-ndk 的默认行为，必须显式声明**（旧版 NDK 链接器默认仍按
+4 KiB 对齐），三处依赖缺一不可：
 
-```cmake
-# app/src/main/cpp/CMakeLists.txt
-add_link_options("-Wl,-z,max-page-size=16384")
-```
+- **C++ 侧 `libairferry_zxing.so`**：`app/src/main/cpp/CMakeLists.txt` 通过链接器选项
+  强制 LOAD 段对齐到 16 KiB：
 
-这样同一个 `.so` 在 4 KiB 和 16 KiB page-size 的设备上都能加载。Rust 侧的
-`libtransfer_engine.so` 由 cargo-ndk/LLVM 默认对齐到 16 KiB，无需额外配置。
+  ```cmake
+  add_link_options("-Wl,-z,max-page-size=16384")
+  ```
+
+- **Rust 侧 `libtransfer_engine.so`**：`compileRustJni`（`apps/scanner/app/build.gradle.kts`）
+  在调用 cargo-ndk 前显式注入
+  `CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-C link-args=-Wl,-z,max-page-size=16384`
+  （已有值时追加而非覆盖）。删掉这段 RUSTFLAGS 即回归 4 KiB 对齐——不存在
+  「LLVM 默认对齐到 16 KiB」这回事。
+
+- **第三方库**：APK 还会打进 CameraX 1.4.1 的 `libimage_processing_util_jni.so` 等预编译
+  `.so`；CameraX 1.4.x 起官方按 16 KiB page size 构建，升降级 CameraX 版本时必须确认
+  其 `.so` 仍满足 16 KiB 对齐。
+
+这样同一个 `.so` 在 4 KiB 和 16 KiB page-size 的设备上都能加载。
+
+**门禁兜底**：`scripts/verify-dist.mjs` 在打包发布产物时用纯 Node ELF64 parser 解析
+dist/ 内 APK 的**全部 `lib/*/*.so` 条目**——自有 `lib/arm64-v8a/libtransfer_engine.so` 与
+`lib/arm64-v8a/libairferry_zxing.so` 必须在位，CameraX 等第三方库一并遍历——断言每个库
+**所有** `PT_LOAD` 段 `p_align >= 16384`，不满足即发布失败（只查自有两库不够：任何一个
+4 KiB 对齐的第三方 `.so` 同样 UnsatisfiedLinkError）。CI 的 android job 也在
+`:app:assembleRelease`（R8 混淆验证）后跑同构的 ELF64 解析检查自有两库，全量 `.so`
+由 verify-dist 收口。
 
 **验证对齐**（NDK 自带 `llvm-readelf`）：
 
@@ -183,31 +212,52 @@ apps/scanner/
 ├── gradlew
 ├── local.properties              # SDK 路径（git-ignored）
 └── app/
-    ├── build.gradle.kts          # 依赖 + NDK/CMake 配置
-    ├── proguard-rules.pro
+    ├── build.gradle.kts          # 依赖 + NDK/CMake + R8 + release 签名配置
+    ├── proguard-rules.pro        # R8 keep 规则（JNI 边界：NativeBridge / ZxingDecoder）
     └── src/main/
         ├── AndroidManifest.xml
         ├── cpp/
-        │   ├── CMakeLists.txt    # ZXing-C++ 构建
-        │   └── scan_jni.cpp      # v1.1.3 ZXing-C++ JNI 解码实现
+        │   ├── CMakeLists.txt    # ZXing-C++ 构建（16 KiB 对齐 + 共用 zxing-source.cmake）
+        │   └── scan_jni.cpp      # ZXing-C++ JNI 解码实现（三端共用解码核心）
         ├── java/com/airferry/app/
+        │   ├── AirFerryApp.kt
         │   ├── nativelib/
-        │   │   └── NativeBridge.kt       # Rust JNI 绑定
+        │   │   └── NativeBridge.kt       # Rust JNI 绑定（接收 + 发送，ABI 4）
         │   ├── scan/
         │   │   ├── ZxingDecoder.kt       # ZXing JNI 绑定
         │   │   ├── QrStreamAnalyzer.kt   # CameraX 分析器（生产者）
         │   │   ├── QrDecodePool.kt       # 并行解码池 + 串行 JNI 摄入
-│   │   ├── ReceiverSessionManager.kt
-│   │   ├── ContentStore.kt       # 内容库存储（entries 索引 + blob 引用计数）
-│   │   ├── TextLike.kt           # 文本类扩展名启发式 + 严格 UTF-8
-│   │   └── FileNameUtil.kt       # 接收文件命名（去重 / 目录）
-│   └── ui/
-│       ├── ScanActivity.kt       # 扫描页（ImageAnalysis 1920×1080；FLAG_KEEP_SCREEN_ON 防长传息屏；压缩后大小用描述符真实值、分段时显示第 N 段/共 M 段、重扫已完成段立即识别跳过不重传整段）
-│       ├── ReceiveDetailActivity.kt  # 结果页同样 FLAG_KEEP_SCREEN_ON（防止恢复瞬间系统超时接管而变暗）
-│       ├── ReceiveTextActivity.kt    # 文字/文本类复制页（同上常亮）
-│       ├── ReceiveBundleActivity.kt  # 多文件；.txt 等可点开复制（同上常亮）
-│       ├── FileListActivity.kt
-│       └── SettingsActivity.kt
+        │   │   ├── QrTrackingPolicy.kt
+        │   │   ├── ReceiverSessionManager.kt
+        │   │   ├── ReceiverSnapshotPolicy.kt
+        │   │   ├── Af2TransferStorage.kt # AF2 接收存储（entries 索引 + chunk 落盘）
+        │   │   ├── Af2LedgerStore.kt     # AF2 账本（跨重启断续恢复/续传）
+        │   │   ├── ChunkSpillStore.kt    # chunk spill 存储（有界内存）
+        │   │   ├── PendingRecoveryStore.kt # 待恢复任务持久化
+        │   │   ├── ContentStore.kt       # 内容库存储（entries 索引 + blob 引用计数）
+        │   │   ├── FileTransfer.kt
+        │   │   ├── TransferMaintenance.kt
+        │   │   ├── CacheCleanup.kt
+        │   │   ├── SafTreeExporter.kt
+        │   │   ├── ScannerOwnership.kt
+        │   │   ├── AirFerryFileProvider.kt
+        │   │   ├── TextLike.kt           # 文本类扩展名启发式 + 严格 UTF-8
+        │   │   └── FileNameUtil.kt       # 接收文件命名（去重 / 目录）
+        │   ├── send/                   # 原生发送端（QR 视频流播放）
+        │   │   ├── SendItem.kt           # 发送条目模型
+        │   │   ├── ChunkPlan.kt          # 发送分块规划（镜像 Rust plan_chunks）
+        │   │   ├── QrBatch.kt
+        │   │   ├── SendFileStreaming.kt  # 流式文件读取 + BLAKE3
+        │   │   ├── SenderPrefetchPolicy.kt
+        │   │   └── SenderSessionManager.kt # 发送会话（播放循环 + 预取管线）
+        │   └── ui/
+        │       ├── ScanActivity.kt       # 扫描页（ImageAnalysis 1920×1080；FLAG_KEEP_SCREEN_ON 防长传息屏；压缩后大小用描述符真实值、分段时显示第 N 段/共 M 段、重扫已完成段立即识别跳过不重传整段）
+        │       ├── SendActivity.kt       # 发送页（原生发送端 QR 视频流播放）
+        │       ├── ReceiveDetailActivity.kt  # 结果页同样 FLAG_KEEP_SCREEN_ON（防止恢复瞬间系统超时接管而变暗）
+        │       ├── ReceiveTextActivity.kt    # 文字/文本类复制页（同上常亮）
+        │       ├── ReceiveBundleActivity.kt  # 多文件；.txt 等可点开复制（同上常亮）
+        │       ├── FileListActivity.kt
+        │       └── SettingsActivity.kt
         ├── jniLibs/arm64-v8a/    # Rust .so（cargo-ndk 产物）
         └── res/                  # 布局 + 资源
 ```

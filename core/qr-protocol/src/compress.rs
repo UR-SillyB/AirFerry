@@ -300,6 +300,11 @@ pub fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
     encoder
         .window_log(ZSTD_WINDOW_LOG_MAX)
         .map_err(|e| Error::Compress(e.to_string()))?;
+    if data.len() >= (1 << 20) {
+        // Long-distance matching finds duplicate files/blocks across the full
+        // 8 MiB chunk window (windowLog <= 23) with negligible CPU overhead.
+        let _ = encoder.long_distance_matching(true);
+    }
     encoder
         .write_all(data)
         .map_err(|e| Error::Compress(e.to_string()))?;
@@ -797,7 +802,7 @@ pub fn compress_xz_preset(data: &[u8], preset: u32) -> Result<Vec<u8>> {
     use std::io::Write;
     let dict = lzma2_dict_at_most((data.len() as u64).clamp(MIN_XZ_DICT_BYTES, MAX_XZ_DICT_BYTES));
     let mut lzma_opts = lzma_rust2::LzmaOptions::with_preset(preset.min(9));
-    lzma_opts.dict_size = dict as u32;
+    lzma_opts.dict_size = dict;
     let mut xz_opts = lzma_rust2::XzOptions {
         lzma_options: lzma_opts,
         ..Default::default()

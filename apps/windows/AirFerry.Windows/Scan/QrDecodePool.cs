@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using OpenCvSharp;
+using AirFerry.Windows.Native;
 
 namespace AirFerry.Windows.Scan;
 
@@ -15,11 +16,11 @@ public sealed class QrDecodePool : IDisposable
 {
     public int WorkerCount { get; } = Math.Clamp(Environment.ProcessorCount - 3, 2, 6);
 
+    private const int MaxTrackedCodes = 16;
     private const int IngestBatch = 4;
-    private const int MultiFullDecodeEvery = 3;
-    private const int MultiPeriodicFullEvery = 30;
-    private const int PartialFullDecodeEvery = 5;
-    private const int TrackShrinkAfterFullScans = 3;
+    private const int HeaderWords = 6;
+    private const int InputOffset = HeaderWords + 4 * MaxTrackedCodes;
+    private readonly int[] _tracker = new int[InputOffset + 4 * MaxTrackedCodes];
     private const float TrackMargin = 0.35F;
 
     private readonly BlockingCollection<GrayFrame> _queue;
@@ -33,13 +34,8 @@ public sealed class QrDecodePool : IDisposable
     private long _capturedFrames;
     private long _droppedFrames;
     private long _decodedSymbols;
-    private long _multiMisses;
-    private long _partialMisses;
-    private long _multiFrames;
-    private int[]? _multiTrackedBboxes;
-    private int _multiLockedCount;
-    private int _lowerFullCountStreak;
-
+    private int _lastFrameWidth;
+    private int _lastFrameHeight;
     internal volatile bool IngestStopped;
     internal readonly object IngestLock = new();
 
@@ -129,6 +125,21 @@ public sealed class QrDecodePool : IDisposable
             return false;
         }
 
+        // Keep the same drop-newest policy without copying a full Y plane
+        // for a saturated decoder. TryAdd still handles concurrent producers.
+        try
+        {
+            if (_queue.Count >= _queue.BoundedCapacity)
+            {
+                Interlocked.Increment(ref _droppedFrames);
+                return false;
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
         byte[] pixels = ArrayPool<byte>.Shared.Rent(length);
         try
         {
@@ -178,6 +189,10 @@ public sealed class QrDecodePool : IDisposable
             {
                 if (!_queue.TryTake(out frame, 200, cancellationToken))
                 {
+                    if (pending.Count > 0)
+                    {
+                        FlushPending(pending);
+                    }
                     continue;
                 }
             }
@@ -242,163 +257,58 @@ public sealed class QrDecodePool : IDisposable
         pending.Clear();
     }
 
+    // FAST ABI 2. Never hold _trackingGate over image decoding.
     private List<ZxingDecoder.MultiResult> DecodeMultiTracked(GrayFrame frame)
     {
-        int[]? tracked;
-        int lockedCount;
+        int[]? boxes = null;
         lock (_trackingGate)
         {
-            tracked = _multiTrackedBboxes;
-            lockedCount = _multiLockedCount;
-        }
-
-        // The periodic full-frame re-lock counts CONSECUTIVE misses: the miss
-        // counter is reset to 0 on any success, and `0 % N == 0` would then
-        // force a full-frame scan on EVERY frame — exactly what the tracked
-        // fast path exists to avoid. Only miss counts that are > 0 and land on
-        // the boundary trigger the cold path (mirrors Android's fix).
-        long misses = Interlocked.Read(ref _multiMisses);
-        long partialMisses = Interlocked.Read(ref _partialMisses);
-        long frameOrdinal = Interlocked.Increment(ref _multiFrames);
-        bool dueFullLock = tracked is null || lockedCount == 0 ||
-            frameOrdinal % MultiPeriodicFullEvery == 0 ||
-            (misses > 0 && misses % MultiFullDecodeEvery == 0) ||
-            (partialMisses > 0 && partialMisses % PartialFullDecodeEvery == 0);
-        if (!dueFullLock && tracked is not null && lockedCount > 0)
-        {
-            List<ZxingDecoder.MultiResult> regionResults = ZxingDecoder.DecodeMulti(
-                frame.Pixels, frame.Length, frame.Width, frame.Height, frame.RowStride,
-                tracked, lockedCount, TrackMargin);
-            if (regionResults.Count > 0)
+            if (NativeZxingBridge.Track(_tracker, (nuint)_tracker.Length, 0, 0) == 0 &&
+                _tracker[0] is > 0 and <= MaxTrackedCodes)
             {
-                UpdateTrackedSlots(regionResults);
-                if (regionResults.Count < lockedCount)
-                {
-                    Interlocked.Increment(ref _partialMisses);
-                }
-                else
-                {
-                    Interlocked.Exchange(ref _partialMisses, 0);
-                }
-                Interlocked.Exchange(ref _multiMisses, 0);
-                return regionResults;
+                boxes = _tracker[HeaderWords..(HeaderWords + 4 * _tracker[0])];
             }
-            Interlocked.Increment(ref _multiMisses);
         }
-
-        List<ZxingDecoder.MultiResult> fullResults = DecodeMultiFull(frame);
-        if (fullResults.Count > 0)
+        if (boxes is not null)
         {
-            MergeFullTrackedSlots(fullResults);
-            Interlocked.Exchange(ref _multiMisses, 0);
+            var hits = ZxingDecoder.DecodeMulti(
+                frame.Pixels, frame.Length, frame.Width, frame.Height, frame.RowStride,
+                boxes, boxes.Length / 4, TrackMargin);
+            Observe(hits, frame.Width, frame.Height, full: false);
+            if (hits.Count > 0) return hits;
         }
-        else
-        {
-            Interlocked.Increment(ref _multiMisses);
-        }
-        Interlocked.Exchange(ref _partialMisses, 0);
-        return fullResults;
-    }
-
-    private static List<ZxingDecoder.MultiResult> DecodeMultiFull(GrayFrame frame) =>
-        ZxingDecoder.DecodeMulti(
+        var all = ZxingDecoder.DecodeMulti(
             frame.Pixels, frame.Length, frame.Width, frame.Height, frame.RowStride,
             hints: null, hintCount: 0, marginFraction: TrackMargin);
+        Observe(all, frame.Width, frame.Height, full: true);
+        return all;
+    }
 
-    private void SeedTrackedSlots(IReadOnlyList<ZxingDecoder.MultiResult> results)
+    public int[] SnapshotTrackedBoxes(out int frameWidth, out int frameHeight)
     {
-        if (results.Count == 0)
-        {
-            return;
-        }
-        int[] packed = new int[results.Count * 4];
-        for (int index = 0; index < results.Count; index++)
-        {
-            Array.Copy(results[index].Bbox, 0, packed, index * 4, 4);
-        }
         lock (_trackingGate)
         {
-            _multiTrackedBboxes = packed;
-            _multiLockedCount = results.Count;
-            _lowerFullCountStreak = 0;
+            frameWidth = _lastFrameWidth;
+            frameHeight = _lastFrameHeight;
+            int n = Math.Clamp(_tracker[0], 0, MaxTrackedCodes);
+            if (n == 0 || frameWidth <= 0 || frameHeight <= 0)
+            {
+                return [];
+            }
+            return _tracker[HeaderWords..(HeaderWords + 4 * n)];
         }
     }
 
-    /// <summary>
-    /// Grow an initially partial lock when a periodic full scan sees more
-    /// codes, but never shrink known slots on a transient partial full scan.
-    /// </summary>
-    private void MergeFullTrackedSlots(IReadOnlyList<ZxingDecoder.MultiResult> results)
+    private void Observe(List<ZxingDecoder.MultiResult> hits, int frameWidth, int frameHeight, bool full)
     {
         lock (_trackingGate)
         {
-            int known = _multiLockedCount;
-            if (known == 0 || results.Count > known)
-            {
-                SeedTrackedSlots(results);
-                return;
-            }
-            if (results.Count < known)
-            {
-                _lowerFullCountStreak++;
-                if (_lowerFullCountStreak >= TrackShrinkAfterFullScans)
-                {
-                    SeedTrackedSlots(results);
-                    return;
-                }
-            }
-            else
-            {
-                _lowerFullCountStreak = 0;
-            }
-            UpdateTrackedSlots(results);
-        }
-    }
-
-    private void UpdateTrackedSlots(IReadOnlyList<ZxingDecoder.MultiResult> results)
-    {
-        lock (_trackingGate)
-        {
-            int[]? old = _multiTrackedBboxes;
-            int count = _multiLockedCount;
-            if (old is null || count == 0)
-            {
-                SeedTrackedSlots(results);
-                return;
-            }
-
-            int[] updated = (int[])old.Clone();
-            bool[] claimed = new bool[count];
-            foreach (ZxingDecoder.MultiResult result in results)
-            {
-                int centerX = (result.Bbox[0] + result.Bbox[2]) / 2;
-                int centerY = (result.Bbox[1] + result.Bbox[3]) / 2;
-                int bestSlot = -1;
-                long bestDistance = long.MaxValue;
-                for (int slot = 0; slot < count; slot++)
-                {
-                    if (claimed[slot])
-                    {
-                        continue;
-                    }
-                    int oldCenterX = (old[slot * 4] + old[slot * 4 + 2]) / 2;
-                    int oldCenterY = (old[slot * 4 + 1] + old[slot * 4 + 3]) / 2;
-                    long dx = (long)centerX - oldCenterX;
-                    long dy = (long)centerY - oldCenterY;
-                    long distance = dx * dx + dy * dy;
-                    if (distance < bestDistance)
-                    {
-                        bestDistance = distance;
-                        bestSlot = slot;
-                    }
-                }
-                if (bestSlot >= 0)
-                {
-                    claimed[bestSlot] = true;
-                    Array.Copy(result.Bbox, 0, updated, bestSlot * 4, 4);
-                }
-            }
-            _multiTrackedBboxes = updated;
+            _lastFrameWidth = frameWidth;
+            _lastFrameHeight = frameHeight;
+            int n = Math.Min(hits.Count, MaxTrackedCodes);
+            for (int i = 0; i < n; i++)
+                Array.Copy(hits[i].Bbox, 0, _tracker, InputOffset + i * 4, 4);
+            NativeZxingBridge.Track(_tracker, (nuint)_tracker.Length, full ? 2 : 1, n);
         }
     }
 

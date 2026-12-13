@@ -36,6 +36,7 @@
     "src",
     "vite.config.ts",
     "vite.receiver.config.ts",
+    "vite.receiver-standalone.config.ts",
     "vite.standalone.config.ts"
   ],
   "exclude": [

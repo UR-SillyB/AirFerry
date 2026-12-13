@@ -15,7 +15,13 @@ extern "C" {
 
 AIRFERRY_ZXING_EXPORT uint32_t airferry_zxing_abi_version()
 {
-    return 1;
+    return 2;
+}
+
+AIRFERRY_ZXING_EXPORT int32_t airferry_zxing_track(
+    int32_t* state, size_t words, int32_t op, int32_t count)
+{
+    return AirFerryZxing::TrackTiles(state, words, op, count);
 }
 
 AIRFERRY_ZXING_EXPORT int airferry_zxing_decode_multi_y(

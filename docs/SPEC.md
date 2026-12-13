@@ -42,8 +42,8 @@
 分块层   Canonical Content Stream → 固定大小 Raw Chunk (默认 8 MiB)
 压缩层   每个 Raw Chunk 独立选择 RAW / Zstd / XZ
 FEC 层   Manifest 与每个 Encoded Chunk 各为一个 RaptorQ Object（RFC 6330）
-帧层     ROOT / OBJECT_META / SYMBOL
-物理层   每帧一个 QR；多码布局并行承载多帧
+帧层     ROOT / OBJECT_META / SYMBOL / CONTROL_BUNDLE / INLINE_SMALL
+物理层   每帧一个 QR；多码布局（1 / 4 / 6 码）并行承载多帧
 ```
 
 - **Entry**：文件、UTF-8 文字或目录。
@@ -111,8 +111,8 @@ object_id = Trunc128(H(
 |---:|---:|---|---|
 | 0 | 2 | magic | ASCII `AF` (`0x4146`) |
 | 2 | 1 | wire_version | 固定 `2` |
-| 3 | 1 | frame_type | `1`=ROOT, `2`=OBJECT_META, `3`=SYMBOL |
-| 4 | 16 | object_id | SYMBOL/META = Object ID；ROOT = Transfer ID |
+| 3 | 1 | frame_type | `1`=ROOT, `2`=OBJECT_META, `3`=SYMBOL, `4`=CONTROL_BUNDLE, `5`=INLINE_SMALL, `6`=COMPACT_SYMBOL, `7`=INLINE_FEC |
+| 4 | 16 | object_id | SYMBOL/META = Object ID；ROOT/CONTROL_BUNDLE/INLINE_SMALL = Transfer ID |
 | 20 | 2 | body_len | Payload Area 内有效字节数 |
 | 22 | 1 | sbn | RaptorQ SBN（控制帧必须 0） |
 | 23 | 3 | esi | RaptorQ ESI，u24 BE（控制帧必须 0） |
@@ -162,11 +162,26 @@ object_id = Trunc128(H(
 | 80 | 32 | encoded_hash |
 
 ### 6.3 Manifest Header (`AFM2`, 80 B)
-- 恒为 RAW 不压缩，上限 16 MiB。
+- Manifest 对象允许使用 `CODEC_RAW (0)` 或 `CODEC_ZSTD (1)`（遵守严格变小不变量，解压后上限 16 MiB，`raw_hash == root.manifest_hash`）。
 - 结构：`[Header 80 B][Entry Records][Chunk Hash Table][Manifest TLVs]`。
 - **Entry Record (60 B + path + TLV)**：`kind` (1=FILE, 2=UTF8_TEXT, 3=DIRECTORY)、`content_offset`、`content_size`、`content_hash`。
 - **路径约束**：Unicode NFC、严格 UTF-8、`/` 分隔、禁止 `..` 与绝对路径、总长 ≤ 1024 B、单段 ≤ 255 B；非目录 Entry 不得同时成为另一 Entry 的祖先路径。
 - **Windows 保存名**：逐目录组件替换 `< > : " | ? *`、修复保留设备名与尾随点/空格，并在每个父目录下按大小写不敏感规则确定性去冲突；只改保存名，不改 Manifest 身份与哈希。
+
+### 6.4 Control Bundle (`AFB2`, `frame_type = 4`)
+- 在单帧内打包 1..=3 条既有控制记录（`ROOT`、`MANIFEST_META`、`CHUNK_META`），`frame.object_id = transfer_id`，`sbn = 0, esi = 0`。
+- 线格式：`magic "AFB2" (4 B) || schema = 1 (1 B) || count (1 B, 1..=3) || reserved = 0 (2 B) || repeated { kind:u8 (1|2) || reserved=0:u8 || len:u16 || record_bytes }`。
+- 当 `T >= 360` 时，一条 3 记录 Bundle（约 356 B）即可让晚加入接收端在单帧内同时锁定 `ROOT` 并绑定 `MANIFEST_META` 与当前 `CHUNK_META`，将稳态控制帧开销降至约 2.65%（`k = 1`）。`T < 360` 自动回退为独立 `ROOT` / `OBJECT_META` 帧。
+
+### 6.5 Inline Small (`AFI2`, `frame_type = 5`)
+- 单分块微传输 1 帧直出快路径：`frame.object_id = transfer_id`，`sbn = 0, esi = 0`。
+- 线格式：`magic "AFI2" (4 B) || schema = 1 (1 B) || manifest_codec:u8 (0|1) || data_codec:u8 (0|1|2) || reserved = 0 (1 B) || chunk_raw_size:u32 || manifest_len:u16 || data_len:u16 || encoded_manifest || encoded_data`。
+- 仅当 `chunk_count == 1` 且编码后总长 `≤ T` 时启用。接收端完整执行有界解压、`transfer_id` 复算、Chunk Hash 与 §8 终验链，并沿用 3 帧异源切流防抖规则。
+
+### 6.6 Inline FEC (`AFF2`, `frame_type = 7`)
+- 多帧微传输快路径：`frame.object_id = transfer_id`，`sbn = 0`，`esi` 为源/修复符号序号。启用 `enable_inline_fec()` 后可将单块文件 + Manifest 拼接为 `[encoded_manifest || encoded_data]` 的单一 RaptorQ 对象免 `ROOT`/`META` 首帧直出并抗丢帧。
+- 线格式：`magic "AFF2" (4 B) || schema = 1 (1 B) || manifest_codec:u8 (0|1) || data_codec:u8 (0|1|2) || reserved = 0 (1 B) || chunk_raw_size:u32 BE || manifest_len:u16 BE || data_len:u16 BE || symbol_data (T - 16 B)`。
+- 接收端按与 `INLINE_SMALL` 相同的 §8 完整性链与 3 帧异源切流防抖规则恢复并校验。
 
 ---
 
@@ -183,24 +198,52 @@ object_id = Trunc128(H(
 - 严格变小才压缩：压缩结果严格小于原始大小时方可使用压缩，否则必须为 RAW。
 
 ### 7.2 标准 Playlist 调度
-```text
-Bootstrap: ROOT × 4 → MANIFEST META × 4 → one complete Manifest source-symbol pass
-Each Chunk i (Epoch 1):  ROOT × 1 → CHUNK i META × 2 → i's source symbols → fresh repair (redundancy 预算)
-Each Chunk i (Epoch 2):   ROOT × 1 → CHUNK i META × 2 → K + redundancy 个全新 Repair ESI（快速恢复轮）
-Each Chunk i (odd Epoch ≥ 3):  ROOT × 1 → CHUNK i META × 2 → 4K + redundancy 个全新 Repair ESI（稳健恢复轮）
-Each Chunk i (even Epoch ≥ 4): ROOT × 1 → CHUNK i META × 2 → K + redundancy 个全新 Repair ESI（快速恢复轮）
-Between Epochs: MANIFEST META × 2 → K + redundancy 个 Manifest Symbol（期间仍重复 ROOT/META）
-Interleave: META 每 ~17 帧广播；ROOT 每 ~31 帧广播；每 ~8 个 Chunk Symbol 插入 1 个 Manifest Symbol
-```
 
-> Epoch 2 使用短的 K+冗余恢复轮：高捕获率接收端可以快速遍历并补齐少量漏块，不承担
-> 稳健长窗口导致的整轮延迟。若仍未完成，奇数恢复轮发送**实际 4K+冗余量**的新
-> Repair（状态目标为 5K+冗余，因为 repair-only 窗口从 symbol_index=K 开始）；偶数恢复轮
-> 恢复短窗口，避免接收率良好的设备永久降速。每轮之间的 Manifest 自包含窗口保证错过启动
-> 阶段或早期 Repair 的晚加入接收端仍可在有限时间内恢复 Manifest。
-> 接收端只保留一个 Chunk Decoder；因此每个稳健窗口必须自足。在均匀/固定码位捕获模型
-> 下，默认 5% 冗余的理论完成门槛约为 K/4.05K=24.7%（实际需为解码开销留余量）。协议
-> 不宣称低于该门槛跨 Chunk 窗口积累；这避免把有限 Decoder 资源错误描述为无条件活性。
+下文的一个位置代表一个二维码。四码同屏时，每个显示帧包含四个连续位置。
+每个对象的 K 为其源符号总数，R 为 `max(1, floor(K × redundancy_pct / 100))`。
+调度只决定既有 AF2 帧的播放顺序和次数，保持线格式、身份绑定、二维码密度与扫码参数不变。
+
+| 阶段 | 播放内容 |
+|---|---|
+| 启动 | ROOT × 4、MANIFEST META × 4、完整 Manifest 源符号。若 K < 4，用新鲜 Repair 补到 4 个符号 |
+| 第 1 轮 | 依次播放各块的 K 个源符号与 R 个新鲜 Repair |
+| 第 2 轮 | 每块 K + R 个新鲜 Repair。根据首轮实际 OTI 估算的接收缓存占用，按下述规则分批或延长 |
+| 第 3 轮及其后的奇数轮 | 每块 4K + R 个新鲜 Repair。超出缓存预算时，第 5、9、13… 轮延长到 8K + R |
+| 第 4 轮及其后的偶数轮 | 每块 K + R 个新鲜 Repair，缩短缺块重访时间 |
+| 每次遍历之间 | MANIFEST META × 2 与 Manifest 的 K + R 个新鲜 Repair。长窗口继续轮播 ROOT 与 META |
+
+允许在启动前选择第一个分块，默认从第 1 块开始。完整遍历从所选分块开始，按原顺序播放到
+末尾后接回第 1 块，回到起点时才结束遍历。分块索引、清单顺序和三层身份不随播放起点改变。
+接收端显示最小的缺失块号（界面从 1 开始），不能从已完成块数推算这个位置。
+
+第 2 轮根据所有分块能否同时保留选择恢复方式，发送端无需反馈，也不推断实际丢帧率。
+
+- 总分块数不超过 32 且预估保留状态不超过 64 MiB 时，至少有两块且预估占用达到 512 KiB 的传输分三次遍历。每块记 N = K + R。第一次发送 A = `ceil(N/10)`，第二次发送 B = `max(1, min(ceil(7N/20) + G, N-A-1))`，第三次发送 `max(1, N-A-B)`。起始块取 G = `min(122, ceil(3N/20))`，其余块取 G = 0。起始块较早补发一部分修复符号，以照顾错过开头的接收端。N ≥ 3 时三次合计仍为 N。单块或小传输保留一次完整窗口。
+- 超出任一上限时，设分块总数为 C。用首轮最大的单块保留成本除入 64 MiB，向下取整后取与 C、32 的最小值 L。按播放顺序的最后 L 块可在内存中同时保留。若 `C - L + 1` 超过 128 或按 §12 的槽位大小计算超过 128 MiB，仍逐块连续发送 2K + R 个新鲜 Repair。多算的一个槽位供换入前临时写出。
+- 其余超出内存的传输，先完整遍历一遍，每块发 `E = ceil((K+R)/10)` 个新鲜 Repair，优先补小缺口。再完整遍历一遍，前 C − L 块各连续发 `F = 2K + max(R-E, min(R, max(16, ceil(K/100))))`。即使临时文件不可用，仍有至少 2K 个修复符号。
+- 若 L 只有 1，最后一块也连续发 F。若 L ≥ 2，末尾 L 块在这次完整遍历中各发 `A = min(ceil(31K/100), F-2)`，然后仅对这 L 块再按原序遍历两次，各发 `B = min(ceil(106K/100), F-A-1)` 和 `F-A-B`。三段合计 F。每段之间照常插入 Manifest 窗口。宿主应按核心报告的后继块预取。
+- 以上调度仅改变合法帧的播放顺序与次数。接收端按对象和 ESI 路由，不依赖窗口边界。单个 4K + R 或 8K + R 稳健窗口仍能独立恢复，理论最低捕获率为 K/(4K+R) 或 K/(8K+R)，实际还需预留控制帧漏扫和解码开销。
+
+每个分块窗口先发送一个 ROOT 和两个 CHUNK META。窗口包含至少 64 个数据或修复符号时，
+开头八个位置依次为 `ROOT、META、META、符号、META、符号、符号、META`。
+四个 META 分布在四个码位上，可抵抗整屏漏扫。这里的三个符号计入窗口预算。
+
+分块窗口的前导序列结束后，根据全局二维码序号 n（从 1 开始，包含启动与所有窗口）插入控制帧。
+令 K 为清单的源符号数，P = `min(8, ceil(K/8))`，W = `61 × max(32, ceil(3K/P))`。
+
+| 阶段 | 位置 | ROOT | CHUNK META | MANIFEST META | Manifest Repair |
+|---|---|---|---|---|---|
+| n ≤ W | n mod 61 | 0 | 8、38 | 16 | 依序取前 P 个位置 |
+| n > W | (n − W) mod 113 | 0、60 | 8、68 | 16 | 依序取前 Q 个位置 |
+
+- 启动期修复位置依次为 `[24, 46, 4, 20, 42, 12, 30, 54]`。
+- 稳定期修复位置依次为 `[24, 84, 46, 104, 36, 96, 12, 72, 54, 6, 28, 88, 42, 102, 50]`。K = 1 时 Q = 1，否则令 S = `min(P, max(ceil(P/2), ceil(K/96)))`，Q = `ceil(113S/61)`。
+- 其余位置发送当前块符号。61 和 113 都与 4、8 互质，固定码位隔屏采集也能依次看到位置 0、8、16、24。稳定期内 ROOT 与 CHUNK META 各自的相邻位置间距均不超过 60。MANIFEST META 间距增加至 113，错过启动窗口的接收端可能需要多等一段时间才能获取清单。
+- 启动与遍历间的独立清单窗口沿用各自的重复规则。取帧失败不得消耗序号或 Repair ESI。接收端不得依赖周期推断帧类型或对象身份。
+- **CONTROL_BUNDLE 紧凑前导与稳态插播**（`T >= 360`）：启动阶段以 `CONTROL_BUNDLE(ROOT + MANIFEST_META) × 4` 替代原先 8 帧独立头；分块前导压缩为槽位 `0、4、7`（跨 4 码与 6 码双屏边界，短尾 `< 64` 仅发 `0、4`）；稳态插播周期仍为素数 61 / 113（与 1/2/4/6/8/12 均互质），在位置 `0、31`（启动期）和 `0、57`（稳定期）播发 3 记录 `CONTROL_BUNDLE`，在位置 `8` 等槽位播发 Manifest Repair，`k = 1` 时稳定期控制开销仅 `3/113 ≈ 2.65%`。
+- **多 Source Block 轮询交错**：当单个编码对象包含多个 Source Block（`Z > 1`）时，源符号按 `SBN 0, 1, ..., Z-1` 轮询交错发射，避免突发丢屏集中击穿单一 Source Block。
+- **超大文件 Epoch 1 分组恢复调度**：当分块总数 `C` 超出接收端 RAM（64 MiB）与磁盘临时符号缓存（128 MiB）联合容量（默认 8 MiB 分块下 `C > 22`，即 > 176 MiB）时，发送端将第 1 轮自动划分为每组不超过 `joint_cap - 4` 块的均衡分组（末尾组保留最大安全容量）。每个非末尾组播完本组源符号 + 冗余后，立即对该组执行一趟局部修复（累计约 `1.38K` 符号，覆盖 ≥75% 捕获率与单码遮挡），使接收端在切往下一组前即可全部落盘并清空 RAM 与磁盘临时槽；末尾组播完即结束第 1 轮（零丢帧直达完成），第 2 轮先对末尾组做 10% / 补足至 1.38K 两趟快速渐进修复，再对全文件做 `2K + R` 稳健遍历。
+
 > 新鲜 Repair ESI 接近 24 位上限时 MUST 固定新鲜游标，并用独立游标显式循环重放合法的
 > Repair 命名空间，禁止把新鲜游标回绕、panic、停止对象或退化为仅 Source 的流。仅 Source
 > 重放会让固定四码位捕获者永久只看到约 1/4 Source；完整 Repair 重放仍维持上述捕获门槛。
@@ -258,20 +301,27 @@ total_raw_size, chunk_raw_size, chunk_count, completed_bitmap, chunk_hash[](Mani
 |---|---:|
 | T | 256..=2400，8 对齐 |
 | Manifest | 16 MiB |
-| Entry 数 / 单路径 | 4096 / 1024 B |
-| chunk_raw_size | 1..32 MiB 2 的幂（默认 8） |
+| Entry 数 / 单路径 | 16384 / 1024 B |
+| chunk_raw_size | 1..32 MiB 2 的幂（默认 8；`recommended_chunk_raw_size` 按总大小自适应 `1/2/4/8 MiB`） |
 | chunk_count / 总大小 | 131072 / 4 TiB（`total_raw_size ≥ 1`） |
 | 单 Encoded Object | 32 MiB（Manifest 16 MiB） |
 | Source Blocks / ESI | 255 / < 2²⁴（新鲜 Repair 触顶后显式循环重放合法 Repair；新鲜游标不回绕） |
 | zstd windowLog / XZ 内存 | 23 / 128 MiB |
-| 活跃 Decoder | Manifest 1 + Chunk 1 |
+| 活跃 Decoder（本仓库实现） | Manifest 1 + 未完成 Chunk 最多 32 个，共用 64 MiB 保留状态预算；`Pre-META` 64 槽环形缓存先到符号 |
 | 每 Source Block 已接收唯一 ESI | `K + max(K/4, 64)`（超限后丢弃该 Decoder） |
 | 未知 Object 符号缓存 | **0** |
 
+接收端在建立 Chunk Decoder 前，按每个 Source Block 的唯一 ESI 上限预估符号、包和去重表的保留成本。
+超预算时优先淘汰最久未收到新符号的 Chunk Decoder。重复 META 和重复符号不刷新顺序。该预算覆盖
+在播放窗口之间保留的 Chunk Decoder 状态。临时译码、解压、Manifest 与宿主缓冲另行受各自上限约束。
+
+宿主可在当前接收会话中提供至多 512 MiB 的临时文件，保存被逐出且所有 Source Block 的唯一符号数均尚未达到 K 的已绑定对象（单块与多 Source Block 均支持，每条符号头 4 字节打包 `(sbn << 24) | esi`）。每槽上限为 `chunk_raw_size + ceil(chunk_raw_size / 64)`，最多 128 槽，满时保留先写入的对象。索引、完整 META 与 BLAKE3 摘要保留在内存。相同 META 再次通过验证后才可恢复，恢复的数据计入进度估计，不能重复增加摄入计数。读写或摘要校验失败时放弃相应临时记录，继续等待线上符号。切换广播实例或传输时清空临时索引。临时符号不进入完成账本，进程重启后只恢复已提交的分块，仍须复验。
+
 宿主还必须设置可落盘的传输总量上限，且在建立 Decoder 前检查 ROOT：Web/WASM 默认
 8 GiB、Android 默认 16 GiB、桌面原生默认 128 GiB。协议的 4 TiB 是线格式上限，不是
-单个设备必须承诺的资源额度。由于单向信道无法协商能力，仓库内通用 Web 发送端以最小的
-8 GiB 接收预算为发送上限，确保发出的任务可被任一内置接收端接受。写盘失败时宿主必须
+单个设备必须承诺的资源额度。单向信道无法协商能力。Web 发送端通用模式限制为 8 GiB，
+超出时须为本次传输明确选择 Android 或 Windows 原生接收端，按对应上限检查文件总量。
+断点校验可在收码间隙逐块进行，交付前仍须完成所有分块及最终内容校验。写盘失败时宿主必须
 停止摄入并显式报错，不得无限内存回退。
 
 ### 12.1 安全边界
@@ -317,3 +367,12 @@ type:u16 || length:u16 || value          type & 0x8000 = Critical
 - 预留方向：Ed25519 签名、分块 AEAD、SHA-256 注册（外部合规核验）、双向确认 Profile、CDC 分块。
 - 已知 Entry 注解 TLV（均 Optional）：`0x0101` mtime_ms(u64)、`0x0102` unix_mode(u32)、
   `0x0103` mime(UTF-8 ≤ 255B)、`0x0104` type_class(u8，纯 UI 提示，非信任来源)。
+- 已知 META 遥测 TLV（Optional）：`0x0201` `META_TLV_SWEEP_INFO`（`epoch: u16 BE || remaining_chunks_in_sweep: u16 BE`），发送端用于通告当前遍历轮次与剩余分块数，不改变 `ObjectMetaRecord` 语义去重（`matches_semantic` 忽略 `0x0201`）。
+- 已知 ROOT TLV（Critical）：`0x8001` `compact_symbol_t(u16 BE)`——声明紧凑符号帧（`frame_type = 6`，16 B 头含 8 B `object_id[..8]` 短路由前缀 + T B 按 `(short_id, sbn, esi)` 确定性白化载荷 + 完整 4 B IEEE CRC-32，共 20 B 开销）的符号大小 `T = control_t + 8`，使控制帧（`30 + control_t = T + 22`）与紧凑符号帧（`20 + T`）共享同一光学码版本，且旧端遇到未知 Critical TLV 会 fail-closed 拒收并提示升级。
+
+---
+
+## 15. 光学承载层（标准 QR 与高速码 AF-Grid）
+
+- 线协议 AF2 帧与光学承载层解耦：发送端可在**高速码 AF-Grid v2（`AG\x02`，向后兼容 `AG\x01`，新会话默认预设 `core/qr-protocol/profiles.json`；4 角 7×7 定位符 + 周边时序轨 + `N ≥ 105` 中心 `5×5` 弯曲畸变对齐靶 + `hdr_raw[5]` 8 位载荷变化摘要 `tag8` + 双备份 RS(16,10)/CRC-16 帧头 + 可配置交织 RS(255, 255-P) 载荷，默认 P=16 亦支持 24/32 最高 48，同密度 +16.6%～+19.8% 容量）**与**标准二维码（ISO 18004 EC-L，可随时切换，已有用户配置保持兼容）**之间切换，同屏码数支持 `1..=16` 自定义网格。
+- 接收端统一解码核（`core/zxing-decoder`）在同一帧灰度图上自动探测并解出标准 QR 与 AF-Grid，无需人工切换开关。

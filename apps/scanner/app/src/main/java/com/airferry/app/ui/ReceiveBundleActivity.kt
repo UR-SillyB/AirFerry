@@ -51,9 +51,12 @@ private val Error = Color(0xFFEF4444)
  * the bundle's sanitized relative hierarchy. The entire set can also be
  * shared via ACTION_SEND_MULTIPLE.
  *
- * Files are passed via three parallel string-array extras ("FILE_PATHS",
- * "FILE_NAMES", "FILE_SIZES") rather than a Parcelable to avoid adding the
- * kotlin-parcelize plugin to the build.
+ * Files are resolved from the ContentStore index by the single scalar
+ * "BUNDLE_ID" extra: the legacy parallel string-array extras ("FILE_PATHS",
+ * "FILE_NAMES", "FILE_SIZES") carried up to 4096 members per Intent and
+ * overflowed the ~1 MiB Binder transaction limit (TransactionTooLargeException).
+ * The array extras are kept ONLY as a fallback for callers that predate
+ * BUNDLE_ID.
  */
 class ReceiveBundleActivity : ComponentActivity() {
 
@@ -90,25 +93,29 @@ class ReceiveBundleActivity : ComponentActivity() {
     private fun saveAllToTree(treeUri: Uri) {
         val snapshot = files.toList()
         Toast.makeText(this, "正在保存 ${snapshot.size} 个文件…", Toast.LENGTH_SHORT).show()
-        saveExecutor.execute {
-            var saved = 0
-            val error = try {
-                saved = SafTreeExporter.copyAll(
-                    this,
-                    treeUri,
-                    snapshot.map { SafTreeExporter.Item(File(it.filePath), it.name) },
-                )
-                null
-            } catch (e: Exception) {
-                e.message ?: e.javaClass.simpleName
-            }
-            runOnUiThread {
-                if (error == null) {
-                    Toast.makeText(this, "已保存 $saved 个文件（目录结构已保留）", Toast.LENGTH_LONG).show()
-                } else {
-                    Toast.makeText(this, "保存失败（已保存 $saved 个）: $error", Toast.LENGTH_LONG).show()
+        try {
+            saveExecutor.execute {
+                var saved = 0
+                val error = try {
+                    saved = SafTreeExporter.copyAll(
+                        this,
+                        treeUri,
+                        snapshot.map { SafTreeExporter.Item(File(it.filePath), it.name) },
+                    )
+                    null
+                } catch (e: Exception) {
+                    e.message ?: e.javaClass.simpleName
+                }
+                runOnUiThread {
+                    if (error == null) {
+                        Toast.makeText(this, "已保存 $saved 个文件（目录结构已保留）", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "保存失败（已保存 $saved 个）: $error", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Activity already being destroyed (onDestroy shut the executor).
         }
     }
 
@@ -124,9 +131,7 @@ class ReceiveBundleActivity : ComponentActivity() {
         // Keep the screen lit after recovery (see ReceiveDetailActivity).
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val paths = intent.getStringArrayListExtra("FILE_PATHS") ?: arrayListOf()
-        val names = intent.getStringArrayListExtra("FILE_NAMES") ?: arrayListOf()
-        val sizes = intent.getStringArrayListExtra("FILE_SIZES") ?: arrayListOf()
+        val bundleId = intent.getStringExtra("BUNDLE_ID").orEmpty().trim()
         files.clear()
         // Intent extras are trusted only as far as they stay inside the
         // app-private ContentStore root: the activities are exported=false,
@@ -138,18 +143,57 @@ class ReceiveBundleActivity : ComponentActivity() {
         } catch (_: java.io.IOException) {
             ""
         }
-        for (i in paths.indices) {
-            val name = names.getOrElse(i) { "file_$i" }
-            val size = sizes.getOrElse(i) { "0" }.toLongOrNull() ?: 0L
-            val canonical = try {
-                File(paths[i]).canonicalPath
-            } catch (_: java.io.IOException) {
-                null
+        if (bundleId.isNotEmpty()) {
+            // P2: resolve bundle members from ContentStore on a background
+            // thread (avoiding main-thread index.json I/O and up to 4096 stat
+            // syscalls / ContentStore monitor contention on large bundles).
+            try {
+                saveExecutor.execute {
+                    val resolved = ArrayList<FileInfo>()
+                    val members = try {
+                        ContentStore.membersOfBundle(ContentStore.listEntries(this), bundleId)
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    val rootPrefix = ContentStore.root(this).absolutePath
+                        .trimEnd(File.separatorChar) + File.separatorChar
+                    for (entry in members) {
+                        val blob = entry.blobFile(this)
+                        val absPath = blob.absolutePath
+                        if (!absPath.startsWith(rootPrefix)) {
+                            continue
+                        }
+                        resolved.add(FileInfo(absPath, entry.name, entry.size))
+                    }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            files.clear()
+                            files.addAll(resolved)
+                        }
+                    }
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                // Activity already being destroyed.
             }
-            if (canonical == null || storeRoot.isEmpty() || !canonical.startsWith(storeRoot)) {
-                continue
+        } else {
+            // Legacy fallback: parallel string-array extras, only for callers
+            // that predate BUNDLE_ID.
+            val paths = intent.getStringArrayListExtra("FILE_PATHS") ?: arrayListOf()
+            val names = intent.getStringArrayListExtra("FILE_NAMES") ?: arrayListOf()
+            val sizes = intent.getStringArrayListExtra("FILE_SIZES") ?: arrayListOf()
+            for (i in paths.indices) {
+                val name = names.getOrElse(i) { "file_$i" }
+                val size = sizes.getOrElse(i) { "0" }.toLongOrNull() ?: 0L
+                val canonical = try {
+                    File(paths[i]).canonicalPath
+                } catch (_: java.io.IOException) {
+                    null
+                }
+                if (canonical == null || storeRoot.isEmpty() || !canonical.startsWith(storeRoot)) {
+                    continue
+                }
+                files.add(FileInfo(canonical, name, size))
             }
-            files.add(FileInfo(canonical, name, size))
         }
         expectedCrc = intent.getLongExtra("CRC32", 0L)
         receivedCrc = intent.getLongExtra("CRC32_RECEIVED", 0L)
@@ -419,22 +463,26 @@ class ReceiveBundleActivity : ComponentActivity() {
         // M6: the full stream copy runs on the background executor; the
         // completion toast hops back to the main thread.
         Toast.makeText(this, "保存中…", Toast.LENGTH_SHORT).show()
-        saveExecutor.execute {
-            val error: String? = try {
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    src.inputStream().use { it.copyTo(out) }
+        try {
+            saveExecutor.execute {
+                val error: String? = try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        src.inputStream().use { it.copyTo(out) }
+                    }
+                    null
+                } catch (e: Exception) {
+                    e.message
                 }
-                null
-            } catch (e: Exception) {
-                e.message
-            }
-            runOnUiThread {
-                if (error == null) {
-                    Toast.makeText(this, "已保存 ${info.name}", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this, "保存失败: $error", Toast.LENGTH_LONG).show()
+                runOnUiThread {
+                    if (error == null) {
+                        Toast.makeText(this, "已保存 ${info.name}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "保存失败: $error", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Activity already being destroyed (onDestroy shut the executor).
         }
     }
 
@@ -485,6 +533,12 @@ class ReceiveBundleActivity : ComponentActivity() {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(Intent.createChooser(intent, "分享全部文件"))
+        } catch (_: android.os.TransactionTooLargeException) {
+            Toast.makeText(
+                this,
+                "文件数量过多超出系统分享上限，请改用「保存全部」导出到文件夹",
+                Toast.LENGTH_LONG
+            ).show()
         } catch (e: Exception) {
             Toast.makeText(this, "分享失败: ${e.message}", Toast.LENGTH_LONG).show()
         }

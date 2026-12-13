@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -53,7 +54,8 @@ public static class ContentStore
         string? BundleId = null,
         string? BundleTitle = null,
         long? ExpectedSize = null,
-        string? StableEntryId = null);
+        string? StableEntryId = null,
+        string? ExpectedSha256Hex = null);
 
     private sealed record PendingPublication(
         string BlobPath,
@@ -236,7 +238,9 @@ public static class ContentStore
                     long sourceLength = new FileInfo(request.FilePath).Length;
                     if (request.ExpectedSize is not null && sourceLength != request.ExpectedSize.Value)
                         throw new InvalidDataException("staged file length differs from manifest");
-                    string hash = Sha256HexFile(request.FilePath);
+                    string hash = request.ExpectedSha256Hex is { Length: 64 } preHash
+                        ? preHash.ToLowerInvariant()
+                        : Sha256HexFile(request.FilePath);
                     string path = BlobPath(hash);
                     string storedName = request.BundleId is not null
                         ? FileNameUtil.SanitizeRelativePath(request.DisplayName)
@@ -702,6 +706,17 @@ public static class ContentStore
             dir, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.publish");
         try
         {
+            if (TryCreateHardLink(temp, source, out bool verifiedExisting) &&
+                new FileInfo(temp).Length == expectedSize &&
+                (verifiedExisting || string.Equals(Sha256HexFile(temp), expectedHash, StringComparison.Ordinal)))
+            {
+                File.Move(temp, target, overwrite: true);
+                return;
+            }
+            if (File.Exists(temp))
+            {
+                try { File.Delete(temp); } catch { }
+            }
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long copied = 0;
             using (var input = new FileStream(
@@ -734,4 +749,24 @@ public static class ContentStore
             try { File.Delete(temp); } catch { }
         }
     }
+
+    private static bool TryCreateHardLink(string linkPath, string existingPath, out bool verifiedEmpty)
+    {
+        verifiedEmpty = false;
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            return CreateHardLinkW(linkPath, existingPath, IntPtr.Zero);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateHardLinkW(
+        string lpFileName,
+        string lpExistingFileName,
+        IntPtr lpSecurityAttributes);
 }

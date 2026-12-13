@@ -21,11 +21,12 @@ object NativeBridge {
      * - 3: bounded-memory incremental §13 final verification.
      * - 4: sender-side bindings added (`senderBuildStreamed`/`senderNextQr`/
      *   `senderStageChunk` + prep helpers); receiver API unchanged.
+     * - 5: bounded native scratch and unfinished symbol journals.
      * A stale `.so` either lacks this symbol (calling it throws
      * `UnsatisfiedLinkError`) or reports an older version — either way the
      * host must refuse to run instead of silently "staying synchronising".
      */
-    const val NATIVE_ABI_VERSION = 4
+    const val NATIVE_ABI_VERSION = 5
 
     /** Report the native ABI / protocol capability version. */
     external fun nativeAbiVersion(): Int
@@ -35,6 +36,10 @@ object NativeBridge {
         sessionIdLo: Long,
         sessionIdHi: Long
     ): Long
+
+    external fun receiverSetStorage(handle: Long, path: String, free: Long): Int
+    external fun receiverFlushEquations(handle: Long)
+    external fun receiverDiscardEquations(handle: Long): Int
 
     /**
      * Ingest a frame. Returns a packed status word (see [IngestStatus]) instead
@@ -74,10 +79,13 @@ object NativeBridge {
     /** Reassemble chunk `index` bytes. */
     external fun receiverAssembleChunk(handle: Long, index: Int): ByteArray?
 
+    /** Atomically remove and return chunk `index` bytes (or null). */
+    external fun receiverTakeChunk(handle: Long, index: Int): ByteArray?
+
     /**
      * Index of the chunk completed by the most recent ChunkReady frame, or -1.
-     * Pair with [receiverAssembleChunk] + [receiverForgetChunk] to persist
-     * chunks incrementally and keep native memory bounded by one chunk.
+     * Pair with [receiverTakeChunk] or [receiverAssembleChunk] + [receiverForgetChunk]
+     * to persist chunks incrementally and keep native memory bounded by one chunk.
      */
     external fun receiverLastChunkIndex(handle: Long): Int
 
@@ -150,6 +158,9 @@ object NativeBridge {
 
     external fun senderDestroy(handle: Long)
 
+    /** Select optical code mode: 0 = Standard QR (default), 1 = High-Speed AF-Grid. */
+    external fun senderSetCodeMode(handle: Long, mode: Int)
+
     /**
      * Pull the next QR batch: packed `u32le count`, then per tile
      * `u32le side` + `side²` 0/1 module bytes (1 = dark) — the same layout the
@@ -176,6 +187,9 @@ object NativeBridge {
     /** Playlist position hint: chunk index inside a chunk window, -1 during bootstrap. */
     external fun senderCurrentChunkIndex(handle: Long): Int
 
+    /** Actual playlist successor, including a partial recovery pass. */
+    external fun senderNextChunkIndex(handle: Long): Int
+
     /** 1-based broadcast epoch. */
     external fun senderEpoch(handle: Long): Int
 
@@ -188,7 +202,16 @@ object NativeBridge {
      */
     external fun senderStatsJson(handle: Long): String?
 
+    /** Set initial chunk index (0..chunkCount-1) for Epoch 1补播 / jump. */
+    external fun senderSetStartChunk(handle: Long, index: Int): Boolean
+
+    /** Current Epoch 1 first-pass source progress ordinal. */
+    external fun senderFirstPassPosition(handle: Long): Long
+
     external fun senderTransferIdHex(handle: Long): String?
+
+    /** Adaptive chunk raw size (`1..=8 MiB`) matching [totalRawSize]. */
+    external fun recommendedChunkRawSize(totalRawSize: Long): Int
 
     // ===== prep helpers (ABI 4) =====
 
@@ -196,6 +219,9 @@ object NativeBridge {
     external fun blake3Create(): Long
 
     external fun blake3Update(handle: Long, bytes: ByteArray)
+
+    /** Feed one buffer into two independent hashers with one JNI copy. */
+    external fun blake3UpdatePair(handleA: Long, handleB: Long, bytes: ByteArray)
 
     /** Finalize and DESTROY the hasher; returns the 32-byte digest. */
     external fun blake3Digest(handle: Long): ByteArray

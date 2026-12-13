@@ -3,12 +3,9 @@
  *
  * Single bounded-memory pass over the user's selection (§9.3): every chunk is
  * assembled once from `File.slice()` reads, hashed incrementally (per-entry +
- * per-chunk BLAKE3) and balanced-encoded in the same pass. Only metadata and
- * 32-byte digests leave this worker — the content bytes NEVER materialize on
- * the main thread. The retained item sources + chunk plan then serve
- * play-time `stage` requests: a chunk's raw bytes are re-assembled and
- * deterministically re-encoded on demand, keeping the WASM sender's content
- * memory at one chunk at a time.
+ * per-chunk BLAKE3). Large jobs only pre-encode the starting pair. During
+ * playback the worker stages the next chunk from retained sources and produces
+ * transferable QR matrices from the same WASM instance, on demand.
  *
  * Memory profile (bounded-memory by design constants, NOT by transfer size):
  *   - one chunk's raw bytes + one encode in flight during the pass/stage;
@@ -34,13 +31,17 @@ import {
   uniqueSenderPath,
   type SenderFileItem,
 } from "@/lib/sender-path"
+import { consumeEncodedChunk } from "@/lib/transfer-ownership"
 import {
-  consumeEncodedChunk,
-  retainBytes,
-  uniqueTransferBuffers,
-} from "@/lib/transfer-ownership"
-import { ensureWasm, Blake3Wasm, encode_chunk_balanced, plan_chunks } from "@/wasm/loader"
-import { MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB } from "@/types"
+  ensureWasm, Blake3Wasm, encode_chunk_balanced, plan_chunks, raw_pass_codes, SenderBuilderWasm,
+  type SenderSessionWasm,
+} from "@/wasm/loader"
+import { createChunkStager, type ChunkEncoding } from "@/lib/chunk-stager"
+import { QR_QUEUE_CAPACITY, type QrFrameBatch } from "@/lib/qr-playback"
+import {
+  MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB, WEB_CHUNK_BYTES, validPlaybackStart,
+  sendLimitBytes, type PlaybackStart
+} from "@/types"
 
 export const KIND_FILE = 1
 export const KIND_UTF8_TEXT = 2
@@ -55,8 +56,8 @@ const ENCODING_CACHE_CAP = 256 * 1024 * 1024
  * RAW fast path useful without adding a 256 MiB floor on low-memory browsers. */
 const RAW_ENCODING_CACHE_CAP = 64 * 1024 * 1024
 
-/** AF2 wire format: the Manifest carries at most 4096 entries. */
-const MAX_ENTRIES = 4096
+/** AF2 wire format: the Manifest carries at most 16384 entries. */
+const MAX_ENTRIES = 16384
 
 /** Max wait for the main thread's prepareContinue after the probe phase. */
 const PROBE_TIMEOUT_MS = 5_000
@@ -76,11 +77,13 @@ export interface PreparedEntry {
   fingerprint: string
 }
 
-export interface EncodeParams {
+export interface EncodeParams extends PlaybackStart {
   /** Playout payload rate in bytes/sec — feeds the balanced codec policy. */
   channelBps: number
   /** Single-chunk transfers always escalate to the high-ratio preset. */
   forceFull: boolean
+  /** Optional adaptive chunk raw size (`1..=8 MiB`); defaults to `WEB_CHUNK_BYTES`. */
+  chunkRawSize?: number
 }
 
 /** One planned chunk: which item ranges assemble its raw bytes. */
@@ -111,16 +114,24 @@ function post(msg: unknown, transfer: Transferable[] = []): void {
   ;(postMessage as (m: unknown, transfer?: Transferable[]) => void)(msg, transfer)
 }
 
-/** Retained state of the last COMMITTED prepare — serves stage requests. */
+/** Retained sources, manifest inputs and encoder for the last committed prepare. */
 let active: {
   jobId: number
   sources: ItemSource[]
   chunks: PlannedChunk[]
+  chunkRawSize: number
   params: EncodeParams
-  /** codec != RAW encodings, capped at ENCODING_CACHE_CAP (FIFO eviction). */
-  encodings: Map<number, { codec: number; data: Uint8Array; rawHash: Uint8Array }>
+  /** LRU of encodings, with a separate cap for RAW media. */
+  encodings: Map<number, ChunkEncoding>
   encodingsBytes: number
   rawEncodingsBytes: number
+  prepared: { entries: PreparedEntry[]; chunkHashes: Uint8Array[] } | null
+  playback: {
+    session: SenderSessionWasm
+    stager: ReturnType<typeof createChunkStager>
+    pulls: Promise<void>
+    pending: number
+  } | null
 } | null = null
 
 /** Latest prepare jobId RECEIVED (set synchronously, in receipt order). */
@@ -146,6 +157,7 @@ async function readSourceRange(src: ItemSource, start: number, len: number): Pro
     }
     return new Uint8Array(buf)
   }
+  if (start + len > src.bytes.length) throw new Error("读取分块时文件长度发生变化")
   return src.bytes.subarray(start, start + len)
 }
 
@@ -161,6 +173,12 @@ async function assembleChunk(
   hashInto?: Blake3Wasm
 ): Promise<Uint8Array> {
   const planned = a.chunks[index]
+  if (planned.segments.length === 1) {
+    const seg = planned.segments[0]
+    const data = await readSourceRange(a.sources[seg.item], seg.start, seg.len)
+    hashInto?.update(data)
+    return data
+  }
   const total = planned.segments.reduce((s, g) => s + g.len, 0)
   const out = new Uint8Array(total)
   let pos = 0
@@ -223,35 +241,294 @@ function cacheEncoding(
       if (evict.codec === 0) a.rawEncodingsBytes -= evict.data.byteLength
     }
   }
-  // `chunkHashes` are transferred to the main thread when prepare completes.
-  // Retain an independent 32-byte buffer for later stage requests.
-  a.encodings.set(index, { codec, data, rawHash: retainBytes(rawHash) })
+  a.encodings.set(index, { codec, data, rawHash })
   a.encodingsBytes += data.byteLength
   if (codec === 0) a.rawEncodingsBytes += data.byteLength
 }
 
-/**
- * Stage-reply helper: caches the (data, rawHash) pair and posts the `staged`
- * message. The posted buffers are fresh `.slice()` copies TRANSFERRED to the
- * main thread — without the transfer list the structured clone would copy
- * them again on the receiving end, and posting the cached originals would
- * detach the cache's own storage.
- */
-function postStaged(
+function releaseActive(): void {
+  const previous = active
+  active = null
+  previous?.playback?.session.free()
+}
+
+function playbackError(a: NonNullable<typeof active>, kind: string, error: unknown): void {
+  if (active !== a) return
+  const message = error instanceof Error ? error.message : String(error)
+  releaseActive()
+  post({ phase: "playbackError", jobId: a.jobId, kind, message })
+}
+
+/** Dedicated off-thread encoder port (second instance of this worker script).
+ * Keeps multi-second scalar WASM compression off the QR-render event loop so
+ * 60/120fps playback never stalls on >64 MiB compressible files. */
+let encoderPort: MessagePort | null = null
+let encoderReqSeq = 0
+const pendingEncodes = new Map<
+  number,
+  { resolve: (r: { codec: number; data: Uint8Array }) => void; reject: (e: unknown) => void }
+>()
+
+function detachEncoderPort(reason = "encoder worker terminated"): void {
+  if (encoderPort) {
+    try { encoderPort.close() } catch {}
+    encoderPort = null
+  }
+  for (const [id, waiter] of pendingEncodes) {
+    pendingEncodes.delete(id)
+    waiter.reject(new Error(reason))
+  }
+}
+
+function attachEncoderPort(port: MessagePort): void {
+  detachEncoderPort("encoder port replaced")
+  encoderPort = port
+  port.onmessage = (e: MessageEvent) => {
+    const msg = e.data as {
+      type?: string
+      reqId?: number
+      codec?: number
+      data?: Uint8Array
+      error?: string
+    }
+    if (!msg || typeof msg.reqId !== "number") return
+    const waiter = pendingEncodes.get(msg.reqId)
+    if (!waiter) return
+    pendingEncodes.delete(msg.reqId)
+    if (msg.type === "encodeResult" && msg.data instanceof Uint8Array && typeof msg.codec === "number") {
+      waiter.resolve({ codec: msg.codec, data: msg.data })
+    } else {
+      waiter.reject(new Error(msg.error || "off-thread encode failed"))
+    }
+  }
+  port.onmessageerror = () => {
+    encoderPort = null
+    for (const [id, waiter] of pendingEncodes) {
+      pendingEncodes.delete(id)
+      waiter.reject(new Error("encoder port message error"))
+    }
+  }
+}
+
+function startEncoderRole(port: MessagePort): void {
+  port.onmessage = async (e: MessageEvent) => {
+    const msg = e.data as {
+      type?: string
+      reqId?: number
+      raw?: Uint8Array
+      channelBps?: number
+      forceFull?: boolean
+    }
+    if (!msg || msg.type !== "encodeChunk" || typeof msg.reqId !== "number" || !(msg.raw instanceof Uint8Array)) {
+      return
+    }
+    const { reqId, raw, channelBps = 0, forceFull = false } = msg
+    try {
+      await ensureWasm()
+      const enc = encode_chunk_balanced(
+        raw,
+        BigInt(Math.max(0, Math.round(channelBps))),
+        forceFull === true
+      )
+      const { codec, data } = consumeEncodedChunk(enc)
+      if (codec !== 0 && data.length > 0 && data.length < raw.length) {
+        port.postMessage({ type: "encodeResult", reqId, codec, data }, [data.buffer as ArrayBuffer])
+      } else {
+        port.postMessage({ type: "encodeResult", reqId, codec: 0, data: raw }, [raw.buffer as ArrayBuffer])
+      }
+    } catch (err) {
+      port.postMessage({
+        type: "encodeError",
+        reqId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+}
+
+async function encodeChunkAsync(
   a: NonNullable<typeof active>,
-  jobId: number,
   index: number,
-  codec: number,
-  data: Uint8Array,
-  rawHash: Uint8Array
+  raw: Uint8Array
+): Promise<{ codec: number; data: Uint8Array }> {
+  const port = encoderPort
+  if (!port) {
+    const { codec, data: encoded } = encodeChunk(a, raw)
+    return { codec, data: codec === 0 ? raw : encoded }
+  }
+  // assembleChunk can return a view into the retained text source. Only
+  // transfer file slices and freshly assembled multi-source buffers.
+  const segments = a.chunks[index].segments
+  const borrowedSource = segments.length === 1 && !("file" in a.sources[segments[0].item])
+  const transferable =
+    !borrowedSource && raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+      ? raw
+      : raw.slice()
+  const reqId = ++encoderReqSeq
+  try {
+    return await new Promise<{ codec: number; data: Uint8Array }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (pendingEncodes.delete(reqId)) {
+          reject(new Error("off-thread encode timed out"))
+        }
+      }, 60_000)
+      pendingEncodes.set(reqId, {
+        resolve: (r) => { clearTimeout(timer); resolve(r) },
+        reject: (e) => { clearTimeout(timer); reject(e) },
+      })
+      port.postMessage(
+        {
+          type: "encodeChunk",
+          reqId,
+          raw: transferable,
+          channelBps: a.params.channelBps,
+          forceFull: a.params.forceFull,
+        },
+        [transferable.buffer as ArrayBuffer]
+      )
+    })
+  } catch {
+    // Fallback to inline encode if the helper worker exited or timed out.
+    detachEncoderPort("encoder fallback")
+    const fresh = borrowedSource ? raw : await assembleChunk(a, index)
+    const { codec, data: encoded } = encodeChunk(a, fresh)
+    return { codec, data: codec === 0 ? fresh : encoded }
+  }
+}
+
+async function readChunkEncoding(
+  a: NonNullable<typeof active>,
+  index: number
+): Promise<ChunkEncoding> {
+  const cached = a.encodings.get(index)
+  if (cached) {
+    // Touch the existing entry in LRU order, without copying its bytes.
+    a.encodings.delete(index)
+    a.encodings.set(index, cached)
+    return cached
+  }
+  const hasher = new Blake3Wasm()
+  try {
+    const raw = await assembleChunk(a, index, hasher)
+    if (active !== a) throw new Error("prepared transfer was replaced")
+    const rawHash = new Uint8Array(hasher.digest())
+    const { codec, data } = await encodeChunkAsync(a, index, raw)
+    if (active !== a) throw new Error("prepared transfer was replaced")
+    // Sequential scans beyond the RAW cache retain the warm set instead of
+    // evicting every block shortly before the next epoch needs it.
+    if (codec !== 0 || a.rawEncodingsBytes + data.length <= RAW_ENCODING_CACHE_CAP) {
+      cacheEncoding(a, index, codec, data, rawHash)
+    }
+    return { codec, data, rawHash }
+  } finally {
+    hasher.free()
+  }
+}
+
+function startPlayback(
+  a: NonNullable<typeof active>,
+  symbolSize: number,
+  redundancyPct: number,
+  codeMode: "qr" | "afgrid" = "qr",
+  cachedManifestHex?: string
 ): void {
-  cacheEncoding(a, index, codec, data, rawHash)
-  const dataOut = data.slice()
-  const hashOut = rawHash.slice()
-  post(
-    { type: "staged", jobId, index, codec, data: dataOut, rawHash: hashOut },
-    [dataOut.buffer as ArrayBuffer, hashOut.buffer as ArrayBuffer]
-  )
+  if (!a.prepared || a.playback) return
+  const { entries, chunkHashes } = a.prepared
+  let session: SenderSessionWasm
+  const builder = new SenderBuilderWasm()
+  let consumed = false
+  try {
+    if (cachedManifestHex !== undefined) {
+      for (const e of entries) builder.add_cached_meta(e.kind, e.path, e.size)
+      consumed = true
+      session = builder.build_streamed_cached(
+        cachedManifestHex, symbolSize, a.chunkRawSize, redundancyPct
+      )
+    } else {
+      for (const e of entries) builder.add_meta(e.kind, e.path, e.size, e.hash)
+      for (const hash of chunkHashes) builder.add_chunk_hash(hash)
+      consumed = true
+      session = builder.build_streamed(symbolSize, a.chunkRawSize, redundancyPct)
+    }
+  } catch (error) {
+    // wasm-bindgen consumes the builder when either build method is called.
+    if (!consumed) builder.free()
+    playbackError(a, cachedManifestHex === undefined ? "init" : "cache", error)
+    return
+  }
+
+  try {
+    session.set_code_mode(codeMode === "afgrid" ? 1 : 0)
+    session.set_start_chunk(a.params.firstChunk)
+    const stager = createChunkStager({
+      session,
+      firstChunk: a.params.firstChunk,
+      chunkCount: a.chunks.length,
+      isLive: () => active === a,
+      load: (index) => readChunkEncoding(a, index),
+      onError: (index, error) => playbackError(a, "stage", `分块 ${index + 1}：${error}`),
+    })
+    a.playback = { session, stager, pulls: Promise.resolve(), pending: 0 }
+    a.prepared = null
+    post({
+      phase: "playbackReady",
+      jobId: a.jobId,
+      manifestHex: cachedManifestHex === undefined ? session.manifest_json() : undefined,
+    })
+  } catch (error) {
+    if (!a.playback) session.free()
+    playbackError(a, "init", error)
+  }
+}
+
+function pullQrFrames(
+  a: NonNullable<typeof active>,
+  count: number,
+  batches: number,
+  buffers: ArrayBuffer[] = []
+): void {
+  const playback = a.playback
+  if (!playback || !Number.isInteger(batches) || batches < 1 ||
+      playback.pending + batches > QR_QUEUE_CAPACITY ||
+      !Number.isInteger(count) || count < 1 || count > 16) return
+  const { session, stager } = playback
+  playback.pending += batches
+  playback.pulls = playback.pulls.then(async () => {
+    if (active !== a) return
+    // Prime at the first visible demand, including a rotated start. Subsequent
+    // pulls fill only the bounded QR queue and the actual successor slot.
+    stager.prefetch()
+    for (let i = 0; i < batches && active === a;) {
+      let written: number
+      try {
+        written = session.next_qr_scratch(count)
+      } catch (error) {
+        const staged = stager.require(error)
+        if (!staged) throw error
+        await staged
+        continue
+      }
+      // The WASM scratch view is overwritten on the next call. Reuse the
+      // transferred buffer from a previously presented batch when it fits.
+      const buffer = buffers[i]
+      const matrix = buffer && buffer.byteLength >= written
+        ? new Uint8Array(buffer, 0, written)
+        : new Uint8Array(written)
+      matrix.set(session.qr_scratch_view().subarray(0, written))
+      const chunkIndex = session.current_chunk_index()
+      const frame: QrFrameBatch = {
+        type: "qrFrame", jobId: a.jobId, count, matrix,
+        position: {
+          frames: session.frames_emitted(), bytes: session.bytes_emitted(),
+          firstPassBytes: session.first_pass_position(), epoch: session.epoch(), chunkIndex,
+        },
+      }
+      playback.pending--
+      post(frame, [matrix.buffer as ArrayBuffer])
+      i++
+      stager.prefetch()
+    }
+  }).catch((error: unknown) => playbackError(a, "frames", error))
 }
 
 async function runPrepare(
@@ -287,6 +564,7 @@ async function runPrepare(
     await ensureWasm()
     if (latestPrepareJob !== jobId) return
 
+    const limit = sendLimitBytes(params.target)
     const sources: ItemSource[] = []
     const metas: { kind: number; path: string; size: number; fingerprint: string }[] = []
     let displayName = "传输内容"
@@ -316,9 +594,9 @@ async function runPrepare(
       const usedPaths = new Set<string>()
       for (const item of files) {
         const file = item.file
-        if (file.size > MAX_ORIGINAL_BYTES) {
+        if (file.size > limit) {
           throw new Error(
-            `所选内容超过当前网页发送端 ${MAX_ORIGINAL_MIB} MiB 宿主上限: ${file.name}`
+            `${file.name} 超过所选接收端的 ${limit / 1024 ** 3} GiB 上限`
           )
         }
         // Directory hierarchy arrives in item.path: a webkitRelativePath
@@ -348,14 +626,16 @@ async function runPrepare(
       throw new Error(`条目数 ${metas.length} 超过 AF2 协议上限 ${MAX_ENTRIES}（文件/文件夹数过多）`)
     }
     const totalBytes = metas.reduce((s, m) => s + m.size, 0)
-    if (totalBytes > MAX_ORIGINAL_BYTES) {
-      throw new Error(`所选内容超过当前网页发送端 ${MAX_ORIGINAL_MIB} MiB 宿主上限`)
-    }
     if (totalBytes === 0) {
       // AF2 cannot encode a zero-byte canonical stream (receiver OTI gate
       // rejects F=0). Fail with a user-readable message instead of the
       // internal plan_chunks error after this gate.
       throw new Error("所选内容全部为 0 字节（空文件/空文本），没有可传输的数据")
+    }
+
+    const chunkRawSize = params.chunkRawSize ?? WEB_CHUNK_BYTES
+    if (!validPlaybackStart(totalBytes, params, chunkRawSize)) {
+      throw new Error(`起始分块无效或所选内容超过接收端的 ${limit / 1024 ** 3} GiB 上限`)
     }
 
     // Canonical chunk layout (NFC-path sorted inside plan_chunks — the same
@@ -365,7 +645,7 @@ async function runPrepare(
         new Uint8Array(metas.map((m) => m.kind)),
         metas.map((m) => m.path),
         new Float64Array(metas.map((m) => m.size)),
-        8 * 1024 * 1024
+        chunkRawSize
       )
     ) as { chunks: number[][] }
     const chunks: PlannedChunk[] = plan.chunks.map((flat) => {
@@ -376,22 +656,17 @@ async function runPrepare(
       return { segments }
     })
 
-    const chunkRawSize = 8 * 1024 * 1024
-
-    // §9.3 resend-cache fast path: hand the metadata-only result to the main
-    // thread BEFORE any disk read. On a cache hit the whole read/hash/encode
-    // pass is skipped (resending a 100 GB selection costs O(metadata), not
-    // O(content)); staging then re-reads chunks on demand exactly like a
-    // cache-miss playback. A missing reply falls through to the full pass
-    // after PROBE_TIMEOUT_MS.
     const staged: NonNullable<typeof active> = {
       jobId,
       sources,
       chunks,
+      chunkRawSize,
       params,
       encodings: new Map(),
       encodingsBytes: 0,
       rawEncodingsBytes: 0,
+      prepared: null,
+      playback: null,
     }
     const probeEntries: PreparedEntry[] = metas.map((m) => ({
       kind: m.kind,
@@ -407,6 +682,7 @@ async function runPrepare(
       jobId,
       entries: probeEntries,
       chunkCount: chunks.length,
+      chunkRawSize,
       totalBytes,
       displayName,
     })
@@ -430,6 +706,7 @@ async function runPrepare(
     })
     if (latestPrepareJob !== jobId) return
     if (useCache) {
+      staged.prepared = { entries: probeEntries, chunkHashes: [] }
       active = staged
       post({
         phase: "done",
@@ -437,7 +714,6 @@ async function runPrepare(
         streamed: true,
         cached: true,
         entries: probeEntries,
-        chunkHashes: [],
         chunkCount: chunks.length,
         chunkRawSize,
         totalBytes,
@@ -457,13 +733,9 @@ async function runPrepare(
     // H(empty) (exactly what the core assigns to a size-0 entry) or the pass
     // would end with "entry hash missing" after reading every other file.
     const entryDigests: (Uint8Array | null)[] = metas.map((m) =>
-      // Each transferable empty entry needs its own backing buffer. Reusing
-      // EMPTY_HASH would put one ArrayBuffer into the transfer list repeatedly.
-      m.kind === KIND_DIRECTORY || m.size === 0 ? retainBytes(EMPTY_HASH) : null
+      m.kind === KIND_DIRECTORY || m.size === 0 ? EMPTY_HASH : null
     )
-    entryHashers = metas.map((m) =>
-      m.kind === KIND_DIRECTORY || m.size === 0 ? null : new Blake3Wasm()
-    )
+    entryHashers = metas.map(() => null)
     const hashedLen: number[] = metas.map(() => 0)
     const chunkHashes: Uint8Array[] = []
     for (let i = 0; i < chunks.length; i++) {
@@ -474,6 +746,7 @@ async function runPrepare(
         return
       }
       const raw = await assembleChunk(staged, i)
+      if (latestPrepareJob !== jobId) return
       // Feed the entry hashers the same bytes in stream order. A chunk's
       // segments are already stream-ordered (plan_chunks emits them in
       // canonical order), so hashing each segment into its item's hasher
@@ -483,8 +756,8 @@ async function runPrepare(
         let pos = 0
         for (const seg of chunks[i].segments) {
           const slice = raw.subarray(pos, pos + seg.len)
-          chunkHasher.update(slice)
-          entryHashers[seg.item]?.update(slice)
+          const entryHasher = entryHashers[seg.item] ??= new Blake3Wasm()
+          chunkHasher.update_pair(entryHasher, slice)
           hashedLen[seg.item] += seg.len
           pos += seg.len
         }
@@ -504,10 +777,15 @@ async function runPrepare(
           entryHashers[it] = null
         }
       }
-      const { codec, data: encoded } = encodeChunk(staged, raw)
-      // Cache every verdict (RAW included): play-time re-stages then hit the
-      // cache instead of re-reading + re-hashing + re-probing each epoch.
-      cacheEncoding(staged, i, codec, codec !== 0 ? encoded : raw, chunkHashes[i])
+      // Prime ONLY the opening window (`distance < 2`) off-thread via encoderPort
+      // instead of synchronously compressing <=64 MiB upfront during startup.
+      const distance = (i + chunks.length - params.firstChunk) % chunks.length
+      if (distance < 2) {
+        // Even a RAW result comes back with a new ArrayBuffer owner. The
+        // original view is detached by MessagePort.postMessage.
+        const { codec, data } = await encodeChunkAsync(staged, i, raw)
+        cacheEncoding(staged, i, codec, data, chunkHashes[i])
+      }
       if ((i + 1) % 8 === 0 || i === chunks.length - 1) {
         post({ phase: "progress", jobId, done: i + 1, total: chunks.length })
       }
@@ -531,25 +809,18 @@ async function runPrepare(
     // Latest-wins commit: a job superseded while reading must not overwrite
     // the newer job's staging state (rapid re-send race).
     if (latestPrepareJob !== jobId) return
+    staged.prepared = { entries, chunkHashes }
     active = staged
-    const hashTransfers = uniqueTransferBuffers([
-      ...chunkHashes,
-      ...entries.map((en) => en.hash),
-    ])
-    post(
-      {
-        phase: "done",
-        jobId,
-        streamed: true,
-        entries,
-        chunkHashes,
-        chunkCount: chunks.length,
-        chunkRawSize,
-        totalBytes,
-        displayName,
-      },
-      hashTransfers
-    )
+    post({
+      phase: "done",
+      jobId,
+      streamed: true,
+      entries,
+      chunkCount: chunks.length,
+      chunkRawSize,
+      totalBytes,
+      displayName,
+    })
   } catch (err: unknown) {
     if (latestPrepareJob === jobId) {
       active = null
@@ -568,8 +839,34 @@ self.addEventListener("message", (e: MessageEvent) => {
   const data = e.data
   if (!data || typeof data !== "object") return
 
+  if (data.type === "passEstimate") {
+    const { port, totalBytes, entryBytes, symbolSize, redundancyPct, firstChunk, chunkRawSize } = data
+    const chunkBytes = typeof chunkRawSize === "number" && chunkRawSize > 0 ? chunkRawSize : WEB_CHUNK_BYTES
+    const manifestLen = 80 + entryBytes + Math.ceil(totalBytes / chunkBytes) * 32
+    void ensureWasm()
+      .then(() => port.postMessage(raw_pass_codes(totalBytes, manifestLen, symbolSize, chunkBytes, redundancyPct, firstChunk)))
+      .catch(() => port.postMessage(0))
+      .finally(() => port.close())
+    return
+  }
+
   if (data.type === "wasm-init") {
     post({ phase: "ready" })
+    return
+  }
+
+  if (data.type === "attachEncoderPort" && data.port instanceof MessagePort) {
+    attachEncoderPort(data.port)
+    return
+  }
+
+  if (data.type === "detachEncoderPort") {
+    detachEncoderPort("encoder worker error")
+    return
+  }
+
+  if (data.type === "encoderRole" && data.port instanceof MessagePort) {
+    startEncoderRole(data.port)
     return
   }
 
@@ -583,62 +880,54 @@ self.addEventListener("message", (e: MessageEvent) => {
     return
   }
 
-  if (data.type === "stage") {
-    const { jobId, index } = data as { jobId: number; index: number }
+  if (data.type === "startPlayback") {
     const a = active
-    if (!a || a.jobId !== jobId || index < 0 || index >= a.chunks.length) {
-      post({ type: "stageError", jobId, index, message: "staging state unavailable" })
-      return
+    if (a && a.jobId === data.jobId) {
+      startPlayback(
+        a,
+        data.symbolSize,
+        data.redundancyPct,
+        data.codeMode === "afgrid" ? "afgrid" : "qr",
+        data.cachedManifestHex
+      )
     }
-    void (async () => {
-      try {
-        const cached = a.encodings.get(index)
-        if (cached) {
-          // cacheEncoding replaces + re-inserts at the back (Map insertion
-          // order), so this also performs the LRU touch in one place.
-          postStaged(a, jobId, index, cached.codec, cached.data, cached.rawHash)
-          return
-        }
-        const hasher = new Blake3Wasm()
-        try {
-          const raw = await assembleChunk(a, index, hasher)
-          const rawDigest = new Uint8Array(hasher.digest())
-          const { codec, data: encoded } = encodeChunk(a, raw)
-          postStaged(a, jobId, index, codec, codec !== 0 ? encoded : raw, rawDigest)
-        } finally {
-          hasher.free()
-        }
-      } catch (err: unknown) {
-        post({
-          type: "stageError",
-          jobId,
-          index,
-          message: err instanceof Error ? err.message : String(err),
-        })
-      }
-    })()
     return
   }
 
+  if (data.type === "qrPull") {
+    const a = active
+    if (a && a.jobId === data.jobId) pullQrFrames(a, data.count, data.batches, data.buffers)
+    return
+  }
+
+  // Unknown message types are ignored: the fall-through below STARTS a prepare
+  // pass, so an unrecognized message (a future protocol addition, a stray
+  // postMessage) must never be mistaken for a job with undefined fields.
   const { jobId, files, text, name, encodeParams } = data as {
-    jobId: number
+    jobId?: number
     files?: SenderFileItem[]
     text?: string
     name?: string
     encodeParams?: EncodeParams
   }
+  if (typeof jobId !== "number" || (!files && text === undefined)) return
   const requestedBps = Number(encodeParams?.channelBps ?? 0)
   const params: EncodeParams = {
     channelBps: Number.isFinite(requestedBps)
       ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(requestedBps)))
       : 0,
     forceFull: encodeParams?.forceFull === true,
+    target: encodeParams?.target ?? "universal",
+    firstChunk: encodeParams?.firstChunk ?? 0,
+    redundancyPct: encodeParams?.redundancyPct,
+    chunkRawSize: encodeParams?.chunkRawSize,
   }
 
   // Respond immediately so the UI flips to "reading" without waiting behind
   // a still-running older pass; the pass itself is serialized.
   post({ phase: "reading", jobId })
   latestPrepareJob = jobId
+  releaseActive()
   if (pendingContinue && pendingContinue.jobId !== jobId) {
     const resolve = pendingContinue.resolve
     pendingContinue = null

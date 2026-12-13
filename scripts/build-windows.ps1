@@ -33,28 +33,41 @@ function Info($msg) { Write-Host "[OK] $msg" -ForegroundColor Green }
 function Warn($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
 function Fail($msg) { Write-Host "[X] $msg" -ForegroundColor Red; exit 1 }
 
-# 版本号直接取自根 Cargo.toml [workspace.package] 事实源。不要从某个
-# 平台镜像位点读取，否则漏跑 version gate 时可能给产物写入错误版本。
-$CargoToml = Get-Content "$Root/Cargo.toml" -Raw
-$WorkspacePackage = [regex]::Match(
-    $CargoToml,
-    '(?ms)^\[workspace\.package\]\s*$(.*?)(?=^\[|\z)'
-)
-if (-not $WorkspacePackage.Success) { Fail "Cargo.toml 缺少 [workspace.package]" }
-$VersionMatch = [regex]::Match(
-    $WorkspacePackage.Groups[1].Value,
-    '(?m)^version\s*=\s*"([^"]+)"\s*$'
-)
-if (-not $VersionMatch.Success) { Fail "Cargo.toml 缺少 workspace package version" }
-$Ver = $VersionMatch.Groups[1].Value
-$Pkg = Get-Content "$Root/apps/web/package.json" -Raw | ConvertFrom-Json
-if ($Pkg.version -ne $Ver) { Fail "apps/web/package.json version 与 Cargo.toml 不一致" }
-[xml]$WindowsProject = Get-Content "$Root/apps/windows/AirFerry.Windows/AirFerry.Windows.csproj" -Raw
-$WindowsVersion = @($WindowsProject.Project.PropertyGroup.Version) |
-    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-    Select-Object -First 1
-if ($WindowsVersion -ne $Ver) { Fail "Windows csproj Version 与 Cargo.toml 不一致" }
-Info "AirFerry Windows 构建 (v$Ver)"
+# 版本号以根 Cargo.toml [workspace.package] 事实源为准。优先调用权威门禁
+# scripts/version.mjs（一次校验全部镜像位点，漂移即失败）；node 不可用时
+# 回退内置 PowerShell 校验（直读 Cargo.toml 并逐一核对镜像位点），确保
+# 漏跑 version gate 时也不会给产物写入错误版本。
+if (Get-Command node -ErrorAction SilentlyContinue) {
+    Push-Location $Root
+    node scripts/version.mjs check
+    if ($LASTEXITCODE -ne 0) { Pop-Location; Fail "node scripts/version.mjs check 失败（版本位点不一致）" }
+    $Ver = (node scripts/version.mjs print).Trim()
+    Pop-Location
+    Info "AirFerry Windows 构建 (v$Ver，version.mjs 门禁通过)"
+} else {
+    Warn "node 不可用；回退内置 PowerShell 版本校验"
+    $CargoToml = Get-Content "$Root/Cargo.toml" -Raw
+    $WorkspacePackage = [regex]::Match(
+        $CargoToml,
+        '(?ms)^\[workspace\.package\]\s*$(.*?)(?=^\[|\z)'
+    )
+    if (-not $WorkspacePackage.Success) { Fail "Cargo.toml 缺少 [workspace.package]" }
+    $VersionMatch = [regex]::Match(
+        $WorkspacePackage.Groups[1].Value,
+        '(?m)^version\s*=\s*"([^"]+)"\s*$'
+    )
+    if (-not $VersionMatch.Success) { Fail "Cargo.toml 缺少 workspace package version" }
+    $Ver = $VersionMatch.Groups[1].Value
+    $Pkg = Get-Content "$Root/apps/web/package.json" -Raw | ConvertFrom-Json
+    if ($Pkg.version -ne $Ver) { Fail "apps/web/package.json version 与 Cargo.toml 不一致" }
+    [xml]$WindowsProject = Get-Content "$Root/apps/windows/AirFerry.Windows/AirFerry.Windows.csproj" -Raw
+    $WindowsVersion = @($WindowsProject.Project.PropertyGroup.Version) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Select-Object -First 1
+    if ($WindowsVersion -ne $Ver) { Fail "Windows csproj Version 与 Cargo.toml 不一致" }
+    Info "AirFerry Windows 构建 (v$Ver)"
+}
+if ([string]::IsNullOrWhiteSpace($Ver)) { Fail "无法读取版本号（根 Cargo.toml [workspace.package].version）" }
 
 # ── ① Rust C ABI DLL ────────────────────────────────────────────────────
 # 必须在 dotnet build 之前：csproj 把 runtime/transfer_engine.dll 标为
@@ -137,7 +150,7 @@ if ($Pack) {
     Compress-Archive -Path "$PublishDir/*" -DestinationPath $ZipPath
     Info "Windows 接收端 -> dist/$ZipName"
 } else {
-    Info "构建 (Debug 配置) ..."
+    Info "构建 (Release 配置) ..."
     dotnet build -c Release
     if ($LASTEXITCODE -ne 0) { Fail "dotnet build 失败" }
 }

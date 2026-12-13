@@ -6,7 +6,7 @@
 
 ```rust
 // 配置
-pub struct Config { pub symbol_size: u32 }  // 默认 1024；浏览器端按速度预设传入（默认 1400）
+pub struct Config { pub symbol_size: u32 }  // 默认 1024；浏览器端按速度预设传入（默认 1432，保留 1400）
 pub const DEFAULT_SYMBOL_SIZE: u32 = 1024;
 
 // 编码器
@@ -39,31 +39,56 @@ pub struct ObjectMeta {
 
 ### qr-protocol
 
+> v1 的 `Frame`/`FrameHeader`/`SessionId` 已随 AF2 迁移移除：线帧格式由 `core/af2` 唯一定义
+> （见 [SPEC.md](SPEC.md) 与下方 af2 小节），会话身份由 AF2 三层 ID（Content/Transfer/Object ID）
+> 取代。`qr-protocol` 现在只承担两职：压缩与 QR 矩阵渲染。
+
 ```rust
-// 帧
-pub struct Frame { pub header: FrameHeader, pub payload: Vec<u8>, pub frame_crc32: u32 }
-impl Frame {
-    pub fn build(session_id, flags, sbn, esi, ...) -> Self;
-    pub fn to_bytes(&self) -> Vec<u8>;
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self>;  // 含 magic + CRC 校验
-}
-
-// QR 矩阵：按帧长选能容纳的最小 EC-L 版本（非固定 V40）
-pub fn min_version_for(len: usize) -> Option<Version>;
-pub fn encode(data: &[u8]) -> Result<QrMatrix>;
-
-// 会话 ID
-pub fn derive(name, size, mtime, fingerprint) -> SessionId;
-
-// 压缩（native/Android；浏览器端在 TS 层实现）
+// 压缩（core/qr-protocol/src/compress.rs）
 // 算法标签：0=None, 1=Zstd, 2=XZ
 pub const COMPRESSION_NONE: u8 = 0;
 pub const COMPRESSION_ZSTD: u8 = 1;
 pub const COMPRESSION_XZ: u8 = 2;
+pub const DEFAULT_LEVEL: i32 = 22;   // Zstd 默认等级
 
-pub fn compress_with(data: &[u8], compression: u8) -> Result<Vec<u8>>;
+pub fn compress(data: &[u8], level: i32) -> Result<Vec<u8>>;            // Zstd
+pub fn decompress(data: &[u8]) -> Result<Vec<u8>>;
+pub fn compress_with(data: &[u8], compression: u8) -> Result<Vec<u8>>;  // 按 COMPRESSION_* 标签分派
 pub fn decompress_with(data: &[u8], compression: u8) -> Result<Vec<u8>>;
+// 有界解压（§10.1 解压弹防御）：输出以 max_output 为硬上限
+pub fn decompress_with_limit(data: &[u8], compression: u8, max_output: usize) -> Result<Vec<u8>>;
+
+// 以下仅 native（wasm32 不编译）：单 chunk 有界解压 + 流式解压落盘
+pub fn decompress_chunk(
+    data: &[u8], compression: u8, max_output: usize, chunk_raw_size: u32,
+) -> Result<Vec<u8>>;
+pub struct DecompressStreamOutcome {
+    pub output_size: u64,
+    pub crc32: u32,        // 解压字节的增量 CRC32
+    pub sha256: [u8; 32],  // 解压字节的增量 SHA-256
+}
+pub fn decompress_stream_to_file(
+    input_path: &str, output_path: &str, compression: u8, max_output: u64,
+) -> Result<DecompressStreamOutcome>;
+
+// QR 矩阵渲染（core/qr-protocol/src/qr_render.rs；vendored fast_qr，固定 mask）
+// 按帧长选能容纳的最小 EC-L 版本（非固定 V40；超出 V40 容量返回 None）
+pub fn min_version_for(len: usize) -> Option<u8>;
+
+pub struct QrMatrix { pub modules: Vec<bool>, pub size: usize }  // 行主序，true=深色
+impl QrMatrix { pub fn get(&self, x: usize, y: usize) -> bool; }
+
+pub fn encode(data: &[u8]) -> Result<QrMatrix>;
+// 每帧渲染热路径：直接写入 size×size 的 0/1 模块网格（免 Vec<bool> 中间分配），返回 size
+pub fn encode_into(data: &[u8], out: &mut [u8]) -> Result<usize>;
+// 追加 [size: u32 LE][size² 个 0/1 模块] 到 out 尾部（packed 多 QR 批量 API 用），返回 size
+pub fn encode_append_packed(data: &[u8], out: &mut Vec<u8>) -> Result<usize>;
 ```
+
+> **wasm32 分支**：wasm 目标无 libc，zstd/xz 的 C 库不可构建——压缩模块对
+> wasm32 编译纯 Rust 实现分支（签名与 native 一致；解码 `ruzstd`/`lzma-rs`，编码
+> `zrip`/`lzma-rust2`）。浏览器侧没有独立压缩 WASM，压缩/解压全部在
+> transfer_engine WASM 内完成（见本节末「WASM 端内置纯 Rust 编解码」注记）。
 
 ### af2 & transfer-engine (Rust)
 
@@ -141,6 +166,8 @@ function plan_chunks(kinds: Uint8Array, paths: string[], sizes: Float64Array, ch
 
 // SenderSessionWasm（发送端帧流）
 class SenderSessionWasm {
+  current_chunk_index(): number          // 当前块，非分块窗口为 -1
+  next_chunk_index(): number             // 下一次需要预取的块，包含只遍历末尾分块的补码轮次
   next_qr_scratch(count: number): number // 预分配 scratch；热路径跨帧复用
   qr_scratch_view(): Uint8Array          // 借用当帧矩阵（下一次 next_qr_scratch 即失效，勿缓存）
   stats_json(): string                   // {bytes, frames, elapsed_ms, fps, throughput_bps}
@@ -158,6 +185,8 @@ function encode_qr(frame_bytes: Uint8Array, out_side: Uint32Array): Uint8Array
 // ReceiverSessionWasm（接收端，网页接收端用，AF2 状态机）
 class ReceiverSessionWasm {
   constructor()
+  // 可选同步临时文件。完整读写返回 true。失效仅损失临时进度。
+  set_symbol_scratch(exchange: (offset: number, data: Uint8Array, write: boolean) => boolean): void
 
   // 摄入一帧解码后的 QR 原始字节（26B header + payload + 4B CRC）。
   // 返回 packed bigint（64位状态字）：bit 0: complete, 1: accepted, 2: manifestReady,
@@ -261,6 +290,7 @@ object NativeBridge {
     external fun senderStageChunk(handle: Long, index: Int, codecId: Int, bytes: ByteArray, rawHash: ByteArray): Boolean
 
     external fun senderCurrentChunkIndex(handle: Long): Int  // 播放位置提示，bootstrap 期 -1
+    external fun senderNextChunkIndex(handle: Long): Int     // 预取后继块，旧绑定可用顺序预取
     external fun senderEpoch(handle: Long): Int              // 1-based 广播轮次
     external fun senderIsStaged(handle: Long, index: Int): Boolean
     external fun senderStatsJson(handle: Long): String?      // frames/fps/throughput_bps/bytes/elapsed_ms
@@ -299,6 +329,8 @@ object ZxingDecoder {
 ```json
 {
   "decoded_symbols": 50,
+  "useful_symbols": 58,
+  "first_missing_chunk": 1,
   "total_symbols": 100,
   "received_symbols": 60,
   "frames_seen": 75,
@@ -313,6 +345,11 @@ object ZxingDecoder {
   "session_mismatch_streak": 0
 }
 ```
+
+`first_missing_chunk` 是从 0 开始的第一个缺块索引，未锁定或没有缺块时为 -1。
+`useful_symbols` 将已完成的原始字节和当前仍保留的解码进度折算为符号数，用于显示进度，
+淘汰未完成的解码器时可能回退。`received_symbols` 仍用于吞吐统计。只有分块全部完成且
+Manifest 已恢复才能进入最终校验。两项新增字段仅出现在进度 JSON，快照保持 Schema 2。
 
 ## C-ABI 绑定（Windows）
 

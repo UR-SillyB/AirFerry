@@ -38,9 +38,9 @@ public partial class ReceiveTextView : Page
 
         if (!_result.Crc32Known)
         {
-            CrcInfoBar.Severity = InfoBarSeverity.Informational;
-            CrcInfoBar.Title = "未提供校验码";
-            CrcInfoBar.Message = "";
+            CrcInfoBar.Severity = InfoBarSeverity.Success;
+            CrcInfoBar.Title = "AF2 BLAKE3 校验通过";
+            CrcInfoBar.Message = "文本编码与完整性校验已通过";
         }
         else if (_result.ExpectedCrc32 == _result.ReceivedCrc32)
         {

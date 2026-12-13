@@ -163,8 +163,15 @@ impl Stats {
 /// Receiver-side recovery progress.
 #[derive(Debug, Clone, Default)]
 pub struct Progress {
+    pub storage: af2::receiver::StorageStatus,
+    pub missing_bytes: u64,
+    pub staging_space_low: bool,
     /// Source symbols decoded so far (sum across blocks).
     pub decoded_symbols: u32,
+    /// Raw-symbol equivalent of completed chunks plus live equations.
+    pub useful_symbols: u32,
+    /// Zero-based replay index, or -1 before lock / when all chunks are present.
+    pub first_missing_chunk: i32,
     /// Total source symbols K.
     pub total_symbols: u32,
     /// Symbol size in bytes (from descriptor / frame header). 0 until known.
@@ -191,6 +198,12 @@ pub struct Progress {
     /// signal the Kotlin side that the receiver was likely initialised from a
     /// corrupted first QR decode and should be re-created.
     pub session_mismatch_streak: u32,
+    /// Last chunk index observed on a wire META frame, or -1 if unknown.
+    pub observed_sender_chunk: i32,
+    /// Sender broadcast sweep epoch (0 until observed via TLV 0x0201).
+    pub sender_epoch: u32,
+    /// Remaining chunks in the current sender sweep (-1 if unknown).
+    pub sender_chunks_remaining: i32,
 }
 
 impl Progress {
@@ -218,6 +231,38 @@ impl Progress {
     pub fn is_complete(&self) -> bool {
         self.total_blocks > 0 && self.decoded_blocks == self.total_blocks
     }
+}
+
+pub fn progress_json(p: &Progress) -> String {
+    format!(
+        r#"{{"decoded_symbols":{},"useful_symbols":{},"first_missing_chunk":{},"total_symbols":{},"symbol_size":{},"received_symbols":{},"frames_seen":{},"frames_duplicate":{},"frames_corrupt":{},"decoded_blocks":{},"total_blocks":{},"decoded_fraction":{:.4},"loss_ratio":{:.4},"complete":{},"meta_confirmed":{},"session_mismatch_streak":{},"scratch_bytes":{},"checkpoint_bytes":{},"restored_symbols":{},"evictions":{},"storage_faults":{},"missing_bytes":{},"staging_space_low":{},"observed_sender_chunk":{},"sender_epoch":{},"sender_chunks_remaining":{}}}"#,
+        p.decoded_symbols,
+        p.useful_symbols,
+        p.first_missing_chunk,
+        p.total_symbols,
+        p.symbol_size,
+        p.received_symbols,
+        p.frames_seen,
+        p.frames_duplicate,
+        p.frames_corrupt,
+        p.decoded_blocks,
+        p.total_blocks,
+        p.decoded_fraction(),
+        p.loss_ratio(),
+        p.is_complete(),
+        p.meta_confirmed,
+        p.session_mismatch_streak,
+        p.storage.scratch_bytes,
+        p.storage.checkpoint_bytes,
+        p.storage.restored_symbols,
+        p.storage.evictions,
+        p.storage.faults,
+        p.missing_bytes,
+        p.staging_space_low,
+        p.observed_sender_chunk,
+        p.sender_epoch,
+        p.sender_chunks_remaining,
+    )
 }
 
 #[cfg(test)]

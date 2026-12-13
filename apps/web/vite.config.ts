@@ -30,7 +30,10 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
-    target: "esnext",
+    // Browser floor for old phone WebViews / older desktops: esnext emitted
+    // syntax (top-level await, ??.=, class fields…) that crashes them at
+    // parse time. chrome88/firefox91/safari14 covers every supported host.
+    target: ["chrome88", "firefox91", "safari14"],
     rollupOptions: {
       input: {
         index: path.resolve(__dirname, "index.html"),

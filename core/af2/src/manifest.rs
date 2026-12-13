@@ -23,7 +23,7 @@ pub const ENTRY_FIXED: usize = 60;
 pub const MAX_MANIFEST_BYTES: usize = 16 << 20;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_COMPONENT_BYTES: usize = 255;
-pub const MAX_ENTRIES: usize = 4096;
+pub const MAX_ENTRIES: usize = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestEntry {
@@ -146,7 +146,7 @@ pub enum ManifestError {
     LengthMismatch { header: usize, body: usize },
     #[error("manifest: reserved field must be zero")]
     ReservedNotZero,
-    #[error("manifest: entry count {0} exceeds 4096")]
+    #[error("manifest: entry count {0} exceeds 16384")]
     TooManyEntries(u32),
     #[error("manifest: chunk_hashes_len {0} != chunk_count × 32")]
     BadChunkHashesLen(u32),

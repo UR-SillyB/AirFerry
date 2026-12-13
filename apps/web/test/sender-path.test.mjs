@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { normalizeSenderPath, senderPathForFile, uniqueSenderPath } from "../src/lib/sender-path.ts"
-import { AF2_MAX_ORIGINAL_BYTES, MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB, LARGE_TRANSFER_BYTES } from "../src/types.ts"
+import { AF2_MAX_ORIGINAL_BYTES, MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB, LARGE_TRANSFER_BYTES, sendLimitBytes, validPlaybackStart, SCENARIO_PRESETS, DEFAULT_CONFIG, normalizeConfig, presetForSymbolSize } from "../src/types.ts"
 
 test("Web sender host limit matches the smallest bundled receiver budget", () => {
   assert.equal(MAX_ORIGINAL_BYTES, 8 * 1024 * 1024 * 1024)
@@ -75,4 +75,38 @@ test("uniqueSenderPath fails early when a 1024-byte path has no suffix room", ()
   ].join("/")
   assert.equal(new TextEncoder().encode(path).byteLength, 1024)
   assert.throws(() => uniqueSenderPath(new Set([path]), path), /无法为重名文件添加唯一后缀/)
+})
+
+test("native-only sizes require explicit selection and valid zero-based replay index", () => {
+  const GiB = 1024 ** 3
+  assert.equal(sendLimitBytes(), 8 * GiB)
+  for (const [target, size] of [["universal", 8], ["android", 16], ["windows", 128]]) {
+    const start = { target, firstChunk: size * 128 - 1 }
+    assert.equal(validPlaybackStart(size * GiB, start), true)
+    assert.equal(validPlaybackStart(size * GiB + 1, start), false)
+    for (const firstChunk of [size * 128, -1, 0.1, Infinity]) {
+      assert.equal(validPlaybackStart(size * GiB, { target, firstChunk }), false)
+    }
+  }
+})
+
+test("AFGrid phone profile is safe by default and QR remains selectable", () => {
+  assert.equal(DEFAULT_CONFIG.symbolSize, 1680)
+  assert.equal(DEFAULT_CONFIG.codeMode, "afgrid")
+  assert.equal(DEFAULT_CONFIG.redundancyPct, 5)
+  assert.equal(DEFAULT_CONFIG.multiQr, 6)
+  for (const { patch } of SCENARIO_PRESETS) {
+    const config = { ...DEFAULT_CONFIG, ...patch }
+    assert.deepEqual(normalizeConfig(config), config)
+  }
+  const qr = SCENARIO_PRESETS.find(p => p.id === "qr").patch
+  assert.equal(qr.codeMode, "qr")
+  assert.equal(qr.symbolSize, 1440)
+  assert.equal(normalizeConfig({ ...DEFAULT_CONFIG, symbolSize: 1400 }).symbolSize, 1400)
+  assert.equal(normalizeConfig({ ...DEFAULT_CONFIG, multiQr: 12 }).multiQr, 12)
+  assert.equal(normalizeConfig({ ...DEFAULT_CONFIG, codeMode: "afgrid" }).codeMode, "afgrid")
+  assert.equal(presetForSymbolSize(1400).id, "aggressive")
+  assert.equal(presetForSymbolSize(1440).id, "v27")
+  assert.equal(presetForSymbolSize(1680).id, "afgrid125")
+  assert.equal(validPlaybackStart(1024, { target: "windows", firstChunk: 0, redundancyPct: 101 }), false)
 })

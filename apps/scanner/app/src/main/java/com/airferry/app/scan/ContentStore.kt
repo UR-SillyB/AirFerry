@@ -72,6 +72,8 @@ object ContentStore {
         /** Deterministic recovery key. A retry returns the existing entry
          * instead of appending a duplicate after an index-commit crash. */
         val stableEntryId: String? = null,
+        /** Optional caller-precomputed SHA-256 hex avoiding duplicate file read. */
+        val expectedSha256Hex: String? = null,
     )
 
     private data class PendingPublication(
@@ -220,7 +222,8 @@ object ContentStore {
                 require(request.expectedSize == null || sourceLength == request.expectedSize) {
                     "staged file length differs from descriptor: ${file.name}"
                 }
-                val hash = sha256Hex(file)
+                val hash = request.expectedSha256Hex?.takeIf { it.length == 64 }?.lowercase()
+                    ?: sha256Hex(file)
                 val blob = blobPath(ctx, hash)
                 val storedName = if (request.bundleId != null)
                     FileNameUtil.sanitizeRelativePath(request.displayName)
@@ -407,6 +410,17 @@ object ContentStore {
 
     @Synchronized
     fun listEntries(ctx: Context): List<Entry> = loadIndex(ctx)
+
+    /**
+     * All members of [bundleId] in index order — the order the batch was
+     * committed, which is the bundle's logical member order. Pure over an
+     * already-loaded index so callers (and pure-JVM unit tests) can exercise
+     * bundle lookup without touching the filesystem. Replaces the legacy
+     * Intent string-array extras (FILE_PATHS/FILE_NAMES/FILE_SIZES/ENTRY_IDS)
+     * whose ~4096-member payloads overflowed the Binder transaction limit.
+     */
+    fun membersOfBundle(entries: List<Entry>, bundleId: String): List<Entry> =
+        entries.filter { it.bundleId == bundleId }
 
     @Synchronized
     fun getEntry(ctx: Context, id: String): Entry? =
@@ -651,25 +665,36 @@ object ContentStore {
         dir.mkdirs()
         val temp = File(dir, ".${target.name}.${UUID.randomUUID()}.publish")
         try {
-            val digest = MessageDigest.getInstance("SHA-256")
-            var copied = 0L
-            FileInputStream(source).use { input ->
-                FileOutputStream(temp).use { output ->
-                    val buffer = ByteArray(1024 * 1024)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        if (count == 0) throw java.io.IOException("zero-byte source read")
-                        output.write(buffer, 0, count)
-                        digest.update(buffer, 0, count)
-                        copied += count.toLong()
-                    }
-                    output.fd.sync()
-                }
+            // Fast O(1) hard-link when source and store share the same filesystem;
+            // source stays intact until SaveIndex commits! Falls back to copy.
+            val linked = try {
+                android.system.Os.link(source.absolutePath, temp.absolutePath)
+                temp.isFile && temp.length() == expectedSize
+            } catch (_: Throwable) {
+                false
             }
-            val copiedHash = digest.digest().joinToString("") { byte -> "%02x".format(byte) }
-            if (copied != expectedSize || copiedHash != expectedHash) {
-                throw java.io.IOException("content source changed during publish")
+            if (!linked) {
+                temp.delete()
+                val digest = MessageDigest.getInstance("SHA-256")
+                var copied = 0L
+                FileInputStream(source).use { input ->
+                    FileOutputStream(temp).use { output ->
+                        val buffer = ByteArray(1024 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            if (count == 0) throw java.io.IOException("zero-byte source read")
+                            output.write(buffer, 0, count)
+                            digest.update(buffer, 0, count)
+                            copied += count.toLong()
+                        }
+                        output.fd.sync()
+                    }
+                }
+                val copiedHash = digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+                if (copied != expectedSize || copiedHash != expectedHash) {
+                    throw java.io.IOException("content source changed during publish")
+                }
             }
             try {
                 java.nio.file.Files.move(

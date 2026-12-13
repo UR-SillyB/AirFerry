@@ -10,8 +10,8 @@
 
 /// <reference lib="webworker" />
 
-import { ReceiverSessionWasm, ensureWasm } from "@/wasm/loader"
-import { ChunkStore, OpfsJournal, sweepOrphanPartials } from "./receive-storage"
+import { ReceiverSessionWasm, cache_budget, ensureWasm } from "@/wasm/loader"
+import { ChunkStore, OpfsJournal, openEquationStore, openSymbolScratch, sweepOrphanPartials } from "./receive-storage"
 
 export const KIND_FILE = 1
 export const KIND_UTF8_TEXT = 2
@@ -32,6 +32,7 @@ export interface ManifestEntryDto {
 }
 
 export interface MetaInfo {
+  displayName: string
   transferIdHex: string
   contentIdHex: string
   totalRawSize: number
@@ -80,11 +81,17 @@ let opfsDirHandle: FileSystemDirectoryHandle | null = null
 let chunkStore = new ChunkStore()
 let journal = new OpfsJournal()
 let pendingReverify: Set<number> | null = null
+let nextReverifyMs = 0
 /** Chunk indices that completed BEFORE the Manifest decoded (§11 ⑥b gap). */
 let preManifestChunks: Set<number> | null = null
 let manifestDecoded = false
 let resumeChecked = false
 let ingestPaused = false
+let lastStatusPostMs = 0
+let lastStatusMetaConfirmed = false
+let lastStatusDecodedBlocks = -1
+let lastStatusLegacyFrames = 0
+const STATUS_POST_INTERVAL_MS = 90
 /** A result has been posted but the UI has not yet acknowledged ownership.
  * Keep the resume ledger until that acknowledgement: terminating/crashing the
  * worker between assembly and UI delivery must remain an at-least-once
@@ -106,7 +113,53 @@ function post(msg: unknown, transfer: Transferable[] = []): void {
   ;(postMessage as (m: unknown, transfer?: Transferable[]) => void)(msg, transfer)
 }
 
+let scratch: Awaited<ReturnType<typeof openSymbolScratch>> = null
+let storageChecked = false
+let durable = false
+let equations: Awaited<ReturnType<typeof openEquationStore>> = null
+
+function closeCaches(mode: "discard" | "keep" | "relock"): void {
+  if (equations && session) {
+    if (mode === "discard") session.discard_equations()
+    if (mode === "keep") session.flush_equations()
+  }
+  if (scratch || equations) session?.detach_storage()
+  closeScratch()
+  equations?.close()
+  equations = null
+  storageChecked = false
+  durable = false
+}
+
+async function prepareStorage(rx: ReceiverSessionWasm, meta: MetaInfo): Promise<void> {
+  if (storageChecked || !meta.transferIdHex || !meta.totalRawSize) return
+  storageChecked = true
+  // Smaller objects fit even the memory-only path. Their per-chunk ledger
+  // is still opened normally when the completed bytes are drained.
+  if (meta.totalRawSize < 256 * 1024) return
+  const dir = await getOpfsDir()
+  const storage = await chunkStore.preflight(dir, meta.transferIdHex, meta.totalRawSize)
+  if (!storage) return
+  durable = true
+  const [journalCap, scratchCap] = cache_budget(storage.remaining, storage.free ?? Number.MAX_SAFE_INTEGER)
+  equations = await openEquationStore(dir, meta.transferIdHex, journalCap)
+  if (equations && !rx.set_equation_store(equations.exchange, equations.capacity)) {
+    equations.close()
+    equations = null
+  }
+  if (meta.chunkCount > 1 && (meta.totalRawSize > 32 * 1024 * 1024 || meta.chunkCount > 32)) {
+    scratch = await openSymbolScratch(dir, storage.remaining, undefined, scratchCap)
+    if (scratch) rx.set_capped_scratch(scratch.exchange, scratch.capacity)
+  }
+}
+
+function closeScratch(): void {
+  scratch?.close()
+  scratch = null
+}
+
 async function dropSession(): Promise<void> {
+  closeCaches("discard")
   if (session) {
     try {
       session.free()
@@ -120,6 +173,10 @@ async function dropSession(): Promise<void> {
   manifestDecoded = false
   invalidateMetaCache()
   ingestPaused = false
+  lastStatusPostMs = 0
+  lastStatusMetaConfirmed = false
+  lastStatusDecodedBlocks = -1
+  lastStatusLegacyFrames = 0
   const resultWasPending = pendingResultAckJobId !== null
   let mayDiscardJournal = true
   if (resultWasPending) {
@@ -162,7 +219,15 @@ function readMeta(s: ReceiverSessionWasm): MetaInfo {
     legacy_peer_frames?: number
     entries?: ManifestEntryDto[]
   }
+  // Resolve the display name once per manifest, even for 4096-entry bundles.
+  const entries = Array.isArray(snap.entries) ? snap.entries : []
+  const files = entries.filter(e => e.kind !== KIND_DIRECTORY)
+  const count = files.length || snap.entry_count
+  const displayName = files.length === 1
+    ? files[0].save_path || files[0].path || "文件传输"
+    : count > 1 ? `多文件传输包 (${count} 项)` : snap.total_raw_size ? "文件传输" : ""
   return {
+    displayName,
     transferIdHex: snap.transfer_id_hex || "",
     contentIdHex: snap.content_id_hex || "",
     totalRawSize: Number(snap.total_raw_size || 0),
@@ -173,19 +238,14 @@ function readMeta(s: ReceiverSessionWasm): MetaInfo {
     metaConfirmed: snap.meta_confirmed === true,
     legacyPeerFrames: Number(snap.legacy_peer_frames || 0),
     rootFrameHex: snap.root_frame_hex || "",
-    entries: Array.isArray(snap.entries) ? snap.entries : [],
+    entries,
   }
 }
 
 // ---------------------------------------------------------------------------
-// Snapshot cache: the Rust `snapshot_json` rebuilds the whole JSON (ids, ROOT
-// frame hex, sanitized entries) on EVERY call, and readMeta used to run on
-// every ingest batch (i.e. per decoded frame) — several full rebuild+parse
-// rounds per second for data that only changes at ROOT lock / Manifest decode
-// / relock. A short TTL + explicit force-refresh on those transitions keeps
-// the hot path allocation-free while staying correct.
-// ---------------------------------------------------------------------------
-const META_CACHE_TTL_MS = 150
+// Only the pre-lock legacy diagnostic needs polling. Once ROOT is locked,
+// the canonical snapshot changes on an accepted ROOT (including instance
+// switches within the same transfer), ManifestReady, resume or reset.
 let metaCache: { at: number; meta: MetaInfo } | null = null
 
 function invalidateMetaCache(): void {
@@ -193,10 +253,12 @@ function invalidateMetaCache(): void {
 }
 
 function readMetaCached(s: ReceiverSessionWasm, force = false): MetaInfo {
-  const now = Date.now()
-  if (!force && metaCache && now - metaCache.at < META_CACHE_TTL_MS) return metaCache.meta
+  if (!force && metaCache &&
+      (metaCache.meta.metaConfirmed || Date.now() - metaCache.at < 150)) {
+    return metaCache.meta
+  }
   const meta = readMeta(s)
-  metaCache = { at: now, meta }
+  metaCache = { at: Date.now(), meta }
   return meta
 }
 
@@ -250,6 +312,7 @@ async function tryResume(): Promise<void> {
     await chunkStore.init(dir, latest.transferIdHex, { create: false })
     chunkStore.markResumed(completed)
     pendingReverify = new Set(completed)
+    nextReverifyMs = 0
     // Rebind without truncating the valid root header / prior commit records.
     await journal.openExisting(dir, latest.transferIdHex)
     return
@@ -258,7 +321,12 @@ async function tryResume(): Promise<void> {
 
 async function reverifyResumedChunks(meta: MetaInfo): Promise<void> {
   if (!pendingReverify || pendingReverify.size === 0 || !session || !meta.metaConfirmed) return
-  for (const idx of Array.from(pendingReverify)) {
+  // Avoid an unbroken multi-GiB read and hash pass while the camera runs.
+  const drain = session.is_complete()
+  const now = performance.now()
+  if (!drain && now < nextReverifyMs) return
+  nextReverifyMs = now + 150
+  for (const idx of pendingReverify) {
     const chunkBytes = chunkStore.readChunk(idx, meta.chunkRawSize, meta.totalRawSize)
     pendingReverify.delete(idx)
     if (!chunkBytes || !session.verify_chunk(idx, chunkBytes)) {
@@ -266,7 +334,9 @@ async function reverifyResumedChunks(meta: MetaInfo): Promise<void> {
       session.invalidate_chunk(idx)
       chunkStore.invalidate(idx)
       if (durable) await journal.invalidate(idx)
+      break
     }
+    if (!drain) break
   }
   if (pendingReverify.size === 0) pendingReverify = null
 }
@@ -297,12 +367,9 @@ async function ingestBatch(frames: Uint8Array[], jobId: number): Promise<{
   acceptedCount: number
   snapshot: Record<string, unknown>
 }> {
-  if (!session) {
-    session = new ReceiverSessionWasm()
-  }
-  if (!resumeChecked) {
-    await tryResume()
-  }
+  if (!resumeChecked) await tryResume()
+  // Rejected candidates can clear the session; always allocate after probing.
+  if (!session) session = new ReceiverSessionWasm()
 
   let acceptedCount = 0
   for (const frame of frames) {
@@ -328,11 +395,17 @@ async function ingestBatch(frames: Uint8Array[], jobId: number): Promise<{
 
     if (accepted) {
       acceptedCount++
+      // AF2 header byte 3 is the frame type. Rust already validated the
+      // header and CRC, and reports duplicate ROOT frames as unaccepted.
+      // Type 1 (ROOT), 4 (CONTROL_BUNDLE), 5 (INLINE_SMALL), and 7 (INLINE_FEC) can all lock
+      // or switch the transfer root.
+      if (frame[3] === 1 || frame[3] === 4 || frame[3] === 5 || frame[3] === 7) invalidateMetaCache()
     }
     if (relocked) {
       // A foreign transfer owns the session now, but the old transfer may
       // resume later. Do not call release(): its marker means UI delivery,
       // not suspension. Detach closes the exclusive handle without unlinking.
+      closeCaches("relock")
       chunkStore.detach()
       journal.detach()
       pendingResultAckJobId = null
@@ -346,16 +419,19 @@ async function ingestBatch(frames: Uint8Array[], jobId: number): Promise<{
       invalidateMetaCache()
       post({ type: "relock", jobId })
     }
+    // Bind before the next SYMBOL in this same batch. Attaching at the
+    // end of a batch can miss an entire object (especially on resume).
+    if (!storageChecked && (accepted || relocked)) await prepareStorage(session, readMetaCached(session, true))
     // Also post initial meta when ROOT locks (entry count + total size available)
     if (accepted && !lastMetaSent) {
       maybePostMeta(jobId)
     }
     if (manifestReady) {
       manifestDecoded = true
-      // Manifest decode changes `entries` — force past the TTL.
+      // The manifest supplies the final entry list.
       const m = readMetaCached(session, true)
-      await reverifyResumedChunks(m)
       await reverifyPreManifestChunks(m)
+      if (pendingReverify?.size) await reverifyResumedChunks(m)
       maybePostMeta(jobId)
     }
     if (chunkReady) {
@@ -366,7 +442,16 @@ async function ingestBatch(frames: Uint8Array[], jobId: number): Promise<{
       if (!manifestDecoded) {
         ;(preManifestChunks ??= new Set<number>()).add(idx)
       }
-      const bytes = new Uint8Array(session.assemble_chunk(idx))
+      const bytes = session.take_chunk(idx)
+      if (bytes.length === 0) {
+        // Rust reported chunkReady but take_chunk produced nothing: the
+        // resident ledger and the native chunk slot disagree. Silently
+        // skipping would mark the chunk lost-but-finished and wedge assemble
+        // at 99% — surface it through the fatal error channel instead.
+        throw new Error(
+          `chunkReady 报告的分块 ${idx} take_chunk 返回 0 字节（接收器内部状态不一致）`
+        )
+      }
       if (bytes.length > 0) {
         // Force only when the cache predates the ROOT lock (journal.init
         // needs rootFrameHex; a chunk completing before any fresh readMeta
@@ -386,13 +471,13 @@ async function ingestBatch(frames: Uint8Array[], jobId: number): Promise<{
             await journal.commit(idx)
           }
         }
-        session.forget_chunk(idx)
       }
       maybePostMeta(jobId)
     }
   }
 
   const meta = readMetaCached(session)
+  if (manifestDecoded && pendingReverify?.size) await reverifyResumedChunks(meta)
   // Completion requires the decoded Manifest (entries non-empty): the core may
   // report all chunks done BEFORE the Manifest object is recovered. Staging
   // without the entry table would fail the final gate (or emit an empty
@@ -402,40 +487,33 @@ async function ingestBatch(frames: Uint8Array[], jobId: number): Promise<{
     meta.metaConfirmed &&
     meta.chunkCount > 0 &&
     meta.entries.length > 0 &&
+    !pendingReverify?.size &&
+    session.is_complete() &&
     chunkStore.completedCount >= meta.chunkCount
 
   const t = meta.symbolSize > 0 ? meta.symbolSize : 1024
   const totalSymbols =
     meta.totalRawSize > 0 ? Math.ceil(meta.totalRawSize / t) : meta.chunkCount * 1024
-  const decodedSymbols = Math.min(
-    chunkStore.completedCount * Math.ceil(meta.chunkRawSize / t),
-    totalSymbols
-  )
-
-  const nonDirEntries = meta.entries.filter((e) => e.kind !== KIND_DIRECTORY)
-  let currentFileName = ""
-  if (nonDirEntries.length === 1) {
-    currentFileName = nonDirEntries[0].save_path || nonDirEntries[0].path || "文件传输"
-  } else if (nonDirEntries.length > 1) {
-    currentFileName = `多文件传输包 (${nonDirEntries.length} 项)`
-  } else if (meta.entryCount > 1) {
-    currentFileName = `多文件传输包 (${meta.entryCount} 项)`
-  } else if (meta.totalRawSize > 0) {
-    currentFileName = "文件传输"
-  }
+  const tail = meta.chunkCount * meta.chunkRawSize - meta.totalRawSize
+  const verifiedBytes = chunkStore.completedCount * meta.chunkRawSize -
+    (chunkStore.has(meta.chunkCount - 1) ? tail : 0)
+  const decodedSymbols = Math.ceil(verifiedBytes / t)
+  const live = session.live_progress()
 
   const snapshot = {
     totalSymbols,
     decodedSymbols,
     receivedSymbols: totalAcceptedSymbols,
     decodedBlocks: chunkStore.completedCount,
+    usefulSymbols: Number(BigInt.asUintN(32, live)),
+    firstMissing: Number(BigInt.asIntN(32, live >> 32n)),
     totalBlocks: meta.chunkCount,
-    decodedFraction: meta.chunkCount > 0 ? chunkStore.completedCount / meta.chunkCount : 0,
+    decodedFraction: meta.totalRawSize > 0 ? verifiedBytes / meta.totalRawSize : 0,
     metaConfirmed: meta.metaConfirmed,
     symbolSize: meta.symbolSize,
     legacyPeerFrames: meta.legacyPeerFrames,
     complete: isComplete,
-    fileName: currentFileName,
+    fileName: meta.displayName,
     fileSize: meta.totalRawSize,
     totalRawSize: meta.totalRawSize,
     transferIdHex: meta.transferIdHex,
@@ -456,15 +534,7 @@ function maybePostMeta(jobId: number): void {
   const meta = readMetaCached(session, !metaCache || metaCache.meta.transferIdHex === "")
   if (meta.totalRawSize === 0 && !meta.metaConfirmed) return
 
-  const nonDirEntries = meta.entries.filter((e) => e.kind !== KIND_DIRECTORY)
-  let fileName = "文件传输"
-  if (nonDirEntries.length === 1) {
-    fileName = nonDirEntries[0].save_path || nonDirEntries[0].path || "文件传输"
-  } else if (nonDirEntries.length > 1) {
-    fileName = `多文件传输包 (${nonDirEntries.length} 项)`
-  } else if (meta.entryCount > 1) {
-    fileName = `多文件传输包 (${meta.entryCount} 项)`
-  }
+  const fileName = meta.displayName
 
   // Only post when we have new metadata (e.g. initial ROOT lock or refined Manifest filename)
   if (
@@ -557,6 +627,12 @@ async function handleMessage(data: Record<string, unknown>): Promise<void> {
     return
   }
 
+  if (data.type === "flush" && data.jobId === activeJobId) {
+    if (equations) session?.flush_equations()
+    post({ type: "flushed", jobId: activeJobId })
+    return
+  }
+
   if (data.type === "reset") {
     await dropSession()
     // A completed result's Blob may still be streaming from its OPFS backing
@@ -574,6 +650,7 @@ async function handleMessage(data: Record<string, unknown>): Promise<void> {
     // First detach the lazy Blob backing without unlinking it. If this worker
     // is terminated during the following async ledger deletion, the UI-owned
     // Blob still has a grace-protected partial instead of an unmarked orphan.
+    closeCaches("discard")
     const releaseMarked = await chunkStore.release()
     if (!releaseMarked) {
       // Deleting the journal now would leave an old-mtime partial looking like
@@ -613,17 +690,43 @@ async function handleMessage(data: Record<string, unknown>): Promise<void> {
 
     try {
       const res = await ingestBatch(frames, jobId)
-      post({
-        type: "status",
-        complete: res.complete,
-        acceptedCount: res.acceptedCount,
-        snapshot: res.snapshot,
-        nowMs: Date.now(),
-        jobId,
-      })
+      const nowMs = Date.now()
+      const metaConfirmed = res.snapshot.metaConfirmed === true
+      const decodedBlocks = Number(res.snapshot.decodedBlocks) || 0
+      const legacyFrames = Number(res.snapshot.legacyPeerFrames) || 0
+      const stateChanged =
+        res.complete ||
+        metaConfirmed !== lastStatusMetaConfirmed ||
+        decodedBlocks !== lastStatusDecodedBlocks ||
+        legacyFrames !== lastStatusLegacyFrames
+      if (stateChanged || nowMs - lastStatusPostMs >= STATUS_POST_INTERVAL_MS) {
+        lastStatusPostMs = nowMs
+        lastStatusMetaConfirmed = metaConfirmed
+        lastStatusDecodedBlocks = decodedBlocks
+        lastStatusLegacyFrames = legacyFrames
+        post({
+          type: "status",
+          complete: res.complete,
+          acceptedCount: res.acceptedCount,
+          snapshot: {
+            ...res.snapshot,
+            durable,
+            storage: session ? JSON.parse(session.progress_json()) : undefined,
+          },
+          nowMs,
+          jobId,
+        })
+      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
-      if (detail.includes("AF2_STORAGE_FATAL")) ingestPaused = true
+      if (detail.includes("AF2_STORAGE_FATAL")) {
+        ingestPaused = true
+        closeCaches("keep")
+        // A subsequent UI reset must not unlink the good part of a failed
+        // transfer. Only flushed bytes with journal commits survive restart.
+        chunkStore.detach()
+        journal.detach()
+      }
       post({
         type: "error",
         message: `帧处理失败: ${detail}`,
@@ -644,6 +747,7 @@ async function handleMessage(data: Record<string, unknown>): Promise<void> {
       // previous catch may have lost a transient exclusivity race with stale
       // File snapshots from that failed materialization attempt.
       await chunkStore.reopenAfterBlobReadFailure()
+      chunkStore.requireDurableReads()
       const meta = readMetaCached(session, true)
       for (let i = 0; i < meta.chunkCount; i++) {
         if (!chunkStore.has(i)) {

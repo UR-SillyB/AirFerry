@@ -6,8 +6,8 @@
 //!        └─ CHUNK META ────► DecodeChunk (may precede the Manifest)
 //! ```
 //!
-//! Resource policy: at most one Manifest decoder and one active chunk decoder
-//! (≤ 2 total); SYMBOLs for unknown object ids are dropped with ZERO caching;
+//! Resource policy: one Manifest decoder and a bounded pool of unfinished
+//! chunk decoders; SYMBOLs for unknown object ids are dropped with ZERO caching;
 //! completed objects ignore repeated META/SYMBOL cheaply; session mismatch
 //! debounce follows v1 (3 consistent foreign-Transfer ROOTs to re-lock; data
 //! frames never trigger a re-lock; T is bound at lock time only, so a foreign
@@ -22,17 +22,28 @@
 //! → ⑦ manifest hash + content id against ROOT → ⑧⑨ entry hashes + Content ID
 //! recomputation in [`verify_final_stream`] before hosts publish.
 
+mod checkpoint;
+use checkpoint::Checkpoint;
+pub use checkpoint::{EquationBackend, EquationStore, MAX_CHECKPOINT_BYTES};
+pub(crate) mod scratch;
+use scratch::Scratch;
+pub use scratch::{ScratchBackend, SymbolScratch};
+
 use crate::chunk::decode_chunk;
-use crate::frame::{Af2Frame, FrameType};
-use crate::id::hash;
-use crate::id::{
-    content_id, EntryIdInput, KIND_DIRECTORY, KIND_UTF8_TEXT, ROLE_CHUNK, ROLE_MANIFEST,
+use crate::frame::{
+    parse_control_bundle, parse_inline_fec_body, parse_inline_small, Af2Frame, FrameType,
+    FRAME_TYPE_OBJECT_META, FRAME_TYPE_ROOT, INLINE_FEC_HEADER_SIZE, MAX_SOURCE_BLOCKS,
 };
-use crate::manifest::Manifest;
-use crate::meta::{ObjectMetaRecord, CODEC_RAW};
-use crate::root::RootRecord;
+use crate::id::{
+    content_id, hash, object_id, transfer_id, EntryIdInput, KIND_DIRECTORY, KIND_UTF8_TEXT,
+    ROLE_CHUNK, ROLE_MANIFEST,
+};
+use crate::manifest::{Manifest, MAX_MANIFEST_BYTES};
+use crate::meta::{parse_sweep_info, ObjectMetaRecord, CODEC_RAW, CODEC_ZSTD, FEC_ID_RAPTORQ};
+use crate::root::{RootRecord, CHUNK_SIZES};
 use raptorq::ObjectTransmissionInformation;
 use raptorq_core::{Decoder, ObjectMeta, SourceBlockMeta, Symbol};
+use std::collections::VecDeque;
 
 /// The integrity chain's verdict for one ingested frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +76,13 @@ pub enum IngestEvent {
     /// A chunk decoded, verified (encoded_hash + chunk chain) and its RAW
     /// bytes are ready for the host ledger.
     ChunkReady { index: u32, raw: Vec<u8> },
+    /// An `INLINE_SMALL` 1-frame transfer completed atomically (ROOT locked,
+    /// Manifest verified, Chunk 0 verified and ready).
+    InlineComplete {
+        index: u32,
+        raw: Vec<u8>,
+        relocked: bool,
+    },
     /// A chunk decoded but failed verification — dropped, not committed.
     ChunkRejected,
 }
@@ -320,7 +338,10 @@ pub fn object_meta_from_oti(
             "transfer length {f} out of 1..={max_transfer_len}"
         )));
     }
-    if z == 0 || z > 255 {
+    if z == 0 || u64::from(z) > MAX_SOURCE_BLOCKS as u64 {
+        // Single source of truth: frame::MAX_SBN = 254 ⇒ at most 255 addressable
+        // source blocks (see MAX_SOURCE_BLOCKS). Matches the sender-side gate and
+        // raptorq_core::meta::MAX_SOURCE_BLOCKS — no 254/255/256 drift.
         return Err(Af2ReceiverError::OtiGate(format!("source blocks {z}")));
     }
     // RFC 6330 §4.4.1.2: Kt = ceil(F/T); (KL, KS, ZL, ZS) = partition(Kt, Z).
@@ -350,7 +371,46 @@ pub fn object_meta_from_oti(
     Ok(meta)
 }
 
-/// The single live chunk decoder plus its routing identity. `expected_id` is
+/// Optional acceleration state. These counters never establish completion.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct StorageStatus {
+    pub scratch_bytes: u64,
+    pub checkpoint_bytes: u64,
+    pub restored_symbols: u64,
+    pub evictions: u32,
+    pub faults: u32,
+}
+
+pub(crate) const MAX_ACTIVE_CHUNK_DECODERS: usize = 32;
+pub(crate) const CHUNK_DECODER_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PRE_META_SYMBOLS: usize = 64;
+
+#[derive(Clone)]
+struct PreMetaSymbol {
+    compact: bool,
+    object_id: [u8; 16],
+    sbn: u8,
+    esi: u32,
+    body: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct InlineFecKey {
+    transfer_id: [u8; 16],
+    t: usize,
+    manifest_codec: u8,
+    data_codec: u8,
+    chunk_raw_size: u32,
+    manifest_len: u16,
+    data_len: u16,
+}
+
+struct InlineFecSlot {
+    key: InlineFecKey,
+    decoder: Decoder,
+}
+
+/// A live chunk decoder plus its routing identity. `expected_id` is
 /// the frame-carried object id already validated at META bind time — cached
 /// here so per-symbol routing is a 16-byte compare instead of a BLAKE3
 /// recomputation on the hottest receive path.
@@ -359,12 +419,13 @@ struct ChunkDecoderSlot {
     decoder: Decoder,
     meta: ObjectMetaRecord,
     expected_id: [u8; 16],
+    retained_symbols: u32,
+    reserved_bytes: u64,
 }
 
-/// The AF2 receiver state machine. Owns at most one Manifest decoder and one
-/// active chunk decoder; all other symbols are dropped with zero caching. The
-/// sender's robust recovery window is self-sufficient at the documented
-/// capture floor, so liveness does not require O(number-of-chunks) decoders.
+/// The AF2 receiver state machine. Incomplete chunks can accumulate symbols
+/// across playlist passes. The least recently advanced chunk is evicted first
+/// when admitting another decoder would exceed the slot or memory budget.
 pub struct Af2Receiver {
     root: Option<RootRecord>,
     mismatch_streak: u32,
@@ -382,13 +443,34 @@ pub struct Af2Receiver {
     manifest_meta: Option<ObjectMetaRecord>,
     manifest: Option<Manifest>,
     manifest_done: bool,
-    chunk_decoder: Option<ChunkDecoderSlot>,
+    /// Least recently advanced first. Duplicate frames do not affect this order.
+    chunk_decoders: Vec<ChunkDecoderSlot>,
+    scratch: Option<Scratch>,
+    checkpoint: Option<Checkpoint>,
+    evicted_without_disk: u32,
     chunk_done: std::collections::HashSet<u32>,
+    first_missing: u32,
     t: usize,
+    control_t: usize,
     /// Frames carrying the v1 wire magic (`ET`) seen so far — an AF2 receiver
     /// rejects them fail-closed; hosts surface "peer runs an old version"
     /// from this counter via the snapshot instead of failing silently.
     legacy_peer_frames: u32,
+    /// Bounded 64-slot ring buffer for CRC-valid symbols arriving before their
+    /// `OBJECT_META` / `CONTROL_BUNDLE` (eliminates cross-chunk boundary waste).
+    pre_meta_symbols: VecDeque<PreMetaSymbol>,
+    /// Object IDs whose META has already been bound in this broadcast instance,
+    /// so symbols dropped due to eviction or corruption are not re-buffered as Pre-META.
+    seen_meta_oids: std::collections::BTreeSet<[u8; 16]>,
+    /// Live `INLINE_FEC` (`frame_type = 7`) micro-transfer accumulator.
+    inline_fec_slot: Option<InlineFecSlot>,
+    /// Foreign `INLINE_FEC` debounce buffer before relocking.
+    foreign_inline_fec: Option<(InlineFecKey, Vec<PreMetaSymbol>)>,
+    /// Last chunk index announced by a valid `ROLE_CHUNK` META for this transfer.
+    observed_sender_chunk: Option<u32>,
+    /// Optional sender sweep telemetry (`0x0201`).
+    sender_epoch: Option<u16>,
+    sender_chunks_remaining: Option<u16>,
 }
 
 impl Default for Af2Receiver {
@@ -408,11 +490,104 @@ impl Af2Receiver {
             manifest_meta: None,
             manifest: None,
             manifest_done: false,
-            chunk_decoder: None,
+            chunk_decoders: Vec::new(),
+            scratch: None,
+            checkpoint: None,
+            evicted_without_disk: 0,
             chunk_done: std::collections::HashSet::new(),
+            first_missing: 0,
             t: 0,
+            control_t: 0,
             legacy_peer_frames: 0,
+            pre_meta_symbols: VecDeque::with_capacity(MAX_PRE_META_SYMBOLS),
+            seen_meta_oids: std::collections::BTreeSet::new(),
+            inline_fec_slot: None,
+            foreign_inline_fec: None,
+            observed_sender_chunk: None,
+            sender_epoch: None,
+            sender_chunks_remaining: None,
         }
+    }
+
+    /// Optional, session-private temporary storage for evicted equations.
+    pub fn set_symbol_scratch(&mut self, file: ScratchBackend) {
+        self.set_scratch_budget(file, u64::MAX);
+    }
+
+    pub fn set_scratch_budget(&mut self, file: ScratchBackend, limit: u64) {
+        self.scratch = Some(Scratch::new(file, limit));
+    }
+
+    pub fn detach_storage(&mut self) {
+        self.checkpoint = None;
+        self.scratch = None;
+    }
+
+    pub fn set_equation_store(&mut self, file: EquationBackend, limit: u64) -> bool {
+        let Some(mut cache) = Checkpoint::open(file, limit) else { return false; };
+        if let Some(root) = &self.root {
+            for slot in &mut self.chunk_decoders {
+                cache.restore(slot, root.manifest_object_id);
+            }
+        }
+        self.checkpoint = Some(cache);
+        true
+    }
+
+    pub fn flush_equations(&mut self) {
+        if let (Some(cache), Some(root)) = (&mut self.checkpoint, &self.root) {
+            cache.flush(root.transfer());
+        }
+    }
+
+    pub fn discard_equations(&mut self) -> bool {
+        self.checkpoint.as_mut().is_some_and(Checkpoint::discard)
+    }
+
+    pub fn storage_status(&self) -> StorageStatus {
+        let mut status = StorageStatus {
+            evictions: self.evicted_without_disk,
+            ..StorageStatus::default()
+        };
+        if let Some(s) = &self.scratch {
+            status.scratch_bytes = s.limit;
+            status.evictions = status.evictions.saturating_add(s.discarded);
+            status.faults = s.faults;
+        }
+        if let Some(c) = &self.checkpoint {
+            status.checkpoint_bytes = c.capacity();
+            status.restored_symbols = c.restored;
+            status.faults = status.faults.saturating_add(u32::from(c.capacity() == 0));
+        }
+        status
+    }
+
+    fn clear_decoders(&mut self) {
+        self.chunk_decoders.clear();
+        self.pre_meta_symbols.clear();
+        self.seen_meta_oids.clear();
+        self.inline_fec_slot = None;
+        self.foreign_inline_fec = None;
+        self.evicted_without_disk = 0;
+        if let Some(cache) = &mut self.checkpoint {
+            cache.switch();
+        }
+        if let Some(scratch) = &mut self.scratch {
+            scratch.retain(|_| false);
+            scratch.discarded = 0;
+        }
+    }
+
+    pub fn observed_sender_chunk(&self) -> Option<u32> {
+        self.observed_sender_chunk
+    }
+
+    pub fn sender_epoch(&self) -> Option<u16> {
+        self.sender_epoch
+    }
+
+    pub fn sender_chunks_remaining(&self) -> Option<u16> {
+        self.sender_chunks_remaining
     }
 
     /// Count of v1-magic (`ET`) frames rejected so far (0 on a healthy AF2
@@ -431,6 +606,38 @@ impl Af2Receiver {
     /// ROOT clears a previously accumulated candidate.
     pub fn mismatch_streak(&self) -> u32 {
         self.mismatch_streak
+    }
+
+    fn advance_cursor(&mut self) {
+        while self.chunk_done.contains(&self.first_missing) {
+            self.first_missing += 1;
+        }
+    }
+
+    /// First missing zero-based index. A sparse ledger may have many later chunks.
+    pub fn first_missing_chunk(&self) -> Option<u32> {
+        (self.first_missing < self.root.as_ref()?.chunk_count).then_some(self.first_missing)
+    }
+
+    /// (Decoded, estimated useful) raw bytes. Count only live equations, never
+    /// abandoned decoders, duplicates or Manifest symbols. The estimate scales
+    /// each compressed object by its own K and is never a completion signal.
+    pub fn progress_bytes(&self) -> (u64, u64) {
+        let Some(root) = &self.root else {
+            return (0, 0);
+        };
+        let size = u64::from(root.chunk_raw_size);
+        let mut done = self.chunk_done.len() as u64 * size;
+        if root.chunk_count > 0 && self.chunk_done.contains(&(root.chunk_count - 1)) {
+            done -= u64::from(root.chunk_count) * size - root.total_raw_size;
+        }
+        let mut useful = done + self.scratch.as_ref().map_or(0, Scratch::useful_bytes);
+        for slot in &self.chunk_decoders {
+            let raw = (root.total_raw_size - u64::from(slot.index) * size).min(size);
+            let k = slot.decoder.meta().transfer_length.div_ceil(self.t as u64);
+            useful += raw * u64::from(slot.retained_symbols).min(k) / k;
+        }
+        (done, useful)
     }
 
     pub fn manifest(&self) -> Option<&Manifest> {
@@ -453,6 +660,7 @@ impl Af2Receiver {
     /// (a chunk whose META raw_hash was self-consistent but contradicts the
     /// Manifest table). Returns whether the index was in the ledger.
     pub fn invalidate_chunk(&mut self, index: u32) -> bool {
+        self.first_missing = self.first_missing.min(index);
         self.chunk_done.remove(&index)
     }
 
@@ -460,6 +668,12 @@ impl Af2Receiver {
     /// (0 before any frame is accepted).
     pub fn symbol_size(&self) -> usize {
         self.t
+    }
+
+    /// Control-frame payload-area size (`T` for standard streams, `T - 16` for
+    /// compact-symbol streams so control and compact frames share wire length).
+    pub fn control_symbol_size(&self) -> usize {
+        self.control_t
     }
 
     /// Ingest one raw QR payload. Never panics on hostile input.
@@ -474,11 +688,14 @@ impl Af2Receiver {
         let frame = match Af2Frame::from_bytes(frame_bytes) {
             Ok(f) => f,
             Err(_) => {
-                // v1 wire magic ("ET", 0x45 0x54) on a frame this stack just
-                // rejected: the peer is broadcasting protocol 1. AF2 stays
-                // fail-closed, but surface the mismatch instead of dropping
-                // silently (F2: "对端版本过旧").
-                if frame_bytes.len() >= 2 && frame_bytes[..2] == [0x45, 0x54] {
+                // v1 wire magic ("ET", 0x45 0x54, ver=1, >=64B) on a frame this
+                // stack just rejected: the peer is broadcasting protocol 1.
+                // Tight check avoids false positives on unrelated "ETH:..." QRs.
+                if frame_bytes.len() >= 64
+                    && frame_bytes[0] == 0x45
+                    && frame_bytes[1] == 0x54
+                    && frame_bytes[2] == 1
+                {
                     self.legacy_peer_frames = self.legacy_peer_frames.saturating_add(1);
                 }
                 return Ok(IngestEvent::Dropped);
@@ -486,20 +703,30 @@ impl Af2Receiver {
         };
         match frame.frame_type {
             FrameType::Root => self.on_root(frame),
-            FrameType::ObjectMeta | FrameType::Symbol => {
+            FrameType::ControlBundle => self.on_control_bundle(frame),
+            FrameType::InlineSmall => self.on_inline_small(frame),
+            FrameType::InlineFec => self.on_inline_fec(frame),
+            FrameType::ObjectMeta | FrameType::Symbol | FrameType::CompactSymbol => {
                 if self.root.is_none() {
                     // No legal ROOT yet: build NO decoder, cache NO symbol (§6).
                     return Ok(IngestEvent::Dropped);
                 }
                 debug_assert!(self.t != 0, "t is bound at lock time");
-                if frame.t != self.t {
-                    // T must be constant within a Broadcast Instance.
-                    return Ok(IngestEvent::Dropped);
-                }
                 match frame.frame_type {
-                    FrameType::ObjectMeta => self.on_meta(frame),
-                    FrameType::Symbol => self.on_symbol(frame),
-                    FrameType::Root => unreachable!(),
+                    FrameType::ObjectMeta => {
+                        if frame.t != self.control_t && frame.t != self.t {
+                            return Ok(IngestEvent::Dropped);
+                        }
+                        self.on_meta(frame)
+                    }
+                    FrameType::Symbol | FrameType::CompactSymbol => {
+                        if frame.t != self.t {
+                            // T must be constant within a Broadcast Instance.
+                            return Ok(IngestEvent::Dropped);
+                        }
+                        self.on_symbol(frame)
+                    }
+                    _ => unreachable!(),
                 }
             }
         }
@@ -508,8 +735,8 @@ impl Af2Receiver {
     /// Rebuild a locked receiver from a persisted ROOT frame plus the ledger's
     /// completed-chunk bitmap (§12 resume). The ROOT frame re-runs the full
     /// parse + id-binding path, so a tampered ledger cannot inject a fake
-    /// transfer. Unfinished decoders are NOT restored (chunk-level resume
-    /// only, per §1.2 non-goals); the sender's next epoch re-supplies symbols.
+    /// transfer. A partial-symbol journal is independent and only replays
+    /// after a matching, freshly validated chunk META is seen.
     ///
     /// Late-resume merge: when the receiver is ALREADY locked to the same
     /// Transfer (live frames beat the host's resume task — an ordering race
@@ -526,13 +753,35 @@ impl Af2Receiver {
         root_frame_bytes: &[u8],
         completed: &[u32],
     ) -> Result<usize, Af2ReceiverError> {
-        let frame = Af2Frame::from_bytes(root_frame_bytes)
+        let raw_frame = Af2Frame::from_bytes(root_frame_bytes)
             .map_err(|e| Af2ReceiverError::Resume(e.to_string()))?;
-        if frame.frame_type != FrameType::Root {
-            return Err(Af2ReceiverError::Resume(
-                "stored frame is not a ROOT".into(),
-            ));
-        }
+        let frame = match raw_frame.frame_type {
+            FrameType::Root => raw_frame,
+            FrameType::ControlBundle => {
+                let records = parse_control_bundle(&raw_frame.body).ok_or_else(|| {
+                    Af2ReceiverError::Resume("stored control bundle is malformed".into())
+                })?;
+                let root_body = records
+                    .into_iter()
+                    .find_map(|(kind, body)| (kind == FRAME_TYPE_ROOT).then_some(body))
+                    .ok_or_else(|| {
+                        Af2ReceiverError::Resume("stored control bundle has no ROOT".into())
+                    })?;
+                Af2Frame {
+                    frame_type: FrameType::Root,
+                    object_id: raw_frame.object_id,
+                    sbn: 0,
+                    esi: 0,
+                    body: root_body.to_vec(),
+                    t: raw_frame.t,
+                }
+            }
+            _ => {
+                return Err(Af2ReceiverError::Resume(
+                    "stored frame is not a ROOT".into(),
+                ));
+            }
+        };
         if let Some(current) = &self.root {
             let record = RootRecord::parse(&frame.body)
                 .map_err(|e| Af2ReceiverError::Resume(e.to_string()))?;
@@ -556,6 +805,17 @@ impl Af2Receiver {
                     applied += 1;
                 }
             }
+            if applied != 0 {
+                self.advance_cursor();
+                if let Some(cache) = &mut self.checkpoint {
+                    for &index in completed { cache.remove(index); }
+                }
+                self.chunk_decoders
+                    .retain(|slot| !self.chunk_done.contains(&slot.index));
+                if let Some(scratch) = &mut self.scratch {
+                    scratch.retain(|meta| !self.chunk_done.contains(&meta.object_index));
+                }
+            }
             return Ok(applied);
         }
         let ev = self.on_root(frame)?;
@@ -571,13 +831,476 @@ impl Af2Receiver {
                 applied += 1;
             }
         }
+        self.advance_cursor();
         Ok(applied)
+    }
+
+    fn on_control_bundle(&mut self, frame: Af2Frame) -> Result<IngestEvent, Af2ReceiverError> {
+        let Some(records) = parse_control_bundle(&frame.body) else {
+            return Ok(IngestEvent::Dropped);
+        };
+        let mut best = IngestEvent::Dropped;
+        for (kind, rec_bytes) in records {
+            let ev = match kind {
+                FRAME_TYPE_ROOT => {
+                    let Ok(root_rec) = RootRecord::parse(rec_bytes) else {
+                        return Ok(IngestEvent::Dropped);
+                    };
+                    if root_rec.transfer() != frame.object_id {
+                        return Ok(IngestEvent::Dropped);
+                    }
+                    let sub = Af2Frame {
+                        frame_type: FrameType::Root,
+                        object_id: frame.object_id,
+                        sbn: 0,
+                        esi: 0,
+                        body: rec_bytes.to_vec(),
+                        t: frame.t,
+                    };
+                    let ev = self.on_root(sub)?;
+                    if matches!(ev, IngestEvent::RootMismatch { .. }) {
+                        return Ok(ev);
+                    }
+                    ev
+                }
+                FRAME_TYPE_OBJECT_META => {
+                    if self.root.is_none() || (frame.t != self.control_t && frame.t != self.t) {
+                        continue;
+                    }
+                    let Ok(meta_rec) = ObjectMetaRecord::parse(rec_bytes) else {
+                        return Ok(IngestEvent::MetaRejected);
+                    };
+                    let sub = Af2Frame {
+                        frame_type: FrameType::ObjectMeta,
+                        object_id: meta_rec.recompute_object_id(),
+                        sbn: 0,
+                        esi: 0,
+                        body: rec_bytes.to_vec(),
+                        t: frame.t,
+                    };
+                    self.on_meta(sub)?
+                }
+                _ => return Ok(IngestEvent::Dropped),
+            };
+            let rank = |e: &IngestEvent| match e {
+                IngestEvent::Relocked => 5,
+                IngestEvent::RootLocked => 4,
+                IngestEvent::InstanceSwitched => 3,
+                IngestEvent::MetaBound { .. } => 2,
+                IngestEvent::MetaRejected => 1,
+                _ => 0,
+            };
+            if rank(&ev) > rank(&best) {
+                best = ev;
+            }
+        }
+        Ok(best)
+    }
+
+    fn on_inline_small(&mut self, frame: Af2Frame) -> Result<IngestEvent, Af2ReceiverError> {
+        let Some(inline) = parse_inline_small(&frame.body) else {
+            return Ok(IngestEvent::Dropped);
+        };
+        // Fast-path anti-DoS gate BEFORE any Zstd/XZ decompression:
+        // 1) Already completed on this transfer -> drop in O(1).
+        // 2) Locked on a foreign transfer -> require 3 consecutive identical
+        //    foreign INLINE_SMALL frames before decompressing manifest/data.
+        if let Some(current) = &self.root {
+            if current.transfer() == frame.object_id {
+                if self.manifest_done && self.chunk_done.contains(&0) {
+                    self.mismatch_streak = 0;
+                    self.mismatch_candidate = None;
+                    self.foreign_inline_fec = None;
+                    return Ok(IngestEvent::Dropped);
+                }
+            } else {
+                let synth_marker = RootRecord {
+                    content_id: hash(&frame.body),
+                    manifest_object_id: frame.object_id,
+                    manifest_hash: [0u8; 32],
+                    total_raw_size: 0,
+                    entry_count: 0,
+                    chunk_count: 0,
+                    chunk_raw_size: 0,
+                    extensions: vec![],
+                };
+                self.same_transfer_conflict = None;
+                let matches = self
+                    .mismatch_candidate
+                    .as_ref()
+                    .is_some_and(|(c, ct)| c == &synth_marker && *ct == frame.t);
+                if !matches {
+                    self.mismatch_streak = 0;
+                    self.mismatch_candidate = Some((synth_marker, frame.t));
+                }
+                self.mismatch_streak = self.mismatch_streak.saturating_add(1);
+                if self.mismatch_streak < MISMATCH_RELOCK_THRESHOLD {
+                    return Ok(IngestEvent::RootMismatch {
+                        streak: self.mismatch_streak,
+                    });
+                }
+            }
+        }
+        let raw_manifest = match inline.manifest_codec {
+            CODEC_RAW => inline.encoded_manifest.to_vec(),
+            CODEC_ZSTD => {
+                let Ok(dec) = qr_protocol::compress::decompress_with_limit(
+                    inline.encoded_manifest,
+                    qr_protocol::compress::COMPRESSION_ZSTD,
+                    MAX_MANIFEST_BYTES,
+                ) else {
+                    return Ok(IngestEvent::Dropped);
+                };
+                if inline.encoded_manifest.len() >= dec.len() {
+                    return Ok(IngestEvent::Dropped);
+                }
+                dec
+            }
+            _ => return Ok(IngestEvent::Dropped),
+        };
+        let Ok((manifest, manifest_cid)) = Manifest::parse(&raw_manifest) else {
+            return Ok(IngestEvent::Dropped);
+        };
+        if manifest.chunk_count != 1
+            || manifest.chunk_raw_size != inline.chunk_raw_size
+            || manifest.total_raw_size == 0
+            || manifest.total_raw_size > u64::from(inline.chunk_raw_size)
+        {
+            return Ok(IngestEvent::Dropped);
+        }
+        let manifest_hash = hash(&raw_manifest);
+        let tid = transfer_id(&manifest_hash, inline.chunk_raw_size);
+        if tid != frame.object_id {
+            return Ok(IngestEvent::Dropped);
+        }
+        let encoded_manifest_hash = hash(inline.encoded_manifest);
+        let manifest_oti = ObjectTransmissionInformation::with_defaults(
+            inline.encoded_manifest.len() as u64,
+            frame.t as u16,
+        )
+        .serialize();
+        let manifest_oid = object_id(
+            &tid,
+            ROLE_MANIFEST,
+            0,
+            inline.manifest_codec,
+            FEC_ID_RAPTORQ,
+            &manifest_oti,
+            &encoded_manifest_hash,
+        );
+        let root_record = RootRecord {
+            content_id: manifest_cid,
+            manifest_object_id: manifest_oid,
+            manifest_hash,
+            total_raw_size: manifest.total_raw_size,
+            entry_count: manifest.entries.len() as u32,
+            chunk_count: 1,
+            chunk_raw_size: inline.chunk_raw_size,
+            extensions: vec![],
+        };
+        let Ok(raw_data) = decode_chunk(
+            inline.data_codec,
+            inline.encoded_data,
+            manifest.total_raw_size as usize,
+            inline.chunk_raw_size,
+        ) else {
+            return Ok(IngestEvent::ChunkRejected);
+        };
+        if manifest.chunk_hashes.first() != Some(&hash(&raw_data)) {
+            return Ok(IngestEvent::ChunkRejected);
+        }
+        if verify_stream(&root_record, &manifest, &raw_data).is_err() {
+            return Ok(IngestEvent::ChunkRejected);
+        }
+        if self.root.as_ref().is_some_and(|r| r.transfer() == tid)
+            && self.manifest_done
+            && self.chunk_done.contains(&0)
+        {
+            self.mismatch_streak = 0;
+            self.mismatch_candidate = None;
+            return Ok(IngestEvent::Dropped);
+        }
+        let Ok(root_body) = root_record.encode() else {
+            return Ok(IngestEvent::Dropped);
+        };
+        let synth_root = Af2Frame {
+            frame_type: FrameType::Root,
+            object_id: tid,
+            sbn: 0,
+            esi: 0,
+            body: root_body,
+            t: frame.t,
+        };
+        // If pre-decompression debounce already reached the relock threshold for
+        // a foreign transfer, align `mismatch_candidate` to the verified
+        // `root_record` so `on_root` completes the atomic Relocked transition.
+        if self.root.as_ref().is_some_and(|r| r.transfer() != tid)
+            && self.mismatch_streak >= MISMATCH_RELOCK_THRESHOLD
+        {
+            self.mismatch_candidate = Some((root_record.clone(), frame.t));
+            self.mismatch_streak = MISMATCH_RELOCK_THRESHOLD - 1;
+        }
+        let root_ev = self.on_root(synth_root)?;
+        if matches!(root_ev, IngestEvent::RootMismatch { .. }) {
+            return Ok(root_ev);
+        }
+        self.manifest = Some(manifest);
+        self.manifest_done = true;
+        self.manifest_decoder = None;
+        self.manifest_meta = None;
+        self.clear_decoders();
+        self.observed_sender_chunk = None;
+        self.sender_epoch = None;
+        self.sender_chunks_remaining = None;
+        self.chunk_done.insert(0);
+        self.advance_cursor();
+        Ok(IngestEvent::InlineComplete {
+            index: 0,
+            raw: raw_data,
+            relocked: matches!(root_ev, IngestEvent::Relocked),
+        })
+    }
+
+    fn on_inline_fec(&mut self, frame: Af2Frame) -> Result<IngestEvent, Af2ReceiverError> {
+        let Some(inline) = parse_inline_fec_body(&frame.body) else {
+            return Ok(IngestEvent::Dropped);
+        };
+        let sym_t = match frame.t.checked_sub(INLINE_FEC_HEADER_SIZE) {
+            Some(s) if s >= 240 && s.is_multiple_of(8) && inline.symbol_data.len() == s => s,
+            _ => return Ok(IngestEvent::Dropped),
+        };
+        if (inline.manifest_codec != CODEC_RAW && inline.manifest_codec != CODEC_ZSTD)
+            || inline.data_codec > crate::meta::CODEC_XZ
+            || !CHUNK_SIZES.contains(&inline.chunk_raw_size)
+        {
+            return Ok(IngestEvent::Dropped);
+        }
+        let Some(combined_len) = inline.manifest_len.checked_add(inline.data_len).map(usize::from) else {
+            return Ok(IngestEvent::Dropped);
+        };
+        if combined_len == 0 || combined_len > 16 * sym_t {
+            return Ok(IngestEvent::Dropped);
+        }
+        let key = InlineFecKey {
+            transfer_id: frame.object_id,
+            t: frame.t,
+            manifest_codec: inline.manifest_codec,
+            data_codec: inline.data_codec,
+            chunk_raw_size: inline.chunk_raw_size,
+            manifest_len: inline.manifest_len,
+            data_len: inline.data_len,
+        };
+        let already_confirmed = self.inline_fec_slot.as_ref().is_some_and(|s| s.key == key);
+        if let Some(current) = &self.root {
+            if current.transfer() == frame.object_id {
+                if self.manifest_done && self.chunk_done.contains(&0) {
+                    self.mismatch_streak = 0;
+                    self.mismatch_candidate = None;
+                    self.foreign_inline_fec = None;
+                    self.foreign_inline_fec = None;
+                    return Ok(IngestEvent::Dropped);
+                }
+            } else if !already_confirmed {
+                // Foreign transfer: require 3 consistent frames before decoding/relocking.
+                let buf_entry = PreMetaSymbol {
+                    compact: false,
+                    object_id: frame.object_id,
+                    sbn: 0,
+                    esi: frame.esi,
+                    body: inline.symbol_data.to_vec(),
+                };
+                let same_foreign = self
+                    .foreign_inline_fec
+                    .as_ref()
+                    .is_some_and(|(k, _)| k == &key);
+                if !same_foreign {
+                    self.foreign_inline_fec = Some((key.clone(), vec![buf_entry]));
+                    self.mismatch_streak = 1;
+                    return Ok(IngestEvent::RootMismatch { streak: 1 });
+                }
+                let (_, syms) = self.foreign_inline_fec.as_mut().unwrap();
+                if syms.len() < 16 {
+                    syms.push(buf_entry);
+                }
+                self.mismatch_streak = self.mismatch_streak.saturating_add(1);
+                if self.mismatch_streak < MISMATCH_RELOCK_THRESHOLD {
+                    return Ok(IngestEvent::RootMismatch {
+                        streak: self.mismatch_streak,
+                    });
+                }
+            }
+        }
+        let same_slot = already_confirmed;
+        if !same_slot {
+            let oti = ObjectTransmissionInformation::new(combined_len as u64, sym_t as u16, 1, 1, 8);
+            let Ok(meta) = object_meta_from_oti(&oti.serialize(), 16 << 20) else {
+                return Ok(IngestEvent::Dropped);
+            };
+            let Ok(mut decoder) = Decoder::new(meta) else {
+                return Ok(IngestEvent::Dropped);
+            };
+            if let Some((fk, syms)) = self.foreign_inline_fec.take() {
+                if fk == key {
+                    let count = syms.len();
+                    for (idx, s) in syms.into_iter().enumerate() {
+                        if let Ok((true, _)) = decoder.add_owned_symbol(Symbol::new(0, s.esi, s.body)) {
+                            let combined = decoder.into_bytes().expect("completed inline_fec");
+                            return self.finish_inline_fec(key, combined);
+                        }
+                        if idx + 1 == count {
+                            self.inline_fec_slot = Some(InlineFecSlot { key, decoder });
+                            return Ok(IngestEvent::SymbolAccepted);
+                        }
+                    }
+                }
+            }
+            self.inline_fec_slot = Some(InlineFecSlot { key: key.clone(), decoder });
+        }
+        let slot = self.inline_fec_slot.as_mut().unwrap();
+        let sym = Symbol::new(0, frame.esi, inline.symbol_data.to_vec());
+        match slot.decoder.add_owned_symbol(sym) {
+            Ok((_, false)) => Ok(IngestEvent::SymbolDuplicate),
+            Ok((false, true)) => Ok(IngestEvent::SymbolAccepted),
+            Ok((true, true)) => {
+                let slot = self.inline_fec_slot.take().unwrap();
+                let combined = slot.decoder.into_bytes().expect("completed inline_fec");
+                self.finish_inline_fec(slot.key, combined)
+            }
+            Err(_) => {
+                self.inline_fec_slot = None;
+                Ok(IngestEvent::Dropped)
+            }
+        }
+    }
+
+    fn finish_inline_fec(
+        &mut self,
+        key: InlineFecKey,
+        combined: Vec<u8>,
+    ) -> Result<IngestEvent, Af2ReceiverError> {
+        let m_len = usize::from(key.manifest_len);
+        let d_len = usize::from(key.data_len);
+        if combined.len() != m_len + d_len {
+            return Ok(IngestEvent::ChunkRejected);
+        }
+        let encoded_manifest = &combined[..m_len];
+        let encoded_data = &combined[m_len..];
+        let raw_manifest = match key.manifest_codec {
+            CODEC_RAW => encoded_manifest.to_vec(),
+            CODEC_ZSTD => {
+                let Ok(dec) = qr_protocol::compress::decompress_with_limit(
+                    encoded_manifest,
+                    qr_protocol::compress::COMPRESSION_ZSTD,
+                    MAX_MANIFEST_BYTES,
+                ) else {
+                    return Ok(IngestEvent::ChunkRejected);
+                };
+                if encoded_manifest.len() >= dec.len() {
+                    return Ok(IngestEvent::ChunkRejected);
+                }
+                dec
+            }
+            _ => return Ok(IngestEvent::ChunkRejected),
+        };
+        let Ok((manifest, manifest_cid)) = Manifest::parse(&raw_manifest) else {
+            return Ok(IngestEvent::ChunkRejected);
+        };
+        if manifest.chunk_count != 1
+            || manifest.chunk_raw_size != key.chunk_raw_size
+            || manifest.total_raw_size == 0
+            || manifest.total_raw_size > u64::from(key.chunk_raw_size)
+        {
+            return Ok(IngestEvent::ChunkRejected);
+        }
+        let manifest_hash = hash(&raw_manifest);
+        let tid = transfer_id(&manifest_hash, key.chunk_raw_size);
+        if tid != key.transfer_id {
+            return Ok(IngestEvent::ChunkRejected);
+        }
+        let encoded_manifest_hash = hash(encoded_manifest);
+        let manifest_oti = ObjectTransmissionInformation::with_defaults(
+            encoded_manifest.len() as u64,
+            key.t as u16,
+        )
+        .serialize();
+        let manifest_oid = object_id(
+            &tid,
+            ROLE_MANIFEST,
+            0,
+            key.manifest_codec,
+            FEC_ID_RAPTORQ,
+            &manifest_oti,
+            &encoded_manifest_hash,
+        );
+        let root_record = RootRecord {
+            content_id: manifest_cid,
+            manifest_object_id: manifest_oid,
+            manifest_hash,
+            total_raw_size: manifest.total_raw_size,
+            entry_count: manifest.entries.len() as u32,
+            chunk_count: 1,
+            chunk_raw_size: key.chunk_raw_size,
+            extensions: vec![],
+        };
+        let Ok(raw_data) = decode_chunk(
+            key.data_codec,
+            encoded_data,
+            manifest.total_raw_size as usize,
+            key.chunk_raw_size,
+        ) else {
+            return Ok(IngestEvent::ChunkRejected);
+        };
+        if manifest.chunk_hashes.first() != Some(&hash(&raw_data)) {
+            return Ok(IngestEvent::ChunkRejected);
+        }
+        if verify_stream(&root_record, &manifest, &raw_data).is_err() {
+            return Ok(IngestEvent::ChunkRejected);
+        }
+        let Ok(root_body) = root_record.encode() else {
+            return Ok(IngestEvent::Dropped);
+        };
+        let synth_root = Af2Frame {
+            frame_type: FrameType::Root,
+            object_id: tid,
+            sbn: 0,
+            esi: 0,
+            body: root_body,
+            t: key.t,
+        };
+        if self.root.as_ref().is_some_and(|r| r.transfer() != tid)
+            && self.mismatch_streak >= MISMATCH_RELOCK_THRESHOLD
+        {
+            self.mismatch_candidate = Some((root_record.clone(), key.t));
+            self.mismatch_streak = MISMATCH_RELOCK_THRESHOLD - 1;
+        }
+        let root_ev = self.on_root(synth_root)?;
+        if matches!(root_ev, IngestEvent::RootMismatch { .. }) {
+            return Ok(root_ev);
+        }
+        self.manifest = Some(manifest);
+        self.manifest_done = true;
+        self.manifest_decoder = None;
+        self.manifest_meta = None;
+        self.clear_decoders();
+        self.observed_sender_chunk = None;
+        self.sender_epoch = None;
+        self.sender_chunks_remaining = None;
+        self.chunk_done.insert(0);
+        self.advance_cursor();
+        Ok(IngestEvent::InlineComplete {
+            index: 0,
+            raw: raw_data,
+            relocked: matches!(root_ev, IngestEvent::Relocked),
+        })
     }
 
     fn on_root(&mut self, frame: Af2Frame) -> Result<IngestEvent, Af2ReceiverError> {
         let record = match RootRecord::parse(&frame.body) {
             Ok(r) => r,
             Err(_) => return Ok(IngestEvent::Dropped),
+        };
+        let Some(sym_t) = record.effective_symbol_t(frame.t) else {
+            return Ok(IngestEvent::Dropped);
         };
         let transfer = record.transfer();
         // The ROOT header must carry its own transfer id — a spoofed id is
@@ -589,7 +1312,8 @@ impl Af2Receiver {
             None => {
                 // No legal ROOT yet: build NO decoder, cache NO symbol (§6).
                 self.root = Some(record);
-                self.t = frame.t;
+                self.t = sym_t;
+                self.control_t = frame.t;
                 self.mismatch_streak = 0;
                 self.mismatch_candidate = None;
                 Ok(IngestEvent::RootLocked)
@@ -639,13 +1363,18 @@ impl Af2Receiver {
                             // Clear every ledger: the old ROOT geometry may have
                             // changed chunk boundaries or the final chunk length.
                             self.root = Some(record);
-                            self.t = frame.t;
+                            self.t = sym_t;
+                            self.control_t = frame.t;
                             self.manifest_decoder = None;
                             self.manifest_meta = None;
                             self.manifest = None;
                             self.manifest_done = false;
-                            self.chunk_decoder = None;
+                            self.clear_decoders();
+                            self.observed_sender_chunk = None;
+                            self.sender_epoch = None;
+                            self.sender_chunks_remaining = None;
                             self.chunk_done.clear();
+                            self.first_missing = 0;
                             self.same_transfer_conflict = None;
                             self.mismatch_streak = 0;
                             self.mismatch_candidate = None;
@@ -660,7 +1389,11 @@ impl Af2Receiver {
                     // carried across an arbitrary number of genuine ROOTs.
                     self.mismatch_streak = 0;
                     self.mismatch_candidate = None;
-                    if current.manifest_object_id != record.manifest_object_id {
+                    self.foreign_inline_fec = None;
+                    if current.manifest_object_id != record.manifest_object_id
+                        || self.t != sym_t
+                        || self.control_t != frame.t
+                    {
                         // New Broadcast Instance of the SAME transfer (sender
                         // restarted with a new T / new encoding). Keep the
                         // ledger (chunk_done), drop every unfinished decoder —
@@ -669,10 +1402,11 @@ impl Af2Receiver {
                         // manifest_hash, which is part of the semantics that
                         // just matched.
                         self.root = Some(record);
-                        self.t = frame.t;
+                        self.t = sym_t;
+                        self.control_t = frame.t;
                         self.manifest_decoder = None;
                         self.manifest_meta = None;
-                        self.chunk_decoder = None;
+                        self.clear_decoders();
                         self.mismatch_streak = 0;
                         self.same_transfer_conflict = None;
                         return Ok(IngestEvent::InstanceSwitched);
@@ -707,12 +1441,17 @@ impl Af2Receiver {
                         self.manifest_meta = None;
                         self.manifest = None;
                         self.manifest_done = false;
-                        self.chunk_decoder = None;
+                        self.clear_decoders();
+                        self.observed_sender_chunk = None;
+                        self.sender_epoch = None;
+                        self.sender_chunks_remaining = None;
                         self.chunk_done.clear();
+                        self.first_missing = 0;
                         self.mismatch_streak = 0;
                         self.mismatch_candidate = None;
                         self.same_transfer_conflict = None;
-                        self.t = frame.t;
+                        self.t = sym_t;
+                        self.control_t = frame.t;
                         Ok(IngestEvent::Relocked)
                     } else {
                         Ok(IngestEvent::RootMismatch {
@@ -761,8 +1500,11 @@ impl Af2Receiver {
                 if self.manifest_meta.is_some() {
                     return Ok(IngestEvent::Dropped);
                 }
-                // Manifest MUST be RAW and its raw_hash == ROOT.manifest_hash.
-                if record.codec_id != CODEC_RAW || record.raw_hash != root.manifest_hash {
+                // Manifest MUST be RAW or Zstd (strictly smaller) and its raw_hash == ROOT.manifest_hash.
+                if (record.codec_id != CODEC_RAW && record.codec_id != CODEC_ZSTD)
+                    || record.raw_hash != root.manifest_hash
+                    || (record.codec_id == CODEC_RAW && record.encoded_hash != root.manifest_hash)
+                {
                     return Ok(IngestEvent::MetaRejected);
                 }
                 // ③ OTI gate (16 MiB manifest ceiling).
@@ -775,8 +1517,10 @@ impl Af2Receiver {
                 if (meta.symbol_size as usize) != self.t {
                     return Ok(IngestEvent::MetaRejected);
                 }
-                let decoder =
+                let mut decoder =
                     Decoder::new(meta).map_err(|e| Af2ReceiverError::Decoder(e.to_string()))?;
+                self.replay_pre_meta_into(frame.object_id, &mut decoder, None);
+                self.seen_meta_oids.insert(frame.object_id);
                 self.manifest_decoder = Some((decoder, frame.object_id));
                 self.manifest_meta = Some(record);
                 Ok(IngestEvent::MetaBound {
@@ -785,9 +1529,15 @@ impl Af2Receiver {
                 })
             }
             ROLE_CHUNK => {
-                if record.object_index >= root.chunk_count
-                    || self.chunk_done.contains(&record.object_index)
-                {
+                if record.object_index >= root.chunk_count {
+                    return Ok(IngestEvent::Dropped);
+                }
+                self.observed_sender_chunk = Some(record.object_index);
+                if let Some((ep, rem)) = parse_sweep_info(&record.extensions) {
+                    self.sender_epoch = Some(ep);
+                    self.sender_chunks_remaining = Some(rem);
+                }
+                if self.chunk_done.contains(&record.object_index) {
                     return Ok(IngestEvent::Dropped);
                 }
                 // Once the verified Manifest is available, reject a contradicting
@@ -799,16 +1549,19 @@ impl Af2Receiver {
                         return Ok(IngestEvent::MetaRejected);
                     }
                 }
-                let active_identical = self.chunk_decoder.as_ref().is_some_and(|slot| {
-                    slot.index == record.object_index && slot.meta == record
-                });
-                // Byte-identical repeats preserve the equations already
-                // collected. A DIFFERENT, self-consistent META for the same
-                // index is a legal same-T re-encoding of this Transfer and
-                // must replace the stale decoder; otherwise its new object_id
-                // can never route and a one/two-chunk session wedges forever.
-                if active_identical {
-                    return Ok(IngestEvent::Dropped);
+                let existing = self
+                    .chunk_decoders
+                    .iter()
+                    .rposition(|slot| slot.index == record.object_index);
+                // Semantically identical repeats preserve the equations already
+                // collected (updating optional telemetry TLV in place). A DIFFERENT,
+                // self-consistent META for the same index is a legal same-T
+                // re-encoding and replaces the stale decoder.
+                if let Some(position) = existing {
+                    if self.chunk_decoders[position].meta.same_coding_identity(&record) {
+                        self.chunk_decoders[position].meta = record;
+                        return Ok(IngestEvent::Dropped);
+                    }
                 }
                 // ③ OTI gate (encoded chunk ≤ 32 MiB wire ceiling).
                 let meta = object_meta_from_oti(&record.oti, 32 << 20)?;
@@ -816,104 +1569,290 @@ impl Af2Receiver {
                 if (meta.symbol_size as usize) != self.t {
                     return Ok(IngestEvent::MetaRejected);
                 }
-                let decoder =
+                // A self-consistent object_id alone does not prove that its
+                // length is possible for this chunk. Reject impossible layouts
+                // before they displace a live decoder or evict unrelated slots.
+                let chunk_size = u64::from(root.chunk_raw_size);
+                let raw_len = (root.total_raw_size - u64::from(record.object_index) * chunk_size)
+                    .min(chunk_size);
+                let valid = if record.codec_id == CODEC_RAW {
+                    meta.transfer_length == raw_len && record.encoded_hash == record.raw_hash
+                } else {
+                    meta.transfer_length < raw_len
+                };
+                if !valid {
+                    return Ok(IngestEvent::MetaRejected);
+                }
+                let reserved_bytes = Decoder::estimated_retained_bytes(&meta);
+                if reserved_bytes > CHUNK_DECODER_BUDGET_BYTES {
+                    return Ok(IngestEvent::MetaRejected);
+                }
+                // The OTI gate already validated `meta`. Release displaced
+                // state before constructing the new decoder's packet buffers.
+                if let Some(position) = existing {
+                    if let Some(cache) = &mut self.checkpoint { cache.remove(record.object_index); }
+                    self.chunk_decoders.remove(position);
+                }
+                let mut retained_bytes: u64 = self
+                    .chunk_decoders
+                    .iter()
+                    .map(|slot| slot.reserved_bytes)
+                    .sum();
+                while self.chunk_decoders.len() >= MAX_ACTIVE_CHUNK_DECODERS
+                    || retained_bytes > CHUNK_DECODER_BUDGET_BYTES - reserved_bytes
+                {
+                    let evicted = self.chunk_decoders.remove(0);
+                    retained_bytes -= evicted.reserved_bytes;
+                    if let Some(cache) = &mut self.checkpoint {
+                        cache.flush_slot(evicted.index, evicted.meta.transfer_id);
+                    }
+                    if let Some(scratch) = &mut self.scratch {
+                        scratch.save(evicted, root);
+                    } else if evicted.retained_symbols != 0 {
+                        self.evicted_without_disk = self.evicted_without_disk.saturating_add(1);
+                    }
+                }
+                let mut decoder =
                     Decoder::new(meta).map_err(|e| Af2ReceiverError::Decoder(e.to_string()))?;
+                let retained_symbols = self
+                    .scratch
+                    .as_mut()
+                    .map_or(0, |s| s.restore(&record, &mut decoder));
                 let event = IngestEvent::MetaBound {
                     role: ROLE_CHUNK,
                     object_index: record.object_index,
                 };
-                self.chunk_decoder = Some(ChunkDecoderSlot {
+                let mut slot = ChunkDecoderSlot {
                     index: record.object_index,
                     decoder,
                     meta: record,
                     expected_id: frame.object_id,
-                });
+                    retained_symbols,
+                    reserved_bytes,
+                };
+                if let Some(cache) = &mut self.checkpoint {
+                    cache.restore(&mut slot, root.manifest_object_id);
+                }
+                let manifest_oid = root.manifest_object_id;
+                let _ = manifest_oid;
+                let replayed_sbns = self.replay_pre_meta_into(
+                    frame.object_id,
+                    &mut slot.decoder,
+                    Some(&mut slot.retained_symbols),
+                );
+                if let Some(cache) = &mut self.checkpoint {
+                    for sbn in replayed_sbns {
+                        cache.record(&slot, sbn);
+                    }
+                }
+                self.seen_meta_oids.insert(frame.object_id);
+                self.chunk_decoders.push(slot);
                 Ok(event)
             }
             _ => Ok(IngestEvent::Dropped),
         }
     }
 
+    fn buffer_pre_meta_symbol(
+        &mut self,
+        compact: bool,
+        object_id: [u8; 16],
+        sbn: u8,
+        esi: u32,
+        body: Vec<u8>,
+    ) {
+        let already_bound = if compact {
+            self.seen_meta_oids.iter().any(|id| id[..8] == object_id[..8])
+        } else {
+            self.seen_meta_oids.contains(&object_id)
+        };
+        if already_bound {
+            return;
+        }
+        let already = self.pre_meta_symbols.iter().any(|entry| {
+            entry.sbn == sbn
+                && entry.esi == esi
+                && if compact || entry.compact {
+                    entry.object_id[..8] == object_id[..8]
+                } else {
+                    entry.object_id == object_id
+                }
+        });
+        if already {
+            return;
+        }
+        if self.pre_meta_symbols.len() >= MAX_PRE_META_SYMBOLS {
+            self.pre_meta_symbols.pop_front();
+        }
+        self.pre_meta_symbols.push_back(PreMetaSymbol {
+            compact,
+            object_id,
+            sbn,
+            esi,
+            body,
+        });
+    }
+
+    fn replay_pre_meta_into(
+        &mut self,
+        expected_id: [u8; 16],
+        decoder: &mut Decoder,
+        mut retained: Option<&mut u32>,
+    ) -> Vec<usize> {
+        if self.pre_meta_symbols.is_empty() {
+            return Vec::new();
+        }
+        let mut replayed_sbns = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pre_meta_symbols.len());
+        while let Some(entry) = self.pre_meta_symbols.pop_front() {
+            let matched = if entry.compact {
+                entry.object_id[..8] == expected_id[..8]
+            } else {
+                entry.object_id == expected_id
+            };
+            if !matched {
+                remaining.push_back(entry);
+                continue;
+            }
+            let sbn = entry.sbn as usize;
+            let Some(block) = decoder.meta().blocks.get(sbn) else {
+                continue;
+            };
+            // Never advance a block to K during META replay so on_meta always
+            // preserves its MetaBound return contract (like checkpoint.restore).
+            if decoder
+                .pending_len(sbn)
+                .is_none_or(|n| n + 1 >= block.num_source_symbols as usize)
+            {
+                remaining.push_back(entry);
+                continue;
+            }
+            let sym = Symbol::new(u32::from(entry.sbn), entry.esi, entry.body);
+            if let Ok((false, true)) = decoder.add_owned_symbol(sym) {
+                if let Some(count) = retained.as_deref_mut() {
+                    *count += 1;
+                }
+                replayed_sbns.push(sbn);
+            }
+        }
+        self.pre_meta_symbols = remaining;
+        replayed_sbns
+    }
+
     fn on_symbol(&mut self, frame: Af2Frame) -> Result<IngestEvent, Af2ReceiverError> {
         if self.root.is_none() {
             return Ok(IngestEvent::Dropped);
         }
+        let compact = frame.frame_type == FrameType::CompactSymbol;
+        let short_id = &frame.object_id[..8];
+        let matched_chunk = if compact {
+            let mut found = None;
+            let mut count = 0usize;
+            for (idx, slot) in self.chunk_decoders.iter().enumerate() {
+                if &slot.expected_id[..8] == short_id {
+                    found = Some(idx);
+                    count += 1;
+                }
+            }
+            let manifest_hit = self
+                .manifest_decoder
+                .as_ref()
+                .is_some_and(|(_, expected)| &expected[..8] == short_id);
+            if count + usize::from(manifest_hit) > 1 {
+                // Ambiguous 64-bit prefix across live decoders: fail closed.
+                return Ok(IngestEvent::Dropped);
+            }
+            found
+        } else {
+            self.chunk_decoders
+                .iter()
+                .rposition(|slot| frame.object_id == slot.expected_id)
+        };
         // Unknown-object symbols: drop, zero cache (§11 resource policy).
-        // The live slots are taken out so `self` is free for the finish* paths;
-        // a slot is restored unless its object finished (Ready/Rejected — the
-        // finished decoder is dropped) or errored ( unusable, rebuilt by the
-        // next META).
-        let mut chunk_slot = self.chunk_decoder.take();
-        if let Some(slot) = chunk_slot.as_mut() {
-            if frame.object_id == slot.expected_id {
-                let symbol = Symbol::new(frame.sbn as u32, frame.esi, frame.body);
-                let (complete, novel) = match slot.decoder.add_symbol_with_novelty(&symbol) {
-                    Ok(status) => status,
-                    Err(e) => {
-                        // Slot stays dropped (symbol-budget exhaustion etc.);
-                        // the next META for this index rebuilds it from zero.
-                        return Err(Af2ReceiverError::Decoder(e.to_string()));
-                    }
-                };
-                if !novel {
-                    self.chunk_decoder = chunk_slot;
-                    return Ok(IngestEvent::SymbolDuplicate);
+        if let Some(position) = matched_chunk {
+            let symbol = Symbol::new(frame.sbn as u32, frame.esi, frame.body);
+            let (complete, novel) = match self.chunk_decoders[position]
+                .decoder
+                .add_owned_symbol(symbol)
+            {
+                Ok(status) => status,
+                Err(e) => {
+                    // The next META can rebuild this slot. Other chunks retain
+                    // their progress if this object exhausts its symbol budget.
+                    let failed = self.chunk_decoders.remove(position);
+                    if let Some(cache) = &mut self.checkpoint { cache.reject(&failed.meta); }
+                    return Err(Af2ReceiverError::Decoder(e.to_string()));
                 }
-                if !complete {
-                    self.chunk_decoder = chunk_slot;
-                    return Ok(IngestEvent::SymbolAccepted);
-                }
-                let Some(encoded) = slot.decoder.assemble() else {
-                    self.chunk_decoder = chunk_slot;
-                    return Ok(IngestEvent::SymbolAccepted);
-                };
-                // Completion clones nothing: `slot` is a local, disjoint from
-                // the &mut self borrow inside finish_chunk.
-                return self.finish_chunk(slot.index, encoded, &slot.meta);
+            };
+            if !novel {
+                return Ok(IngestEvent::SymbolDuplicate);
             }
+            if complete {
+                let slot = self.chunk_decoders.remove(position);
+                let encoded = slot.decoder.into_bytes().expect("completed chunk decoder");
+                let event = self.finish_chunk(slot.index, encoded, &slot.meta);
+                if let Some(cache) = &mut self.checkpoint {
+                    if matches!(event, Ok(IngestEvent::ChunkReady { .. })) {
+                        cache.remove(slot.index);
+                    } else {
+                        cache.reject(&slot.meta);
+                    }
+                }
+                return event;
+            }
+            self.chunk_decoders[position].retained_symbols += 1;
+            if let Some(cache) = &mut self.checkpoint {
+                cache.record(&self.chunk_decoders[position], frame.sbn as usize);
+            }
+            if position + 1 != self.chunk_decoders.len() {
+                let slot = self.chunk_decoders.remove(position);
+                self.chunk_decoders.push(slot);
+            }
+            return Ok(IngestEvent::SymbolAccepted);
         }
-        self.chunk_decoder = chunk_slot;
 
-        let mut manifest_decoder = self.manifest_decoder.take();
-        if let Some((decoder, expected_id)) = manifest_decoder.as_mut() {
-            if frame.object_id == *expected_id {
-                if self.manifest_meta.is_none() {
-                    self.manifest_decoder = manifest_decoder;
-                    return Ok(IngestEvent::Dropped);
-                }
-                let symbol = Symbol::new(frame.sbn as u32, frame.esi, frame.body);
-                let (complete, novel) = match decoder.add_symbol_with_novelty(&symbol) {
-                    Ok(status) => status,
-                    Err(e) => {
-                        // Unfreeze the bound META: the decoder was consumed,
-                        // so keeping the freeze would drop all future META
-                        // frames as duplicates with no decoder to feed
-                        // (session deadlock).
-                        self.manifest_meta = None;
-                        return Err(Af2ReceiverError::Decoder(e.to_string()));
-                    }
-                };
-                if !novel {
-                    self.manifest_decoder = manifest_decoder;
-                    return Ok(IngestEvent::SymbolDuplicate);
-                }
-                if !complete {
-                    self.manifest_decoder = manifest_decoder;
-                    return Ok(IngestEvent::SymbolAccepted);
-                }
-                let Some(encoded) = decoder.assemble() else {
-                    self.manifest_decoder = manifest_decoder;
-                    return Ok(IngestEvent::SymbolAccepted);
-                };
-                // The frozen META is cloned exactly once per completed
-                // object (finish_manifest needs &mut self, so a borrow of
-                // self.manifest_meta cannot cross the call).
+        let Some((decoder, expected_id)) = self.manifest_decoder.as_mut() else {
+            self.buffer_pre_meta_symbol(
+                compact,
+                frame.object_id,
+                frame.sbn,
+                frame.esi,
+                frame.body,
+            );
+            return Ok(IngestEvent::Dropped);
+        };
+        let manifest_matches = if compact {
+            &expected_id[..8] == short_id
+        } else {
+            frame.object_id == *expected_id
+        };
+        if !manifest_matches || self.manifest_meta.is_none() {
+            self.buffer_pre_meta_symbol(
+                compact,
+                frame.object_id,
+                frame.sbn,
+                frame.esi,
+                frame.body,
+            );
+            return Ok(IngestEvent::Dropped);
+        }
+        let symbol = Symbol::new(frame.sbn as u32, frame.esi, frame.body);
+        match decoder.add_owned_symbol(symbol) {
+            Err(e) => {
+                // Unfreeze the META so a repeat can rebuild the decoder.
+                self.manifest_decoder = None;
+                self.manifest_meta = None;
+                Err(Af2ReceiverError::Decoder(e.to_string()))
+            }
+            Ok((_, false)) => Ok(IngestEvent::SymbolDuplicate),
+            Ok((false, true)) => Ok(IngestEvent::SymbolAccepted),
+            Ok((true, true)) => {
+                let (decoder, _) = self.manifest_decoder.take().expect("checked above");
+                let encoded = decoder.into_bytes().expect("completed manifest decoder");
                 let meta = self.manifest_meta.clone().expect("checked above");
-                return self.finish_manifest(encoded, &meta);
+                self.finish_manifest(encoded, &meta)
             }
         }
-        self.manifest_decoder = manifest_decoder;
-        Ok(IngestEvent::Dropped)
     }
 
     fn finish_manifest(
@@ -925,21 +1864,45 @@ impl Af2Receiver {
             Some(r) => r.clone(),
             None => return Ok(IngestEvent::Dropped),
         };
-        // ④ Byte-time binding: verify the encoded hash against the META.
+        // ④ Byte-time binding: verify the encoded hash against the META, and
+        // reuse the same BLAKE3 digest for ⑦ (Manifest hash against ROOT).
         // Every failure path unfreezes `manifest_meta`: the decoder was
         // already consumed, so keeping the freeze would drop all future
         // META frames as duplicates with no decoder to feed (deadlock).
-        if hash(&encoded) != meta.encoded_hash {
+        let encoded_digest = hash(&encoded);
+        if encoded_digest != meta.encoded_hash {
             self.manifest_meta = None;
             return Ok(IngestEvent::ChunkRejected);
         }
+        // Decompress Manifest if Zstd-encoded (strictly-smaller + 16 MiB bounded).
+        let (raw_manifest, raw_digest) = if meta.codec_id == CODEC_RAW {
+            (encoded, encoded_digest)
+        } else if meta.codec_id == CODEC_ZSTD {
+            let Ok(decompressed) = qr_protocol::compress::decompress_with_limit(
+                &encoded,
+                qr_protocol::compress::COMPRESSION_ZSTD,
+                MAX_MANIFEST_BYTES,
+            ) else {
+                self.manifest_meta = None;
+                return Ok(IngestEvent::ChunkRejected);
+            };
+            if encoded.len() >= decompressed.len() {
+                self.manifest_meta = None;
+                return Ok(IngestEvent::ChunkRejected);
+            }
+            let d = hash(&decompressed);
+            (decompressed, d)
+        } else {
+            self.manifest_meta = None;
+            return Ok(IngestEvent::ChunkRejected);
+        };
         // ⑦ Manifest hash (against ROOT).
-        if hash(&encoded) != root.manifest_hash {
+        if raw_digest != root.manifest_hash {
             self.manifest_meta = None;
             return Err(Af2ReceiverError::ManifestHashMismatch);
         }
         // Full manifest parse + validation (paths, stream chain, content id).
-        match Manifest::parse(&encoded) {
+        match Manifest::parse(&raw_manifest) {
             Ok((m, manifest_cid)) => {
                 // §7 cross-check: the Manifest's carried content id must equal
                 // the ROOT's (manifest_hash already bound the bytes to ROOT;
@@ -951,6 +1914,18 @@ impl Af2Receiver {
                 if !manifest_matches_root(&root, &m) {
                     self.manifest_meta = None;
                     return Ok(IngestEvent::ChunkRejected);
+                }
+                self.chunk_decoders.retain(|slot| {
+                    let valid = m.chunk_hashes.get(slot.index as usize) == Some(&slot.meta.raw_hash);
+                    if !valid {
+                        if let Some(cache) = &mut self.checkpoint { cache.reject(&slot.meta); }
+                    }
+                    valid
+                });
+                if let Some(scratch) = &mut self.scratch {
+                    scratch.retain(|meta| {
+                        m.chunk_hashes.get(meta.object_index as usize) == Some(&meta.raw_hash)
+                    });
                 }
                 self.manifest = Some(m);
                 self.manifest_done = true;
@@ -999,7 +1974,8 @@ impl Af2Receiver {
         // The fed slot is dropped by the caller when this returns
         // ChunkReady/ChunkRejected; finish_chunk itself does not mutate the
         // outer receiver slot while it is temporarily borrowed.
-        if hash(&encoded) != meta.encoded_hash {
+        let encoded_digest = hash(&encoded);
+        if encoded_digest != meta.encoded_hash {
             return Ok(IngestEvent::ChunkRejected);
         }
         // ⑤ Bounded decompression to the canonical chunk length.
@@ -1011,15 +1987,23 @@ impl Af2Receiver {
             .total_raw_size
             .saturating_sub(chunk_start)
             .min(u64::from(root.chunk_raw_size)) as usize;
-        let raw = match decode_chunk(meta.codec_id, &encoded, canonical_len, root.chunk_raw_size) {
-            Ok(v) => v,
-            Err(_) => {
+        // RAW has identical encoded and decoded bytes. Keep the allocation
+        // and the digest, but still check both lengths and all hash bindings.
+        let (raw, raw_digest) = if meta.codec_id == CODEC_RAW {
+            if encoded.len() != canonical_len {
                 return Ok(IngestEvent::ChunkRejected);
             }
+            (encoded, encoded_digest)
+        } else {
+            let Ok(raw) = decode_chunk(meta.codec_id, &encoded, canonical_len, root.chunk_raw_size)
+            else {
+                return Ok(IngestEvent::ChunkRejected);
+            };
+            let digest = hash(&raw);
+            (raw, digest)
         };
-        // ⑥ Chunk hash (against META.raw_hash; when the Manifest arrives after
-        // this chunk the host re-verifies via `verify_chunk`).
-        if hash(&raw) != meta.raw_hash {
+        // ⑥ Chunk hash against META.raw_hash.
+        if raw_digest != meta.raw_hash {
             return Ok(IngestEvent::ChunkRejected);
         }
         // ⑥b Chunk hash against the ROOT-bound Manifest table (when it is
@@ -1028,11 +2012,14 @@ impl Af2Receiver {
         // glitched broadcast must never materialize content that contradicts
         // the Manifest it announced.
         if let Some(m) = &self.manifest {
-            if m.chunk_hashes.get(index as usize) != Some(&hash(&raw)) {
+            if m.chunk_hashes.get(index as usize) != Some(&raw_digest) {
                 return Ok(IngestEvent::ChunkRejected);
             }
         }
         self.chunk_done.insert(index);
+        if index == self.first_missing {
+            self.advance_cursor();
+        }
         Ok(IngestEvent::ChunkReady { index, raw })
     }
 }
@@ -1379,6 +2366,258 @@ mod tests {
     }
 
     #[test]
+    fn dropped_display_frames_recover_both_chunks_in_the_short_repair_pass() {
+        use crate::sender::{Af2Sender, PreencodedChunk, SenderConfig};
+
+        const CHUNK_SIZE: usize = 1 << 20;
+        let mut state = 0x1234_5678u32;
+        let data: Vec<u8> = (0..2 * CHUNK_SIZE)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let mut sender = Af2Sender::new_with_preencoded(
+            vec![(crate::id::KIND_FILE, "capture.bin".into(), data.clone())],
+            SenderConfig {
+                symbol_size: 1400,
+                chunk_raw_size: CHUNK_SIZE as u32,
+                redundancy_pct: 5,
+            },
+            vec![
+                (0, PreencodedChunk::RawMarker),
+                (1, PreencodedChunk::RawMarker),
+            ],
+        )
+        .unwrap();
+        let mut receiver = Af2Receiver::new();
+        let mut chunks = [None, None];
+        for slot in 0..12_000 {
+            let frame = sender.next_frame().unwrap();
+            if (slot / 4) % 10 == 4 {
+                // Lose all four QR symbols from the same displayed frame.
+                continue;
+            }
+            if let IngestEvent::ChunkReady { index, raw } = receiver.ingest(&frame).unwrap() {
+                assert!(chunks[index as usize].replace(raw).is_none());
+            }
+            if receiver.manifest().is_some() && chunks.iter().all(Option::is_some) {
+                assert_eq!(sender.epoch(), 2);
+                let recovered: Vec<u8> = chunks.into_iter().flatten().flatten().collect();
+                assert_eq!(recovered, data);
+                receiver.verify_final_stream(&recovered).unwrap();
+                return;
+            }
+        }
+        panic!("the two-chunk transfer stalled");
+    }
+
+    #[test]
+    fn unfinished_chunk_pool_evicts_by_progress_and_reserved_bytes() {
+        const CHUNK_COUNT: u32 = MAX_ACTIVE_CHUNK_DECODERS as u32 + 2;
+        const SMALL_ENCODED_SIZE: u64 = 1 << 18;
+        let t = 256;
+        let root = RootRecord {
+            content_id: [1; 32],
+            manifest_object_id: [2; 16],
+            manifest_hash: [3; 32],
+            total_raw_size: u64::from(CHUNK_COUNT) * (32 << 20),
+            entry_count: 1,
+            chunk_count: CHUNK_COUNT,
+            chunk_raw_size: 32 << 20,
+            extensions: vec![],
+        };
+        let root_frame = Af2Frame {
+            frame_type: FrameType::Root,
+            object_id: root.transfer(),
+            sbn: 0,
+            esi: 0,
+            body: root.encode().unwrap(),
+            t,
+        }
+        .to_bytes()
+        .unwrap();
+        let make_meta = |index, length, source_blocks| {
+            let meta = ObjectMetaRecord {
+                role: ROLE_CHUNK,
+                transfer_id: root.transfer(),
+                object_index: index,
+                codec_id: if length == 32 << 20 {
+                    CODEC_RAW
+                } else {
+                    crate::meta::CODEC_ZSTD
+                },
+                fec_id: FEC_ID_RAPTORQ,
+                oti: ObjectTransmissionInformation::new(length, t as u16, source_blocks, 1, 8)
+                    .serialize(),
+                raw_hash: [4; 32],
+                encoded_hash: [4; 32],
+                extensions: vec![],
+            };
+            Af2Frame {
+                frame_type: FrameType::ObjectMeta,
+                object_id: meta.recompute_object_id(),
+                sbn: 0,
+                esi: 0,
+                body: meta.encode().unwrap(),
+                t,
+            }
+        };
+        let mut receiver = Af2Receiver::new();
+        assert_eq!(
+            receiver.ingest(&root_frame).unwrap(),
+            IngestEvent::RootLocked
+        );
+        // Only a matching, validated META may bring back a spilled equation.
+        // Repeat with a corrupted byte, different metadata and a closed file.
+        for mode in ["ok", "corrupt", "changed", "failed", "relock"] {
+            let mut file = tempfile::tempfile().unwrap();
+            let mut rx = Af2Receiver::new();
+            let backend = if mode == "failed" {
+                std::fs::File::open("Cargo.toml").unwrap()
+            } else {
+                file.try_clone().unwrap()
+            };
+            rx.set_symbol_scratch(Box::new(backend));
+            rx.ingest(&root_frame).unwrap();
+            let mut meta = make_meta(0, SMALL_ENCODED_SIZE, 1);
+            let symbol = Af2Frame {
+                frame_type: FrameType::Symbol,
+                body: vec![0; t],
+                ..make_meta(0, SMALL_ENCODED_SIZE, 1)
+            }
+            .to_bytes()
+            .unwrap();
+            rx.ingest(&meta.to_bytes().unwrap()).unwrap();
+            assert_eq!(rx.ingest(&symbol).unwrap(), IngestEvent::SymbolAccepted);
+            let before = rx.progress_bytes();
+            for index in 1..=MAX_ACTIVE_CHUNK_DECODERS as u32 {
+                rx.ingest(&make_meta(index, SMALL_ENCODED_SIZE, 1).to_bytes().unwrap())
+                    .unwrap();
+            }
+            assert!(rx.chunk_decoders.iter().all(|slot| slot.index != 0));
+            assert_eq!(rx.ingest(&symbol).unwrap(), IngestEvent::Dropped);
+            assert_eq!(
+                rx.progress_bytes(),
+                if mode == "failed" { (0, 0) } else { before }
+            );
+            match mode {
+                "corrupt" => assert!(SymbolScratch::write_at(&mut file, 5, &[1])),
+                "changed" => {
+                    // raw_hash is not covered by object_id. Still require a full match.
+                    let mut record = ObjectMetaRecord::parse(&meta.body).unwrap();
+                    record.raw_hash[0] ^= 1;
+                    meta.body = record.encode().unwrap();
+                }
+                "relock" => {
+                    let mut switched = root.clone();
+                    switched.manifest_object_id[0] ^= 1;
+                    let mut frame = Af2Frame::from_bytes(&root_frame).unwrap();
+                    frame.body = switched.encode().unwrap();
+                    rx.ingest(&frame.to_bytes().unwrap()).unwrap();
+                }
+                _ => {}
+            }
+            rx.ingest(&meta.to_bytes().unwrap()).unwrap();
+            assert_eq!(
+                rx.ingest(&symbol).unwrap(),
+                if mode == "ok" {
+                    IngestEvent::SymbolDuplicate
+                } else {
+                    IngestEvent::SymbolAccepted
+                },
+                "{mode}"
+            );
+            assert_eq!(rx.progress_bytes(), before);
+        }
+
+        let last_small_index = CHUNK_COUNT - 2;
+        for index in 0..last_small_index {
+            let frame = make_meta(index, SMALL_ENCODED_SIZE, 1).to_bytes().unwrap();
+            assert!(matches!(
+                receiver.ingest(&frame).unwrap(),
+                IngestEvent::MetaBound { .. }
+            ));
+        }
+        let first_symbol = Af2Frame {
+            frame_type: FrameType::Symbol,
+            body: vec![0; t],
+            ..make_meta(0, SMALL_ENCODED_SIZE, 1)
+        }
+        .to_bytes()
+        .unwrap();
+        assert_eq!(
+            receiver.ingest(&first_symbol).unwrap(),
+            IngestEvent::SymbolAccepted
+        );
+        // A shorter-than-RAW descriptor with a consistent object ID must
+        // neither replace the live decoder nor erase its progress.
+        let live = receiver.progress_bytes();
+        assert!(live.1 > 0);
+        let mut impossible = make_meta(0, SMALL_ENCODED_SIZE, 1);
+        let mut bad = ObjectMetaRecord::parse(&impossible.body).unwrap();
+        bad.codec_id = CODEC_RAW;
+        impossible.object_id = bad.recompute_object_id();
+        impossible.body = bad.encode().unwrap();
+        assert_eq!(
+            receiver.ingest(&impossible.to_bytes().unwrap()).unwrap(),
+            IngestEvent::MetaRejected
+        );
+        assert_eq!(receiver.progress_bytes(), live);
+        let repeated_meta = make_meta(1, SMALL_ENCODED_SIZE, 1).to_bytes().unwrap();
+        assert_eq!(
+            receiver.ingest(&repeated_meta).unwrap(),
+            IngestEvent::Dropped
+        );
+        let next_meta = make_meta(last_small_index, SMALL_ENCODED_SIZE, 1)
+            .to_bytes()
+            .unwrap();
+        assert!(matches!(
+            receiver.ingest(&next_meta).unwrap(),
+            IngestEvent::MetaBound { .. }
+        ));
+        let indices = |rx: &Af2Receiver| {
+            rx.chunk_decoders
+                .iter()
+                .map(|slot| slot.index)
+                .collect::<Vec<_>>()
+        };
+        let after_slot_eviction: Vec<_> =
+            (2..last_small_index).chain([0, last_small_index]).collect();
+        assert_eq!(indices(&receiver), after_slot_eviction);
+        assert_eq!(
+            receiver.ingest(&first_symbol).unwrap(),
+            IngestEvent::SymbolDuplicate
+        );
+        assert_eq!(indices(&receiver), after_slot_eviction);
+
+        // At the smallest wire T, the largest legal object must still fit.
+        // It evicts several older slots even though only one new slot is needed.
+        let largest = make_meta(CHUNK_COUNT - 1, 32 << 20, 255)
+            .to_bytes()
+            .unwrap();
+        assert!(matches!(
+            receiver.ingest(&largest).unwrap(),
+            IngestEvent::MetaBound { .. }
+        ));
+        let after_budget_eviction = indices(&receiver);
+        assert!(after_budget_eviction.len() < after_slot_eviction.len());
+        assert!(after_slot_eviction
+            .ends_with(&after_budget_eviction[..after_budget_eviction.len() - 1]));
+        assert!(after_budget_eviction.ends_with(&[0, last_small_index, CHUNK_COUNT - 1]));
+        assert!(
+            receiver
+                .chunk_decoders
+                .iter()
+                .map(|slot| slot.reserved_bytes)
+                .sum::<u64>()
+                <= CHUNK_DECODER_BUDGET_BYTES
+        );
+    }
+
+    #[test]
     fn meta_object_id_binding_rejects_spoofed_frames() {
         let data = vec![9u8; 2000];
         let bc = build_broadcast(&data, 1 << 20, 1024);
@@ -1471,6 +2710,182 @@ mod tests {
         );
         assert_eq!(rx.ingest(&bc.root_frame).unwrap(), IngestEvent::Relocked);
         assert_eq!(rx.root().unwrap().total_raw_size, data.len() as u64);
+    }
+
+    #[test]
+    fn pre_meta_symbols_are_buffered_and_replayed_on_chunk_meta() {
+        let mut s = 0x1357_2468u32;
+        let data: Vec<u8> = (0..20_000)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (s >> 24) as u8
+            })
+            .collect();
+        let bc = build_broadcast(&data, 1 << 20, 1024);
+        let mut rx = Af2Receiver::new();
+        assert_eq!(rx.ingest(&bc.root_frame).unwrap(), IngestEvent::RootLocked);
+        rx.ingest(&bc.manifest_meta_frame).unwrap();
+        for f in &bc.manifest_symbol_frames {
+            rx.ingest(f).unwrap();
+        }
+        assert!(rx.manifest().is_some());
+
+        // Feed the first 4 chunk symbols BEFORE CHUNK_META arrives (simulating
+        // missed preamble slots 0, 4, 7). They return Dropped externally, but
+        // are retained in the bounded 64-slot Pre-META ring.
+        assert!(bc.chunk_symbol_frames.len() >= 10);
+        for f in &bc.chunk_symbol_frames[..4] {
+            assert_eq!(rx.ingest(f).unwrap(), IngestEvent::Dropped);
+        }
+        assert_eq!(
+            rx.ingest(&bc.chunk_meta_frames[0]).unwrap(),
+            IngestEvent::MetaBound {
+                role: ROLE_CHUNK,
+                object_index: 0
+            }
+        );
+        // Feed remaining symbols [4..] — the first 4 don't need to be resent!
+        let mut recovered = None;
+        for f in &bc.chunk_symbol_frames[4..] {
+            if let IngestEvent::ChunkReady { index, raw } = rx.ingest(f).unwrap() {
+                recovered = Some((index, raw));
+            }
+        }
+        let (idx, raw) = recovered.expect("chunk must recover using pre-META buffered symbols");
+        assert_eq!(idx, 0);
+        assert_eq!(raw, data);
+    }
+
+    #[test]
+    fn inline_fec_completes_micro_transfer_and_debounces_foreign_relock() {
+        use crate::id::KIND_FILE;
+        use crate::sender::{Af2Sender, SenderConfig};
+        let mut s1 = 0xDEAD_BEEFu32;
+        let payload: Vec<u8> = (0..12_000)
+            .map(|_| {
+                s1 ^= s1 << 13;
+                s1 ^= s1 >> 17;
+                s1 ^= s1 << 5;
+                (s1 >> 16) as u8
+            })
+            .collect();
+        let mut tx = Af2Sender::new(
+            vec![(KIND_FILE, "micro.bin".into(), payload.clone())],
+            SenderConfig {
+                symbol_size: 1440,
+                chunk_raw_size: 1 << 20,
+                redundancy_pct: 25,
+            },
+        )
+        .unwrap();
+        tx.enable_inline_fec();
+        assert!(tx.is_inline());
+
+        let mut s2 = 0x9E37_79B9u32;
+        let other: Vec<u8> = (0..8_000)
+            .map(|_| {
+                s2 ^= s2 << 13;
+                s2 ^= s2 >> 17;
+                s2 ^= s2 << 5;
+                (s2 >> 16) as u8
+            })
+            .collect();
+        let mut tx_b = Af2Sender::new(
+            vec![(KIND_FILE, "other.bin".into(), other.clone())],
+            SenderConfig {
+                symbol_size: 1440,
+                chunk_raw_size: 1 << 20,
+                redundancy_pct: 25,
+            },
+        )
+        .unwrap();
+        tx_b.enable_inline_fec();
+
+        let mut rx = Af2Receiver::new();
+        let mut got = None;
+        for i in 0..32 {
+            let f = tx.next_frame().unwrap();
+            assert_eq!(Af2Frame::from_bytes(&f).unwrap().frame_type, FrameType::InlineFec);
+            if i % 5 == 0 {
+                continue; // drop 20% of frames
+            }
+            if let IngestEvent::InlineComplete { index, raw, relocked } = rx.ingest(&f).unwrap() {
+                assert_eq!(index, 0);
+                assert!(!relocked);
+                got = Some(raw);
+                break;
+            }
+        }
+        assert_eq!(got.as_deref(), Some(payload.as_slice()));
+
+        // Foreign INLINE_FEC debounces 3 frames then relocks and completes.
+        let mut got_b = None;
+        for i in 0..32 {
+            let f = tx_b.next_frame().unwrap();
+            let ev = rx.ingest(&f).unwrap();
+            if i == 0 {
+                assert_eq!(ev, IngestEvent::RootMismatch { streak: 1 });
+            } else if i == 1 {
+                assert_eq!(ev, IngestEvent::RootMismatch { streak: 2 });
+            } else if let IngestEvent::InlineComplete { index, raw, relocked } = ev {
+                assert_eq!(index, 0);
+                assert!(relocked);
+                got_b = Some(raw);
+                break;
+            }
+        }
+        assert_eq!(got_b.as_deref(), Some(other.as_slice()));
+    }
+
+    #[test]
+    fn sweep_info_tlv_updates_telemetry_without_evicting_live_decoder() {
+        use crate::id::KIND_FILE;
+        use crate::sender::{Af2Sender, SenderConfig};
+        let mut seed = 0xCAFE_BABEu32;
+        let data: Vec<u8> = (0..(2 * (1 << 20) + 50_000))
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let mut tx = Af2Sender::new(
+            vec![(KIND_FILE, "multi.bin".into(), data)],
+            SenderConfig {
+                symbol_size: 1440,
+                chunk_raw_size: 1 << 20,
+                redundancy_pct: 5,
+            },
+        )
+        .unwrap();
+        let mut rx = Af2Receiver::new();
+        // Receive chunk 0 partially in Epoch 1, skip chunk 1 & 2, verify Epoch 2 META keeps chunk 0 symbols.
+        let mut seen_epoch2 = false;
+        let mut chunk0_sym_before_e2 = 0usize;
+        for _ in 0..8000 {
+            let f = tx.next_frame().unwrap();
+            let parsed = Af2Frame::from_bytes(&f).unwrap();
+            let cur = tx.current_chunk_index();
+            if tx.epoch() == 1 && cur == Some(0) && parsed.frame_type.is_symbol() && chunk0_sym_before_e2 > 20 {
+                continue; // leave chunk 0 incomplete in Epoch 1
+            }
+            if tx.epoch() == 2 {
+                seen_epoch2 = true;
+            }
+            let ev = rx.ingest(&f).unwrap();
+            if tx.epoch() == 1 && cur == Some(0) && matches!(ev, IngestEvent::SymbolAccepted) {
+                chunk0_sym_before_e2 += 1;
+            }
+            if seen_epoch2 && cur == Some(0) && rx.sender_epoch() == Some(2) {
+                assert_eq!(rx.observed_sender_chunk(), Some(0));
+                assert!(!rx.chunk_decoders.is_empty());
+                return;
+            }
+        }
+        panic!("did not observe Epoch 2 sweep info TLV");
     }
 
     #[test]
@@ -2318,7 +3733,7 @@ mod tests {
         let mut note = vec![b'x'; (chunk_raw_size - 1) as usize];
         note.extend_from_slice("é跨块边界 tail".as_bytes());
         note.extend_from_slice(b";");
-        note.extend(std::iter::repeat(b'n').take(100_000));
+        note.extend(std::iter::repeat_n(b'n', 100_000));
         let bin: Vec<u8> = (0..1_300_000u32).map(|i| (i % 251) as u8).collect();
 
         let items = vec![
@@ -2405,7 +3820,19 @@ mod tests {
         let bc = build_broadcast(&data, 1 << 20, 1024);
         let mut rx = Af2Receiver::new();
         assert_eq!(rx.ingest(&bc.root_frame).unwrap(), IngestEvent::RootLocked);
+        for frame in &bc.chunk_meta_frames {
+            assert!(matches!(
+                rx.ingest(frame).unwrap(),
+                IngestEvent::MetaBound { .. }
+            ));
+        }
         assert_eq!(rx.resume(&bc.root_frame, &[0]).unwrap(), 1);
+        assert_eq!(rx.chunk_decoders.len(), 1);
+        assert_eq!(rx.chunk_decoders[0].index, 1);
+        assert_eq!(
+            rx.ingest(&bc.chunk_symbol_frames[0]).unwrap(),
+            IngestEvent::Dropped
+        );
         // The merged bit is honored: chunk 0's META is a cheap duplicate.
         assert_eq!(
             rx.ingest(&bc.chunk_meta_frames[0]).unwrap(),

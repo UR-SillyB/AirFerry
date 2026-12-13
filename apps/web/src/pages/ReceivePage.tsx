@@ -38,11 +38,24 @@ import {
   recordCompletedTransfer,
 } from "@/storage/receiveHistory"
 import { HistoryModal } from "@/components/HistoryModal"
+import {
+  DiagnosticLog,
+  cameraUnavailableReason,
+  receiveHint,
+  type ReceiveStorageStats,
+  computeQrPoolSize,
+  describeCameraError,
+  formatStorageFatalMessage,
+  formatStorageQuotaHint,
+  isTerminalCameraError,
+} from "@/lib/receiver-diagnostics"
+import { DecodeDemand, IngestBacklog } from "@/lib/receive-pipeline"
+import { useScreenWakeLock } from "@/lib/use-screen-wake-lock"
 
 type Stage = "camera" | "scanning" | "recovering" | "done" | "error"
 
 /** Scan source chosen on the entry screen: camera or screen/tab capture. */
-type ScanSourceKind = "camera" | "display"
+type ScanSourceKind = "camera" | "display" | "video"
 
 /** Mirrors Android ScanActivity's UI state — the shared receiver UX. */
 interface ProgressInfo {
@@ -50,7 +63,9 @@ interface ProgressInfo {
   receivedSymbols: number
   totalSymbols: number
   decodedSymbols: number
+  usefulSymbols: number
   decodedBlocks: number
+  firstMissing: number
   totalBlocks: number
   decodedFraction: number
   metaConfirmed: boolean
@@ -73,6 +88,9 @@ interface ProgressInfo {
   compressedSizeKnown: boolean
   /** Derived status line (same semantics as Android). */
   statusText: string
+  hint?: string
+  storage?: ReceiveStorageStats
+  durable?: boolean
 }
 
 /** Sliding-window constants (match Android ScanActivity). */
@@ -94,15 +112,15 @@ const UI_COUNTER_INTERVAL_MS = 140
 const DECODE_MAX_WIDTH = 0 // 0 = never downscale; cap only if > 0
 
 /**
- * QR decode worker pool size. The single biggest latency in the web receiver is
- * the ZXing decode; a pool lets N frames be decoded in parallel across the
- * browser's cores (mirrors Android's native thread pool). Each worker owns its
- * own zxing WASM instance. Ingest stays serialized via the single receive worker.
- * 4 aligns with the 4-code sender mode (one worker per code/frame on a quad-core
- * phone). Going higher than the core count just adds WASM memory + scheduling
- * overhead, so 4 is a good default; bump it on 8-core devices if useful.
+ * QR decode worker pool size, adapted to the device's logical core count:
+ * `min(4, max(1, cores - 1))` — a 2-core device gets 1 slot (the old fixed 4
+ * wedged low-core hosts with WASM memory + scheduling overhead), and the
+ * pool caps at 4, aligning with the 4-code sender mode (one worker per
+ * code/frame). Ingest stays serialized via the single receive worker.
  */
-const QR_WORKER_POOL = 4
+const QR_WORKER_POOL = computeQrPoolSize(
+  typeof navigator !== "undefined" ? navigator.hardwareConcurrency : undefined
+)
 
 /** One rate sample: a wall-clock tick + symbol counts at that instant. */
 interface RateSample {
@@ -133,27 +151,59 @@ function formatDuration(ms: number): string {
 /**
  * Revoke a download URL late rather than on a 0ms timeout. Result Blobs can be
  * lazy references into the OPFS spill file; the browser streams them while the
- * download runs, and revoking on the next tick can abort that stream.
+ * download runs, and revoking on the next tick can abort that stream. 60 s
+ * covers slow multi-GiB downloads started from a lazily-backed Blob without
+ * pinning the URL (and its backing file) for the page's whole lifetime.
  */
 function revokeDownloadUrlLater(url: string): void {
-  setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  setTimeout(() => URL.revokeObjectURL(url), 600_000)
+}
+
+async function saveBlobToDisk(filename: string, blob: Blob): Promise<void> {
+  const safeName = sanitizeDownloadName(filename)
+  const w = window as unknown as {
+    showSaveFilePicker?: (opts: { suggestedName: string }) => Promise<{
+      createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void>; abort?: () => Promise<void> }>
+    }>
+  }
+  if (typeof w.showSaveFilePicker === "function") {
+    try {
+      const handle = await w.showSaveFilePicker({ suggestedName: safeName })
+      const writable = await handle.createWritable()
+      try {
+        await writable.write(blob)
+        await writable.close()
+        return
+      } catch (err) {
+        try { await writable.abort?.() } catch {}
+        throw err
+      }
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError") return
+      // Fall back to standard browser download if FS Access fails unexpectedly.
+    }
+  }
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = safeName
+  a.click()
+  // Firefox cancels the download if the URL is revoked synchronously.
+  revokeDownloadUrlLater(url)
 }
 
 /**
  * Extract a Y (luminance) plane from the live video for the fast backend.
  *
- * We draw to canvas and convert RGBA→Y explicitly. This guarantees a tightly
- * packed Y plane with rowStride == width, which is what `airferry_wasm_decode
- * _multi_y` expects. (`VideoFrame.copyTo(I420)` was tried first but its Y plane
- * is laid out with a coded-stride ≥ width and codedWidth ≥ displayWidth, so a
- * naive `subarray(0, w*h)` misaligns rows and the decoder reads garbage — that
- * is why it's NOT used here.)
+ * Canvas fallback when transferable YUV frames are unavailable. The
+ * resulting plane has exactly width bytes per row.
  */
 function extractYPlane(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
   w: number,
-  h: number
+  h: number,
+  reuse?: ArrayBuffer
 ): Uint8Array | null {
   try {
     const ctx = canvas.getContext("2d", { willReadFrequently: true })
@@ -161,7 +211,7 @@ function extractYPlane(
     ctx.drawImage(video, 0, 0, w, h)
     const img = ctx.getImageData(0, 0, w, h)
     const rgba = img.data
-    const y = new Uint8Array(w * h)
+    const y = reuse?.byteLength === w * h ? new Uint8Array(reuse) : new Uint8Array(w * h)
     for (let i = 0; i < w * h; i++) {
       const o = i * 4
       y[i] = (rgba[o] * 77 + rgba[o + 1] * 150 + rgba[o + 2] * 29 + 128) >> 8
@@ -179,7 +229,9 @@ function initialProgress(): ProgressInfo {
     receivedSymbols: 0,
     totalSymbols: 0,
     decodedSymbols: 0,
+    usefulSymbols: 0,
     decodedBlocks: 0,
+    firstMissing: -1,
     totalBlocks: 0,
     decodedFraction: 0,
     metaConfirmed: false,
@@ -197,16 +249,11 @@ function initialProgress(): ProgressInfo {
     fileSize: 0,
     compressedSize: 0,
     compressedSizeKnown: false,
-    statusText: "等待二维码…",
+    statusText: "等待传输码…",
   }
 }
 
-/**
- * Progress bar tracks *received (de-duplicated) symbols*, not decoded symbols —
- * RaptorQ decodes whole blocks at once, so a decoded-fraction bar sits flat and
- * then jumps. Fountain repair symbols can push receivedSymbols above total K,
- * so clamp to 100. Mirrors Android ScanActivity's pct derivation.
- */
+/** Count only recoverable work after ROOT lock. Reserve 100 for completion. */
 function computePct(
   complete: boolean,
   metaConfirmed: boolean,
@@ -216,7 +263,7 @@ function computePct(
   if (complete) return 100
   if (metaConfirmed || totalSymbols > 0) {
     if (totalSymbols > 0) {
-      const pct = Math.min(100, Math.max(0, Math.floor((receivedSymbols * 100) / totalSymbols)))
+      const pct = Math.min(99, Math.max(0, Math.floor((receivedSymbols * 100) / totalSymbols)))
       // Before meta is confirmed, total_symbols is only an estimate from the
       // frame header; don't over-promise early (cap at 15%, mirroring Android's
       // estimatedTotalSymbols logic).
@@ -238,11 +285,11 @@ function computeStatusText(
   legacyPeerFrames = 0
 ): string {
   if (complete) return "文件恢复完成"
-  if (legacyPeerFrames > 0)
+  if (!metaConfirmed && legacyPeerFrames > 0)
     return `检测到旧版 v1 协议二维码（已拒 ${legacyPeerFrames} 帧），请将发送端升级到 AF2 版本`
   if (!metaConfirmed && receivedSymbols > 0)
     return `正在同步… 已缓存 ${receivedSymbols} 符号 (~${pct}%)`
-  if (totalSymbols === 0) return "等待二维码…"
+  if (totalSymbols === 0) return "等待传输码…"
   if (receivedSymbols > 0 && decodedBlocks === 0)
     return `接收中… ${receivedSymbols}/${totalSymbols} 符号 (等待解码)`
   return `恢复中… ${pct}%`
@@ -255,10 +302,14 @@ interface ResultInfo {
 
 /** Progress fields shipped by receive.worker's status message. */
 interface ProgressSnapshot {
+  storage?: ReceiveStorageStats
+  durable?: boolean
   totalSymbols: number
   decodedSymbols: number
+  usefulSymbols: number
   receivedSymbols: number
   decodedBlocks: number
+  firstMissing: number
   totalBlocks: number
   decodedFraction: number
   metaConfirmed: boolean
@@ -274,10 +325,47 @@ interface ProgressSnapshot {
 }
 
 /**
+ * Single-file (standalone) build: under `file://` a worker cannot be loaded
+ * from a separate script file, so scripts/build-receiver-standalone.cjs
+ * inlines all three worker sources (with their WASM/glue constants already
+ * prepended) on `globalThis`. They start from Blob URLs as **module**
+ * workers — Chromium treats file:// as a secure context and allows module
+ * Blob workers there; the workers never fetch a sibling file.
+ */
+const standaloneGlobals = globalThis as {
+  __AIRFERRY_STANDALONE__?: boolean
+  __RECEIVE_WORKER_CODE__?: string
+  __QR_WORKER_CODE__?: string
+  __YPLANE_WORKER_CODE__?: string
+}
+
+// Created once per page: QR workers are replaced on a fatal error, and
+// re-creating a multi-MB Blob for every replacement is pointless.
+const standaloneWorkerUrls: Record<string, string> = {}
+
+function standaloneWorkerUrl(code: string, slot: string): string {
+  const cached = standaloneWorkerUrls[slot]
+  if (cached) return cached
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }))
+  standaloneWorkerUrls[slot] = url
+  return url
+}
+
+/**
  * Spawn the receive worker. Vite recognizes the `new URL("./...", import.meta.url)`
- * literal and emits the worker as a chunk.
+ * literal and emits the worker as a chunk. Standalone (file://) spawns classic
+ * Blob workers because Chrome 158+ rejects `{ type: "module" }` Blob workers
+ * under `file://`.
  */
 function createReceiveWorker(): Worker {
+  if (
+    standaloneGlobals.__AIRFERRY_STANDALONE__ &&
+    standaloneGlobals.__RECEIVE_WORKER_CODE__
+  ) {
+    return new Worker(
+      standaloneWorkerUrl(standaloneGlobals.__RECEIVE_WORKER_CODE__, "receive")
+    )
+  }
   return new Worker(new URL("../workers/receive.worker.ts", import.meta.url), {
     type: "module",
   })
@@ -285,7 +373,30 @@ function createReceiveWorker(): Worker {
 
 /** Spawn the QR decode worker. */
 function createQrWorker(): Worker {
+  if (
+    standaloneGlobals.__AIRFERRY_STANDALONE__ &&
+    standaloneGlobals.__QR_WORKER_CODE__
+  ) {
+    return new Worker(
+      standaloneWorkerUrl(standaloneGlobals.__QR_WORKER_CODE__, "qr")
+    )
+  }
   return new Worker(new URL("../workers/qr-decode.worker.ts", import.meta.url), {
+    type: "module",
+  })
+}
+
+/** Spawn the Y-plane extraction worker. */
+function createYPlaneWorker(): Worker {
+  if (
+    standaloneGlobals.__AIRFERRY_STANDALONE__ &&
+    standaloneGlobals.__YPLANE_WORKER_CODE__
+  ) {
+    return new Worker(
+      standaloneWorkerUrl(standaloneGlobals.__YPLANE_WORKER_CODE__, "yplane")
+    )
+  }
+  return new Worker(new URL("../workers/yplane.worker.ts", import.meta.url), {
     type: "module",
   })
 }
@@ -301,12 +412,25 @@ export function ReceivePage(): React.ReactElement {
   const [captureFps, setCaptureFps] = useState<number>(0)
   // Scan source selection on the entry screen. displaySupported is detected
   // once: mobile browsers have no getDisplayMedia, so the option hides there.
-  const [source, setSource] = useState<ScanSourceKind>("camera")
+  const unavailable = cameraUnavailableReason(window.isSecureContext,
+    typeof navigator.mediaDevices?.getUserMedia === "function")
+  const [source, setSource] = useState<ScanSourceKind>(unavailable ? "video" : "camera")
+  const videoFileInput = useRef<HTMLInputElement>(null)
+  const recordInput = useRef<HTMLInputElement>(null)
+  const localUrl = useRef("")
+  const [paused, setPaused] = useState(false)
+  const pausedRef = useRef(false)
+  const [videoRate, setVideoRate] = useState(1)
+  const [saving, setSaving] = useState(false)
   const [displaySupported] = useState<boolean>(() =>
     typeof navigator !== "undefined" &&
     !!navigator.mediaDevices &&
     typeof navigator.mediaDevices.getDisplayMedia === "function"
   )
+  // Keep the display awake while scanning/recovering (a screen that blanks
+  // mid-stream is lost work) and remind the user when the tab goes to the
+  // background, where browsers throttle the capture/decode pipeline.
+  const { pageHidden } = useScreenWakeLock((stage === "scanning" && !paused) || stage === "recovering")
 
   // In-flight transfer metadata tracking for history & resume
   const activeTransferIdRef = useRef<string>("")
@@ -318,8 +442,10 @@ export function ReceivePage(): React.ReactElement {
   // Sliding-window rate samples + transfer timer (mirror Android refs).
   const rateSamplesRef = useRef<RateSample[]>([])
   const transferStartMsRef = useRef<number>(0)
+  const scanStartMsRef = useRef<number>(0)
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   /** Guards 开始接收 while a source prompt / worker init is still in flight:
    * a second concurrent start terminates the first run's workers, whose
@@ -332,6 +458,9 @@ export function ReceivePage(): React.ReactElement {
   // QR decode worker pool (parallel frame decode). Each worker has a busy flag.
   const qrWorkersRef = useRef<Worker[]>([])
   const qrBusyRef = useRef<boolean[]>([])
+  /** True while the worker pool is live and past its init barrier. Cleared by
+   * every fresh initWorkers() attempt and by terminateWorkers(). */
+  const workersReadyRef = useRef<boolean>(false)
   const firstFrameLoggedRef = useRef<boolean>(false)
   // Capture fps sliding window (timestamps of recent captureLoop runs).
   const frameTimesRef = useRef<number[]>([])
@@ -348,7 +477,13 @@ export function ReceivePage(): React.ReactElement {
   // Credit-based backpressure between parallel QR decoders and the single
   // serialized receiver/OPFS worker. Fountain symbols may be dropped safely;
   // queued payload buffers must not grow without bound when storage is slow.
-  const recvInFlightRef = useRef<number>(0)
+  const [ingestBacklog] = useState(() => new IngestBacklog(256))
+  const decoderBuffers = useRef<(ArrayBuffer | undefined)[]>([])
+  // Shared QR tracking hints across all decode workers + union crop for yplane.
+  const sharedHintsRef = useRef<{ version: number; hints: number[] } | null>(null)
+  const workerHintVersionRef = useRef<number[]>([])
+  const yCropFrameSeqRef = useRef<number>(0)
+  const adjustPool = useRef<((now: number) => void) | null>(null)
   const stageRef = useRef<Stage>("camera")
   const assemblingRef = useRef<boolean>(false)
   // Last wall-clock time recordPartialTransfer ran (throttled to 1/s).
@@ -377,6 +512,19 @@ export function ReceivePage(): React.ReactElement {
    *  the set at the pool size; entries are ownership tokens — only the
    *  matching slot's reply (or the fatal-error handler) may remove one. */
   const yInFlightSlotsRef = useRef<Set<number>>(new Set())
+  // Chromium VideoFrame.copyTo fast-path health: a broken engine must not
+  // tax every frame — disable it after a short failure streak.
+  const fastYDisabledRef = useRef<boolean>(typeof VideoFrame === "undefined")
+  const fastYFailStreakRef = useRef<number>(0)
+  // 60 s assemble watchdog timer handle (cleared on result/error/reset).
+  const assembleWatchdogRef = useRef<number | null>(null)
+  // Diagnostic drawer: bounded ring buffer (200 events, local-only) mirrored
+  // into state for rendering.
+  const diagLogRef = useRef<DiagnosticLog>(new DiagnosticLog(200))
+  const [diagLogs, setDiagLogs] = useState<string[]>([])
+  const [diagOpen, setDiagOpen] = useState(false)
+  // Mount-time storage capability banner (no OPFS → 64 MiB memory ceiling).
+  const [storageWarning, setStorageWarning] = useState<string | null>(null)
 
   // keep stageRef in sync so the rAF loop can read the latest stage.
   useEffect(() => {
@@ -384,7 +532,7 @@ export function ReceivePage(): React.ReactElement {
   }, [stage])
 
   // Mirror the source choice for async callbacks (start button etc.).
-  const sourceRef = useRef<ScanSourceKind>("camera")
+  const sourceRef = useRef<ScanSourceKind>(source)
   useEffect(() => {
     sourceRef.current = source
   }, [source])
@@ -397,16 +545,71 @@ export function ReceivePage(): React.ReactElement {
     return () => clearInterval(id)
   }, [])
 
-  /** Dev-only console trace (kept for debugging; not rendered in the UI). */
+  // Mount-time storage capability check + best-effort persistent storage:
+  //  - navigator.storage.persist() keeps OPFS partials from being evicted
+  //    mid-transfer under storage pressure (best-effort; some policies deny);
+  //  - without OPFS (or outside a secure context) large receives can only
+  //    use the 64 MiB memory fallback — say so UP FRONT instead of failing
+  //    deep inside the receive loop with an opaque quota error.
+  useEffect(() => {
+    try {
+      const p = navigator.storage?.persist?.()
+      if (p && typeof p.catch === "function") p.catch(() => undefined)
+    } catch {
+      /* best-effort */
+    }
+    let cancelled = false
+    const secure = typeof window !== "undefined" ? window.isSecureContext : true
+    const warnNoOpfs = () => {
+      if (cancelled) return
+      const isFile = typeof location !== "undefined" && location.protocol === "file:"
+      setStorageWarning(
+        "此处无法使用 OPFS，只能在当前页面接收最多 64 MiB，关闭页面会丢失进度。" +
+          (isFile ? "大文件请在本机 localhost、HTTPS 或原生客户端接收。" : "大文件请通过本机 localhost 或 HTTPS 打开。")
+      )
+    }
+    const hasApi =
+      typeof navigator !== "undefined" &&
+      !!navigator.storage &&
+      typeof navigator.storage.getDirectory === "function"
+    if (!secure || !hasApi) {
+      warnNoOpfs()
+    } else {
+      navigator.storage
+        .getDirectory()
+        .catch(() => {
+          warnNoOpfs()
+        })
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  /** Console trace + bounded diagnostic ring buffer for the drawer. */
   const dbg = useCallback((msg: string) => {
     console.log(msg)
+    diagLogRef.current.push(msg)
+    setDiagLogs(diagLogRef.current.toArray())
+  }, [])
+
+  const clearAssembleWatchdog = useCallback(() => {
+    if (assembleWatchdogRef.current !== null) {
+      window.clearTimeout(assembleWatchdogRef.current)
+      assembleWatchdogRef.current = null
+    }
   }, [])
 
   /** Stop camera + workers + rAF. */
   const teardown = useCallback(() => {
     scanningActiveRef.current = false
-    recvInFlightRef.current = 0
+    ingestBacklog.reset()
+    decoderBuffers.current = []
     framePendingRef.current = false
+    if (assembleWatchdogRef.current !== null) {
+      window.clearTimeout(assembleWatchdogRef.current)
+      assembleWatchdogRef.current = null
+    }
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current)
       rafRef.current = null
@@ -423,19 +626,65 @@ export function ReceivePage(): React.ReactElement {
       for (const t of stream.getTracks()) t.stop()
       streamRef.current = null
     }
-    // Workers are terminated on full teardown / unmount; the pipeline restart
-    // path reuses them across sessions.
+    // Detach the stopped stream from the <video> element: retaining a dead
+    // MediaStream keeps a frozen last frame on screen and pins the ended
+    // track objects for the element's lifetime.
+    if (videoRef.current) {
+      const video = videoRef.current
+      video.pause()
+      video.srcObject = null
+      video.removeAttribute("src")
+      video.loop = false
+      video.onended = null
+      video.onerror = null
+      video.playbackRate = 1
+    }
+    if (localUrl.current) URL.revokeObjectURL(localUrl.current)
+    localUrl.current = ""
+    const ov = overlayCanvasRef.current
+    if (ov) {
+      const octx = ov.getContext("2d")
+      octx?.clearRect(0, 0, ov.width, ov.height)
+    }
+    pausedRef.current = false
+    setPaused(false)
+    setVideoRate(1)
+    // Workers are NOT terminated here: the reset() restart path reuses them
+    // across sessions. terminateWorkers() is the explicit kill-switch for
+    // the non-destructive retry and failed-start paths.
+  }, [])
+
+  /**
+   * Terminate every worker and clear the refs WITHOUT messaging the receive
+   * worker. Unlike reset() this never sends { type: "reset" }, so the worker
+   * never runs dropSession() and the OPFS `.partial` + `.ledger.jsonl`
+   * resume checkpoint stays completely intact: terminating recvWorkerRef
+   * releases its exclusive OPFS SyncAccessHandle, so the fresh worker spawned
+   * on the next start can tryResume() and re-open the saved checkpoint.
+   */
+  const terminateWorkers = useCallback(() => {
+    for (const w of qrWorkersRef.current) w?.terminate()
+    qrWorkersRef.current = []
+    adjustPool.current = null
+    qrBusyRef.current = []
+    recvWorkerRef.current?.terminate()
+    recvWorkerRef.current = null
+    yWorkerRef.current?.terminate()
+    yWorkerRef.current = null
+    yInFlightSlotsRef.current = new Set()
+    yFallbackRef.current = false
+    yFailStreakRef.current = 0
+    ingestBacklog.reset()
+    decoderBuffers.current = []
+    workersReadyRef.current = false
   }, [])
 
   useEffect(() => {
     return () => {
       teardown()
-      for (const w of qrWorkersRef.current) w.terminate()
-      recvWorkerRef.current?.terminate()
-      yWorkerRef.current?.terminate()
-      yWorkerRef.current = null
+      terminateWorkers()
     }
-  }, [teardown])
+  }, [teardown, terminateWorkers])
 
   /** Attach a stream to the shared video element. */
   const attachStream = useCallback((stream: MediaStream) => {
@@ -462,6 +711,22 @@ export function ReceivePage(): React.ReactElement {
     setError(null)
     for (const track of streamRef.current?.getTracks() ?? []) track.stop()
     streamRef.current = null
+    // Pre-flight: engines/platforms without getUserMedia (or with the API
+    // stripped by policy) must not "fail" with an opaque TypeError from
+    // deep inside the attempt loop.
+    if (
+      !window.isSecureContext ||
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== "function"
+    ) {
+      setError(
+        cameraUnavailableReason(window.isSecureContext, false)
+      )
+      stageRef.current = "error"
+      setStage("error")
+      return false
+    }
     try {
       const attempts: MediaStreamConstraints[] = [
         {
@@ -484,21 +749,43 @@ export function ReceivePage(): React.ReactElement {
           break
         } catch (e) {
           lastError = e
+          // Permission/device-class errors are TERMINAL: relaxing the
+          // constraints cannot fix them, and every further getUserMedia
+          // call re-triggers the permission prompt — the user would see the
+          // same request up to three times for one click. Only
+          // constraint-class errors (e.g. OverconstrainedError) justify the
+          // next attempt.
+          if (isTerminalCameraError(e)) break
         }
       }
       if (!stream) throw lastError ?? new Error("没有可用摄像头")
       attachStream(stream)
       await videoRef.current?.play()
+      // The camera track can end without throwing (unplugged device,
+      // another app seizing it, OS privacy switch) — mirror the screen
+      // capture's onended watch so a dead feed drops to an explicit error
+      // state instead of scanning frozen frames forever.
+      const track = stream.getVideoTracks()[0]
+      if (track) {
+        track.onended = () => {
+          if (stageRef.current === "scanning" || stageRef.current === "camera") {
+            teardown()
+            setError(
+              "摄像头连接已中断（设备被拔出或被其它程序抢占）。请重新连接摄像头后重试，或改用「屏幕捕获」。"
+            )
+            stageRef.current = "error"
+            setStage("error")
+          }
+        }
+      }
       return true
     } catch (e) {
-      setError(
-        `无法访问摄像头：${e instanceof Error ? e.message : String(e)}。请确认已授予摄像头权限，并使用 HTTPS 或 localhost。`
-      )
+      setError(describeCameraError(e, typeof window !== "undefined" ? window.isSecureContext : undefined))
       stageRef.current = "error"
       setStage("error")
       return false
     }
-  }, [attachStream])
+  }, [attachStream, teardown])
 
   /**
    * Start screen/tab/window capture (desktop browsers). The browser picker
@@ -540,7 +827,7 @@ export function ReceivePage(): React.ReactElement {
         return false
       }
       setError(
-        `无法开始屏幕捕获：${e instanceof Error ? e.message : String(e)}。请使用支持屏幕共享的桌面浏览器（HTTPS 或 localhost）。`
+        `无法开始屏幕捕获：${e instanceof Error ? e.message : String(e)}。请使用支持屏幕共享的桌面浏览器（Chrome / Edge / Firefox）。`
       )
       stageRef.current = "error"
       setStage("error")
@@ -576,10 +863,14 @@ export function ReceivePage(): React.ReactElement {
       p.framesDropped = framesDroppedRef.current
       p.framesSeen = framesDecodedRef.current
       if (snap) {
+        p.storage = snap.storage
+        p.durable = snap.durable
         p.receivedSymbols = snap.receivedSymbols
         p.totalSymbols = snap.totalSymbols
         p.decodedSymbols = snap.decodedSymbols
+        p.usefulSymbols = snap.usefulSymbols
         p.decodedBlocks = snap.decodedBlocks
+        p.firstMissing = snap.firstMissing
         p.totalBlocks = snap.totalBlocks
         p.decodedFraction = snap.decodedFraction
         p.metaConfirmed = snap.metaConfirmed
@@ -662,17 +953,27 @@ export function ReceivePage(): React.ReactElement {
         p.complete,
         p.metaConfirmed,
         p.totalSymbols,
-        p.receivedSymbols
+        p.metaConfirmed ? p.usefulSymbols : p.receivedSymbols
       )
       p.statusText = computeStatusText(
         p.complete,
         p.metaConfirmed,
         p.totalSymbols,
-        p.receivedSymbols,
+        p.metaConfirmed ? Math.min(p.usefulSymbols, p.totalSymbols) : p.receivedSymbols,
         p.decodedBlocks,
         p.progressPct,
         p.legacyPeerFrames
       )
+      const elapsedForHint = p.transferElapsedMs > 0
+        ? p.transferElapsedMs
+        : scanStartMsRef.current > 0
+          ? Math.max(0, Date.now() - scanStartMsRef.current)
+          : 0
+      p.hint = !p.complete ? receiveHint(
+        p.storage, p.totalBlocks, elapsedForHint, p.decodePerSec,
+        p.recentWireBps / symbolSize, p.framesDropped / Math.max(1, p.framesSeen + p.framesDropped),
+        sourceRef.current === "video" ? 0 : captureFpsRef.current
+      ) : ""
       return p
     })
   }, [])
@@ -681,8 +982,10 @@ export function ReceivePage(): React.ReactElement {
   const initWorkers = useCallback(async (): Promise<boolean> => {
     // Re-init (e.g. "再接收一次") must terminate the previous pool + receive
     // worker, or every retry leaks N qr workers (zxing WASM) + a receive worker.
-    for (const w of qrWorkersRef.current) w.terminate()
+    workersReadyRef.current = false
+    for (const w of qrWorkersRef.current) w?.terminate()
     qrWorkersRef.current = []
+    adjustPool.current = null
     qrBusyRef.current = []
     recvWorkerRef.current?.terminate()
     yWorkerRef.current?.terminate()
@@ -690,7 +993,27 @@ export function ReceivePage(): React.ReactElement {
     yInFlightSlotsRef.current = new Set()
     yFallbackRef.current = false
     yFailStreakRef.current = 0
-    recvInFlightRef.current = 0
+    ingestBacklog.reset()
+    decoderBuffers.current = []
+    fastYDisabledRef.current = typeof VideoFrame === "undefined"
+    fastYFailStreakRef.current = 0
+
+    // Init-phase fail-fast: a worker SCRIPT load failure (404 / CSP / parse
+    // error / WASM eval refusal) fires the Worker "error" EVENT, not a
+    // message. Waiting for the cold-start timeout to surface a bare
+    // "超时" line hides the real reason (issue #15); reject the barrier the
+    // moment any of the three worker kinds reports one. The no-op catch
+    // marks the promise handled so an error arriving AFTER init settled can
+    // never become an unhandled rejection.
+    let initSettled = false
+    let reportInitFail: ((message: string) => void) | null = null
+    const initFail = new Promise<never>((_, reject) => {
+      reportInitFail = (message: string) => reject(new Error(message))
+    })
+    initFail.catch(() => {})
+    const failInit = (message: string): void => {
+      if (!initSettled) reportInitFail?.(message)
+    }
 
     // Y-plane extraction worker (OffscreenCanvas): keeps the ~8 MB readback +
     // 2M-pixel RGBA→Y loop off the main thread. Replies are forwarded straight
@@ -700,10 +1023,7 @@ export function ReceivePage(): React.ReactElement {
       typeof createImageBitmap === "function" &&
       typeof OffscreenCanvas !== "undefined"
     if (ySupported) {
-      const yworker = new Worker(
-        new URL("../workers/yplane.worker.ts", import.meta.url),
-        { type: "module" }
-      )
+      const yworker = createYPlaneWorker()
       yWorkerRef.current = yworker
       yworker.addEventListener("message", (e: MessageEvent) => {
         const d = e.data
@@ -738,6 +1058,9 @@ export function ReceivePage(): React.ReactElement {
           return
         }
         yFailStreakRef.current = 0
+        const shared = sharedHintsRef.current
+        const needsHints = shared && (workerHintVersionRef.current[d.qrSlot] ?? 0) !== shared.version
+        if (needsHints) workerHintVersionRef.current[d.qrSlot] = shared.version
         qr.postMessage(
           {
             type: "decode",
@@ -746,6 +1069,8 @@ export function ReceivePage(): React.ReactElement {
             format: "Y",
             yPlane: d.yPlane,
             jobId: jobIdRef.current,
+            isCropped: d.isCropped === true,
+            sharedHints: needsHints ? shared.hints : undefined,
           },
           [d.yPlane.buffer]
         )
@@ -758,6 +1083,12 @@ export function ReceivePage(): React.ReactElement {
         // An old worker can still have an error event queued after terminate;
         // never let it switch a newly-created session into fallback mode.
         if (yWorkerRef.current !== yworker) return
+        if (!initSettled) {
+          // Load failure during init: surface the real reason immediately
+          // instead of silently degrading every later session.
+          failInit(`Y 平面提取 worker 加载失败：${ev.message || "未知错误"}`)
+          return
+        }
         dbg(`[yplane] WORKER ERROR: ${ev.message || ""} — falling back to main-thread extraction`)
         yFallbackRef.current = true
         for (const slot of yInFlightSlotsRef.current) {
@@ -794,6 +1125,7 @@ export function ReceivePage(): React.ReactElement {
       stageRef.current = "error"
       setStage("error")
       teardown()
+      terminateWorkers()
     }
 
     const recvReady = new Promise<void>((resolve, reject) => {
@@ -826,36 +1158,27 @@ export function ReceivePage(): React.ReactElement {
     // permanently wedging that slot; repeated crashes would then shrink the
     // effective pool to 0 and capture stalls. Replacing keeps the pool at full
     // size and degrades only the few frames lost around each crash.
-    const qrWorkers: Worker[] = new Array(QR_WORKER_POOL)
-    const qrReadyAll: Promise<void>[] = []
-    const readyResolvers: (() => void)[] = new Array(QR_WORKER_POOL)
-    const readyRejecters: ((reason: Error) => void)[] = new Array(QR_WORKER_POOL)
-    const qrAbandoned: boolean[] = new Array(QR_WORKER_POOL).fill(false)
+    const qrWorkers = qrWorkersRef.current
+    const qrAbandoned: boolean[] = []
+    const demand = new DecodeDemand()
+    const sendBatch = (frames: Uint8Array[]) => {
+      recv.postMessage(
+        { type: "ingest", frames, jobId: jobIdRef.current },
+        frames.map(p => p.buffer as ArrayBuffer)
+      )
+    }
+    let resolveFirstQrReady: () => void = () => undefined
+    const firstQrReady = new Promise<void>((resolve) => {
+      resolveFirstQrReady = resolve
+    })
     // Consecutive fatal failures per slot without an intervening "ready".
     // If the worker script/wasm can't load at all, every replacement dies
     // instantly — without a cap that becomes an infinite respawn loop.
     const qrSpawnFails: number[] = new Array(QR_WORKER_POOL).fill(0)
-    for (let i = 0; i < QR_WORKER_POOL; i++) {
-      qrReadyAll.push(
-        new Promise<void>((resolve, reject) => {
-          readyResolvers[i] = resolve
-          readyRejecters[i] = reject
-        })
-      )
-    }
-
-    /**
-     * Create (or replace) the qr worker at slot `i`, wire ALL of its handlers,
-     * and send it `init`. Returns the new worker. `qrWorkersRef.current[i]` is
-     * updated so captureLoop dispatches to the live worker. When `trackReady`
-     * is set, this worker's "ready" resolves the init barrier (used only for
-     * the initial pool); replacement workers restore themselves asynchronously
-     * without blocking capture.
-     */
-    const spawnQrWorker = (i: number, trackReady: boolean): Worker => {
+    const spawnQrWorker = (i: number): void => {
       const qr = createQrWorker()
       qrWorkers[i] = qr
-      qrWorkersRef.current[i] = qr
+      qrAbandoned[i] = false
       // Held busy until this worker reports ready, so captureLoop never
       // dispatches a frame to a not-yet-initialized (replacement) worker.
       qrBusyRef.current[i] = true
@@ -871,12 +1194,69 @@ export function ReceivePage(): React.ReactElement {
           qrBusyRef.current[i] = false
           qrSpawnFails[i] = 0
           qrAbandoned[i] = false
-          if (trackReady) readyResolvers[i]()
+          resolveFirstQrReady()
           dbg(`[qr#${i}] READY ✓`)
           return
         }
         if (d.type === "decoded") {
           qrBusyRef.current[i] = false
+          if (!scanningActiveRef.current || stageRef.current !== "scanning") return
+          if (d.copyFailed) {
+            // The browser may expose VideoFrame yet reject a WASM destination.
+            fastYDisabledRef.current = true
+            framesDroppedRef.current++
+          } else if (d.direct) {
+            fastYFailStreakRef.current = 0
+          }
+          if (d.recycled instanceof ArrayBuffer) decoderBuffers.current[i] = d.recycled
+          if (d.needFullFrame) {
+            // Force the very next capture tick to read back an uncropped full frame.
+            yCropFrameSeqRef.current = 19
+          }
+          if (!d.isCropped && Array.isArray(d.tracked)) {
+            if (d.tracked.length >= 4 && d.tracked.length % 4 === 0) {
+              const cur = sharedHintsRef.current
+              if (!cur || d.tracked.length >= cur.hints.length || d.fullScan === true) {
+                const nextVer = (cur?.version ?? 0) + 1
+                sharedHintsRef.current = { version: nextVer, hints: d.tracked as number[] }
+                workerHintVersionRef.current[i] = nextVer
+              }
+            }
+            const ov = overlayCanvasRef.current
+            const vid = videoRef.current
+            if (ov && vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
+              const cw = ov.clientWidth
+              const ch = ov.clientHeight
+              if (cw > 0 && ch > 0) {
+                if (ov.width !== cw || ov.height !== ch) {
+                  ov.width = cw
+                  ov.height = ch
+                }
+                const octx = ov.getContext("2d")
+                if (octx) {
+                  octx.clearRect(0, 0, cw, ch)
+                  const boxes = d.tracked as number[]
+                  if (boxes.length >= 4) {
+                    const isContain = sourceRef.current !== "camera"
+                    const scale = isContain
+                      ? Math.min(cw / vid.videoWidth, ch / vid.videoHeight)
+                      : Math.max(cw / vid.videoWidth, ch / vid.videoHeight)
+                    const ox = (cw - vid.videoWidth * scale) / 2
+                    const oy = (ch - vid.videoHeight * scale) / 2
+                    octx.strokeStyle = "#22c55e"
+                    octx.lineWidth = 2
+                    for (let k = 0; k + 3 < boxes.length; k += 4) {
+                      const x = ox + boxes[k] * scale
+                      const y = oy + boxes[k + 1] * scale
+                      const bw = (boxes[k + 2] - boxes[k]) * scale
+                      const bh = (boxes[k + 3] - boxes[k + 1]) * scale
+                      octx.strokeRect(x, y, bw, bh)
+                    }
+                  }
+                }
+              }
+            }
+          }
           const n = Array.isArray(d.payloads) ? d.payloads.length : 0
           if (n > 0) {
             framesDecodedRef.current += 1
@@ -885,37 +1265,28 @@ export function ReceivePage(): React.ReactElement {
             if (framesDecodedRef.current % 10 === 1) {
               dbg(`[qr#${i}] decoded #${framesDecodedRef.current}: ${n} payload(s)`)
             }
-            if (recvInFlightRef.current >= 2) {
-              framesDroppedRef.current += 1
-              return
-            }
-            recvInFlightRef.current += 1
-            recv.postMessage(
-              {
-                type: "ingest",
-                frames: d.payloads,
-                jobId: jobIdRef.current,
-              },
-              // Payload buffers are fresh slices owned by the qr worker's
-              // reply — transfer them instead of structured-cloning every
-              // symbol batch.
-              (d.payloads as Uint8Array[]).map((p) => p.buffer as ArrayBuffer)
-            )
+            if (!ingestBacklog.offer(d.payloads, sendBatch)) framesDroppedRef.current++
           }
         } else if (d.type === "error") {
           qrBusyRef.current[i] = false
           dbg(`[qr#${i}] decode error: ${d.message}`)
-          // Init failures carry no job id. Replace the unusable worker now;
-          // merely freeing its slot would dispatch decode jobs to a worker
-          // whose WASM backend never loaded, producing empty results forever.
-          if (d.jobId === undefined) onSlotDeath(d.message || "decoder init failed")
+          // Init failures carry no job id. During startup fail fast with the real
+          // reason (#15) instead of burning 4 respawns + a 30s timeout; at runtime
+          // replace the unusable worker slot cleanly.
+          if (d.jobId === undefined) {
+            if (!initSettled) {
+              failInit(d.message || "解码器初始化失败")
+              return
+            }
+            onSlotDeath(d.message || "decoder init failed")
+          }
         }
       })
 
       // Per-worker fatal error: replace the dead worker so the slot keeps
       // working. Guard against double-replacement (the same worker firing
       // "error" more than once) by checking it is still the live one.
-      // `trackReady` stays true: if the crash happens before the initial init
+      // If the crash happens before the initial init
       // barrier completes, the replacement's "ready" must still resolve the
       // barrier; if it happens at runtime, the resolver is already resolved and
       // re-resolving is a harmless no-op. More than 3 consecutive deaths
@@ -928,19 +1299,23 @@ export function ReceivePage(): React.ReactElement {
         if (qrSpawnFails[i] > 3) {
           qrAbandoned[i] = true
           dbg(`[qr#${i}] giving up after ${qrSpawnFails[i]} consecutive failures (${reason})`)
-          readyRejecters[i]?.(
-            new Error(`二维码解码 worker 连续失败（${reason}），请刷新页面重试`)
-          )
+          qrBusyRef.current[i] = true
           if (qrAbandoned.every(Boolean)) {
             failReceivePipeline("所有二维码解码 worker 均已停止，请刷新页面重试")
           }
           return
         }
         dbg(`[qr#${i}] replacing dead worker (${reason})...`)
-        spawnQrWorker(i, trackReady)
+        spawnQrWorker(i)
       }
       qr.addEventListener("error", (ev) => {
         dbg(`[qr#${i}] WORKER ERROR: ${ev.message || ""} @${ev.filename}:${ev.lineno}`)
+        if (!initSettled) {
+          // Load failure during init: fail fast with the real reason instead
+          // of respawning into the same broken asset or burning the timer.
+          failInit(`二维码解码 worker 加载失败：${ev.message || "未知错误"}`)
+          return
+        }
         onSlotDeath(ev.message || "worker error")
       })
       // A reply whose structured-clone deserialization failed never arrives:
@@ -958,11 +1333,31 @@ export function ReceivePage(): React.ReactElement {
       // always get their init — forgetting it leaves the slot busy forever and
       // the init barrier times out.
       qr.postMessage({ type: "init" })
-      return qr
     }
 
-    for (let i = 0; i < QR_WORKER_POOL; i++) spawnQrWorker(i, true)
-    const qrReady = Promise.all(qrReadyAll)
+    for (let k = 0; k < Math.min(2, QR_WORKER_POOL); k++) {
+      spawnQrWorker(k)
+    }
+    adjustPool.current = (now) => {
+      const busy = qrBusyRef.current
+      const resize = demand.resize(now, busy, QR_WORKER_POOL)
+      if (resize === 1) {
+        const index = busy.length
+        try {
+          spawnQrWorker(index)
+        } catch (error) {
+          qrWorkers[index]?.terminate()
+          qrWorkers.length = busy.length = qrAbandoned.length = index
+          // Extra capacity is optional. The original lock remains usable.
+          dbg(`[qr] could not add a decode slot: ${String(error)}`)
+        }
+      } else if (resize === -1) {
+        qrWorkers.pop()?.terminate()
+        busy.pop()
+        qrAbandoned.pop()
+        decoderBuffers.current.length = busy.length
+      }
+    }
 
     // 捕获 worker 级错误（脚本解析失败 / 未捕获异常 / message 反序列化失败）
     recv.addEventListener("error", (ev) => {
@@ -980,24 +1375,48 @@ export function ReceivePage(): React.ReactElement {
     recv.postMessage({ type: "init", jobId: jobIdRef.current })
     // (Each qr worker's `init` was already sent by `spawnQrWorker`.)
     dbg(`[init] init sent to receive worker + ${qrWorkers.length} qr workers; waiting for ready...`)
-
     try {
       // A worker that never reports (hangs during wasm init) must not wedge
-      // the stage at "scanning" with no capture loop and no error.
-      const timeout = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("worker 初始化超时（15 秒）")), 15_000)
+      // the stage at "scanning" with no capture loop and no error. 30 s
+      // covers slow wasm/OPFS cold starts on low-end devices; the barrier
+      // needs only the receive worker + the FIRST qr slot — the rest of the
+      // pool completes in the background. Worker-level error events reject
+      // via initFail long before this timer fires.
+      let initTimerId: ReturnType<typeof setTimeout> | null = null
+      const timeout = new Promise<never>((_, reject) => {
+        initTimerId = setTimeout(
+          () =>
+            reject(
+              new Error(
+                "worker 初始化超时（30 秒）。排查建议：关闭 Edge「设置 → 隐私 → 增强安全性模式」；" +
+                  "检查企业策略/安全软件是否禁用了 WASM 或 Blob Worker；改用最新版 Chrome / Edge；" +
+                  "按 F12 打开控制台查看具体错误。"
+              )
+            ),
+          30_000
+        )
+      })
+      const recvLogged = recvReady.then(() => dbg("[init] receive worker READY ✓"))
+      recvLogged.catch(() => {})
+      const firstQrLogged = firstQrReady.then(() =>
+        dbg("[init] first qr worker READY ✓ — 开始取帧，按需增加解码线程")
       )
-      await Promise.race([
-        Promise.all([
-          recvReady.then(() => dbg("[init] receive worker READY ✓")),
-          qrReady.then(() => dbg("[init] qr worker pool READY ✓")),
-        ]),
-        timeout,
-      ])
+      firstQrLogged.catch(() => {})
+      try {
+        await Promise.race([
+          Promise.all([recvLogged, firstQrLogged]),
+          initFail,
+          timeout,
+        ])
+      } finally {
+        if (initTimerId !== null) clearTimeout(initTimerId)
+      }
+      initSettled = true
     } catch (e) {
+      initSettled = true
       dbg(`[init] FAILED: ${e instanceof Error ? e.message : String(e)}`)
       setError(
-        `Worker 初始化失败：${e instanceof Error ? e.message : String(e)}。刷新重试。`
+        `Worker 初始化失败：${e instanceof Error ? e.message : String(e)}。刷新重试；若反复出现请按 F12 查看控制台错误。`
       )
       setStage("error")
       stageRef.current = "error"
@@ -1009,22 +1428,38 @@ export function ReceivePage(): React.ReactElement {
 
     // Wire receive worker → UI (status / meta / result / error).
     recv.addEventListener("message", (e: MessageEvent) => {
+      if (recvWorkerRef.current !== recv || receiveWorkerFailed) return
       const d = e.data
       if (!d) return
       if (d.jobId !== undefined && d.jobId !== jobIdRef.current) return // stale
       if (d.type === "ingest_ack") {
-        recvInFlightRef.current = Math.max(0, recvInFlightRef.current - 1)
+        ingestBacklog.acknowledge(sendBatch)
         return
       }
       if (d.type === "status") {
         if (d.complete && !assemblingRef.current) {
           assemblingRef.current = true
+          ingestBacklog.reset()
           dbg("[recv] COMPLETE → assemble")
           stageRef.current = "recovering"
           setStage((s) => (s === "scanning" ? "recovering" : s))
           recv.postMessage({ type: "assemble", jobId: jobIdRef.current })
+          // Watchdog: multi-GiB assemblies legitimately take a while (hash +
+          // decompress + materialize), but past ~60 s the user deserves to
+          // know it is still working instead of staring at a frozen bar.
+          clearAssembleWatchdog()
+          assembleWatchdogRef.current = window.setTimeout(() => {
+            assembleWatchdogRef.current = null
+            if (!assemblingRef.current || stageRef.current !== "recovering") return
+            dbg("[assemble] watchdog: still assembling after 60s")
+            setProgress((p) => ({
+              ...p,
+              statusText: "仍在校验/组装数据（大文件可能需要数分钟），请勿关闭页面…",
+            }))
+          }, 60_000)
         }
-        if (activeTransferIdRef.current) {
+        if (activeTransferIdRef.current && d.snapshot?.durable &&
+          (d.snapshot?.storage?.checkpoint_bytes || d.snapshot?.decodedBlocks)) {
           // Throttle: status arrives per ingest batch (tens per second) and
           // recordPartialTransfer does a full localStorage parse+stringify of
           // the whole history array each call — at batch rate that stalls the
@@ -1064,18 +1499,7 @@ export function ReceivePage(): React.ReactElement {
         if (sz) activeTotalSizeRef.current = sz
         if (m?.entryCount) activeEntryCountRef.current = m.entryCount
         if (m?.chunkCount) activeChunkCountRef.current = m.chunkCount
-        if (tid) {
-          activeTransferIdRef.current = tid
-          recordPartialTransfer(
-            tid,
-            activeNameRef.current,
-            activeTotalSizeRef.current,
-            activeEntryCountRef.current,
-            0,
-            m?.chunkCount || 1,
-            (m?.entryCount || 1) > 1 ? "bundle" : "file"
-          )
-        }
+        if (tid) activeTransferIdRef.current = tid
         setProgress((p) => ({
           ...p,
           fileName: fn ?? p.fileName,
@@ -1091,6 +1515,7 @@ export function ReceivePage(): React.ReactElement {
         // indices, so resume scanning instead of entering the fatal error path
         // (whose Reset button intentionally destroys resume state).
         dbg(`[recv] resupply: ${d.message}`)
+        clearAssembleWatchdog()
         assemblingRef.current = false
         stageRef.current = "scanning"
         setStage("scanning")
@@ -1108,6 +1533,8 @@ export function ReceivePage(): React.ReactElement {
         activeNameRef.current = ""
         activeTotalSizeRef.current = 0
         activeEntryCountRef.current = 1
+        sharedHintsRef.current = null
+        workerHintVersionRef.current = []
         setProgress((p) => ({
           ...initialProgress(),
           statusText: "检测到新传输，已切换…",
@@ -1142,24 +1569,42 @@ export function ReceivePage(): React.ReactElement {
         )
         assemblingRef.current = false
         stageRef.current = "done"
+        clearAssembleWatchdog()
         setStage("done")
         teardown()
       } else if (d.type === "error") {
-        dbg(`[recv] error: ${d.message}`)
-        setError(d.message)
+        const message = typeof d.message === "string" ? d.message : "接收失败"
+        dbg(`[recv] error: ${message}`)
+        clearAssembleWatchdog()
         assemblingRef.current = false
         stageRef.current = "error"
         setStage("error")
         teardown()
+        if (message.includes("AF2_STORAGE_FATAL")) {
+          // Storage fatalities are opaque without the origin's quota state —
+          // append the live storage.estimate() when the engine exposes it.
+          void (async () => {
+            let hint = formatStorageFatalMessage(message)
+            try {
+              hint += formatStorageQuotaHint(await navigator.storage?.estimate?.())
+            } catch {
+              /* estimate is best-effort */
+            }
+            setError(hint)
+          })()
+        } else {
+          setError(message)
+        }
       }
     })
+    workersReadyRef.current = true
     return true
-  }, [teardown, dbg, applyStatus])
+  }, [teardown, terminateWorkers, dbg, applyStatus, clearAssembleWatchdog])
 
   /** The per-frame capture + decode loop (driven by requestVideoFrameCallback). */
   const captureLoop = useCallback(() => {
     framePendingRef.current = false
-    if (!scanningActiveRef.current) return // a previous session's loop must die
+    if (!scanningActiveRef.current || pausedRef.current) return // a previous session's loop must die
     // Capture fps: count captureLoop runs in a 1s sliding window.
     const fpsNow = performance.now()
     const ft = frameTimesRef.current
@@ -1182,7 +1627,13 @@ export function ReceivePage(): React.ReactElement {
     // (decoding previous frames), drop this frame (back-pressure) — the pool
     // keeps N frames in flight across cores, so this is far less lossy than a
     // single worker.
-    const freeIdx = qrBusyRef.current.findIndex((b) => !b)
+    if (ingestBacklog.full) {
+      framesDroppedRef.current++
+      scheduleNextFrame()
+      return
+    }
+    adjustPool.current?.(fpsNow)
+    const freeIdx = qrBusyRef.current.indexOf(false)
     if (freeIdx === -1) {
       framesDroppedRef.current += 1
       scheduleNextFrame()
@@ -1205,6 +1656,8 @@ export function ReceivePage(): React.ReactElement {
       )
     }
     qrBusyRef.current[freeIdx] = true
+    const reuse = decoderBuffers.current[freeIdx]
+    decoderBuffers.current[freeIdx] = undefined
     const jobId = jobIdRef.current
     // The busy array this slot belongs to — a mid-flight reset swaps
     // qrBusyRef to a fresh array; releasing via the captured reference can
@@ -1216,11 +1669,56 @@ export function ReceivePage(): React.ReactElement {
     const now = performance.now()
     if (now - lastFrameCountersTsRef.current >= UI_COUNTER_INTERVAL_MS) {
       lastFrameCountersTsRef.current = now
-      setProgress((p) => ({
-        ...p,
-        framesSeen: framesDecodedRef.current,
-        framesDropped: framesDroppedRef.current,
-      }))
+      const scanElapsed = scanStartMsRef.current > 0 ? Math.max(0, Date.now() - scanStartMsRef.current) : 0
+      setProgress((p) => {
+        const next: ProgressInfo = {
+          ...p,
+          framesSeen: framesDecodedRef.current,
+          framesDropped: framesDroppedRef.current,
+        }
+        if (!p.complete && !p.totalSymbols && scanElapsed >= 3500) {
+          next.hint = receiveHint(
+            p.storage, p.totalBlocks, scanElapsed, p.decodePerSec,
+            0, p.framesDropped / Math.max(1, next.framesSeen + next.framesDropped),
+            sourceRef.current === "video" ? 0 : captureFpsRef.current
+          )
+        }
+        return next
+      })
+    }
+
+    // Transfer ownership to the idle worker. Its copyTo target is the FAST
+    // input allocation itself. Never read pixels outside the visible image.
+    if (!fastYDisabledRef.current && w === srcW && h === srcH) {
+      let frame: VideoFrame | undefined
+      try {
+        frame = new VideoFrame(video)
+        const visible = frame.visibleRect
+        if (visible?.width === w && visible.height === h &&
+            (frame.format === "I420" || frame.format === "NV12" || frame.format === "I420A")) {
+          const shared = sharedHintsRef.current
+          const needsHints = shared && (workerHintVersionRef.current[freeIdx] ?? 0) !== shared.version
+          if (needsHints) workerHintVersionRef.current[freeIdx] = shared.version
+          qrWorkers[freeIdx].postMessage(
+            {
+              type: "decode",
+              frame,
+              width: w,
+              height: h,
+              jobId,
+              sharedHints: needsHints ? shared.hints : undefined,
+            },
+            [frame]
+          )
+          scheduleNextFrame()
+          return
+        }
+      } catch {
+        // Unsupported VideoFrame transfer. Decode this same frame below.
+      } finally {
+        frame?.close()
+      }
+      if (++fastYFailStreakRef.current >= 3) fastYDisabledRef.current = true
     }
 
     // FAST-only Y plane. Preferred path: snapshot the frame as an ImageBitmap
@@ -1251,9 +1749,39 @@ export function ReceivePage(): React.ReactElement {
             busyArr[freeIdx] = false
             return
           }
+          const buffer = reuse?.byteLength === bitmap.width * bitmap.height ? reuse : undefined
+          let crop: { x: number; y: number; w: number; h: number } | undefined
+          const shared = sharedHintsRef.current
+          const cropSeq = ++yCropFrameSeqRef.current
+          // Periodically send an uncropped full frame so full-frame re-locks
+          // always see the entire screen; otherwise crop RGBA readback to the
+          // locked union bbox + 45% margin.
+          if (shared && shared.hints.length >= 4 && cropSeq % 20 !== 0) {
+            const hArr = shared.hints
+            let minX = bitmap.width
+            let minY = bitmap.height
+            let maxX = 0
+            let maxY = 0
+            let maxSide = 0
+            for (let k = 0; k < hArr.length; k += 4) {
+              minX = Math.min(minX, hArr[k])
+              minY = Math.min(minY, hArr[k + 1])
+              maxX = Math.max(maxX, hArr[k + 2])
+              maxY = Math.max(maxY, hArr[k + 3])
+              maxSide = Math.max(maxSide, hArr[k + 2] - hArr[k], hArr[k + 3] - hArr[k + 1])
+            }
+            const pad = Math.ceil(maxSide * 0.45)
+            const cx0 = Math.max(0, minX - pad)
+            const cy0 = Math.max(0, minY - pad)
+            const cx1 = Math.min(bitmap.width, maxX + pad)
+            const cy1 = Math.min(bitmap.height, maxY + pad)
+            if (cx1 > cx0 && cy1 > cy0) {
+              crop = { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 }
+            }
+          }
           yWorker.postMessage(
-            { type: "convert", bitmap, jobId, qrSlot: freeIdx },
-            [bitmap]
+            { type: "convert", bitmap, jobId, qrSlot: freeIdx, buffer, crop },
+            buffer ? [bitmap, buffer] : [bitmap]
           )
         })
         .catch(() => {
@@ -1274,7 +1802,7 @@ export function ReceivePage(): React.ReactElement {
 
     // Legacy synchronous main-thread extraction (unsupported engines or
     // worker failure fallback).
-    const yPlane = extractYPlane(video, canvas, w, h)
+    const yPlane = extractYPlane(video, canvas, w, h, reuse)
     if (!yPlane) {
       // Extraction failed — drop this frame rather than misroute a decode.
       qrBusyRef.current[freeIdx] = false
@@ -1327,34 +1855,90 @@ export function ReceivePage(): React.ReactElement {
 
   /** Start scanning: init workers, begin capture loop. */
   const startScanning = useCallback(async () => {
-    stageRef.current = "scanning"
-    setStage("scanning")
-    setError(null)
-    scanningActiveRef.current = true
-    framesDecodedRef.current = 0
-    framesDroppedRef.current = 0
-    decodedCodesRef.current = 0
-    rateSamplesRef.current = []
-    transferStartMsRef.current = 0
-    firstFrameLoggedRef.current = false
-    setProgress(initialProgress())
-    assemblingRef.current = false
-    const initialized = await initWorkers()
-    if (!initialized) {
+    // An unexpected throw anywhere in the startup chain would otherwise
+    // become an unhandled rejection with the UI stuck on a "scanning" stage
+    // that never actually starts.
+    try {
+      stageRef.current = "scanning"
+      setStage("scanning")
+      setError(null)
+      scanningActiveRef.current = true
+      framesDecodedRef.current = 0
+      framesDroppedRef.current = 0
+      decodedCodesRef.current = 0
+      rateSamplesRef.current = []
+      transferStartMsRef.current = 0
+      scanStartMsRef.current = Date.now()
+      firstFrameLoggedRef.current = false
+      sharedHintsRef.current = null
+      workerHintVersionRef.current = []
+      yCropFrameSeqRef.current = 0
+      setProgress(initialProgress())
+      assemblingRef.current = false
+      const initialized = await initWorkers()
+      if (!initialized) {
+        // initWorkers already surfaced its error message + the error stage;
+        // stop the camera and kill any workers the failed attempt spawned so
+        // no track/worker leaks into the retry.
+        scanningActiveRef.current = false
+        try {
+          teardown()
+          terminateWorkers()
+        } catch {
+          /* best-effort cleanup */
+        }
+        return false
+      }
+      // Begin the capture loop on the next frame.
+      scheduleNextFrame()
+      return true
+    } catch (e) {
+      dbg(`[startScanning] unexpected error: ${e instanceof Error ? e.message : String(e)}`)
       scanningActiveRef.current = false
+      // Surface the error UI before cleanup so a cleanup throw can never wedge
+      // the page on "scanning" with a dead preview.
+      setError(`启动接收失败：${e instanceof Error ? e.message : String(e)}`)
+      stageRef.current = "error"
+      setStage("error")
+      try {
+        teardown()
+        terminateWorkers()
+      } catch {
+        /* best-effort cleanup */
+      }
       return false
     }
-    // Begin the capture loop on the next frame.
-    scheduleNextFrame()
-    return true
-  }, [initWorkers, scheduleNextFrame])
+  }, [initWorkers, scheduleNextFrame, dbg, teardown, terminateWorkers])
 
-  /** Reset to scan again (new session). */
+  /** Reset to scan again (new session; explicitly discards active checkpoint). */
   const reset = useCallback(() => {
     teardown()
+    clearAssembleWatchdog()
     assemblingRef.current = false
     jobIdRef.current += 1
-    recvWorkerRef.current?.postMessage({ type: "reset", jobId: jobIdRef.current })
+    const abandonedTid = activeTransferIdRef.current
+    if (recvWorkerRef.current) {
+      recvWorkerRef.current.postMessage({ type: "reset", jobId: jobIdRef.current })
+    } else if (abandonedTid) {
+      // Receive worker was already terminated/crashed (its exclusive OPFS
+      // SyncAccessHandle is already released): remove the checkpoint directly
+      // from OPFS so "放弃断点并重新开始" never silently leaves a ghost ledger.
+      void (async () => {
+        try {
+          const dir = await navigator.storage?.getDirectory?.()
+          if (!dir) return
+          for (const sfx of [".ledger.jsonl", ".partial", ".released", ".afq"]) {
+            try {
+              await dir.removeEntry(`af2-${abandonedTid}${sfx}`)
+            } catch {
+              /* absent */
+            }
+          }
+        } catch {
+          /* OPFS unavailable (e.g. file:// opaque origin) */
+        }
+      })()
+    }
     rateSamplesRef.current = []
     transferStartMsRef.current = 0
     activeTransferIdRef.current = ""
@@ -1367,7 +1951,135 @@ export function ReceivePage(): React.ReactElement {
     setError(null)
     stageRef.current = "camera"
     setStage("camera")
-  }, [teardown])
+  }, [teardown, clearAssembleWatchdog])
+
+  /**
+   * Non-destructive retry from the error screen (e.g. camera unplugged
+   * mid-transfer after chunks spilled to OPFS). Tears down media and
+   * terminates the workers but deliberately does NOT send { type: "reset" }
+   * to the receive worker, so the OPFS `.partial` + `.ledger.jsonl`
+   * checkpoint survives: clicking 开始接收 afterwards spawns a fresh worker
+   * whose tryResume() re-opens the saved checkpoint instead of discarding
+   * it. Explicit abandonment stays on reset().
+   */
+  const retryPreservingResume = useCallback(() => {
+    teardown()
+    terminateWorkers()
+    clearAssembleWatchdog()
+    assemblingRef.current = false
+    // Invalidate any reply still queued from the terminated workers.
+    jobIdRef.current += 1
+    rateSamplesRef.current = []
+    transferStartMsRef.current = 0
+    framesDecodedRef.current = 0
+    framesDroppedRef.current = 0
+    decodedCodesRef.current = 0
+    setProgress(initialProgress())
+    setError(null)
+    activeTransferIdRef.current = ""
+    activeNameRef.current = ""
+    activeTotalSizeRef.current = 0
+    activeEntryCountRef.current = 1
+    activeChunkCountRef.current = 1
+    lastPartialRecordRef.current = 0
+    stageRef.current = "camera"
+    setStage("camera")
+  }, [teardown, terminateWorkers, clearAssembleWatchdog])
+
+  // A video input is a user-selected local Blob. It never requests camera
+  // permission and can be decoded on non-secure origins. Replay slower to
+  // uncover frames aliased to display refresh on a previous pass.
+  const scanVideo = async (file: File) => {
+    if (startingRef.current) return
+    startingRef.current = true
+    try {
+      if (!(await startScanning())) return
+      const video = videoRef.current
+      if (!video || stageRef.current !== "scanning") return
+      const url = URL.createObjectURL(file)
+      localUrl.current = url
+      const fail = () => {
+        if (localUrl.current !== url) return
+        teardown()
+        stageRef.current = "error"
+        setError("无法读取录像，请选择浏览器可播放的 MP4 或 WebM 文件。")
+        setStage("error")
+      }
+      video.onerror = fail
+      video.onended = () => {
+        if (localUrl.current !== url || stageRef.current !== "scanning") return
+        if (video.playbackRate <= 0.25) {
+          pausedRef.current = true
+          setPaused(true)
+          recvWorkerRef.current?.postMessage({ type: "flush", jobId: jobIdRef.current })
+          return
+        }
+        video.currentTime = 0
+        video.playbackRate *= 0.5
+        setVideoRate(video.playbackRate)
+        void video.play().catch(fail)
+      }
+      video.srcObject = null
+      video.src = url
+      await video.play().catch(fail)
+    } finally {
+      startingRef.current = false
+    }
+  }
+
+  useEffect(() => {
+    const flush = () => {
+      if (stageRef.current === "scanning" && document.hidden) {
+        recvWorkerRef.current?.postMessage({ type: "flush", jobId: jobIdRef.current })
+      }
+    }
+    document.addEventListener("visibilitychange", flush)
+    return () => document.removeEventListener("visibilitychange", flush)
+  }, [])
+
+  const togglePause = () => {
+    const video = videoRef.current
+    if (!video || !workersReadyRef.current) return
+    const hold = !pausedRef.current
+    pausedRef.current = hold
+    setPaused(hold)
+    for (const track of streamRef.current?.getVideoTracks() ?? []) track.enabled = !hold
+    if (hold) {
+      video.pause()
+      recvWorkerRef.current?.postMessage({ type: "flush", jobId: jobIdRef.current })
+    } else {
+      rateSamplesRef.current = []
+      frameTimesRef.current = []
+      if (video.ended) video.currentTime = 0
+      void video.play().then(scheduleNextFrame).catch(() => {
+        pausedRef.current = true
+        setPaused(true)
+      })
+    }
+  }
+
+  const saveAndReturn = async () => {
+    const worker = recvWorkerRef.current
+    if (!worker || saving) return
+    if (!pausedRef.current) togglePause()
+    setSaving(true)
+    const jobId = jobIdRef.current
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        worker.removeEventListener("message", done)
+        window.clearTimeout(timeout)
+        resolve()
+      }
+      const done = (event: MessageEvent) => {
+        if (event.data?.type === "flushed" && event.data.jobId === jobId) finish()
+      }
+      const timeout = window.setTimeout(finish, 5000)
+      worker.addEventListener("message", done)
+      worker.postMessage({ type: "flush", jobId })
+    })
+    setSaving(false)
+    if (worker === recvWorkerRef.current && stageRef.current === "scanning") retryPreservingResume()
+  }
 
   return (
     <div className="app receive-page">
@@ -1393,15 +2105,24 @@ export function ReceivePage(): React.ReactElement {
       </header>
 
       <main className="app-main">
-        <div className="receive-native-hint" role="note">
-          <span className="hint-icon" aria-hidden="true">
-            <WarningIcon size={16} />
-          </span>
-          <span>
-            网页版接收端受浏览器摄像头与解码性能限制，速度明显低于原生端。
-            追求满速、稳定的大文件恢复，建议使用 Android 或 Windows 原生接收端。
-          </span>
-        </div>
+        {storageWarning && (
+          <div className="error-banner" role="alert" style={{ marginBottom: 8 }}>
+            {storageWarning}
+          </div>
+        )}
+        {pageHidden && (stage === "scanning" || stage === "recovering") && (
+          <div className="error-banner" role="status" style={{ marginBottom: 8 }}>
+            页面已切换到后台：部分浏览器会节流后台标签页的摄像头与解码管线，传输可能显著变慢甚至中断。请回到本页面保持可见。
+          </div>
+        )}
+        {unavailable && (
+          <div className="receive-native-hint" role="note">
+            <span className="hint-icon" aria-hidden="true">
+              <WarningIcon size={16} />
+            </span>
+            <span>{unavailable}</span>
+          </div>
+        )}
         <div className="receive-stage">
           {(stage === "camera" || stage === "scanning" || stage === "recovering") && (
             <div className="camera-area">
@@ -1414,41 +2135,62 @@ export function ReceivePage(): React.ReactElement {
                 autoPlay
                 playsInline
                 muted
-                className={`camera-video${source === "display" ? " contain" : ""}`}
+                className={`camera-video${source !== "camera" ? " contain" : ""}`}
               />
               <canvas ref={canvasRef} style={{ display: "none" }} />
+              <canvas
+                ref={overlayCanvasRef}
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  pointerEvents: "none",
+                }}
+              />
               {stage === "camera" && (
                 <div className="source-select">
                   <button
                     type="button"
                     className={`source-option${source === "camera" ? " selected" : ""}`}
+                    disabled={!!unavailable}
                     onClick={() => setSource("camera")}
                   >
                     <span className="source-option-title">摄像头</span>
-                    <span className="source-option-desc">用手机或电脑摄像头对准屏幕上的二维码</span>
+                    {unavailable && <span className="source-option-desc">此环境不支持实时采集</span>}
                   </button>
-                  {displaySupported && (
+                  {displaySupported && window.isSecureContext && (
                     <button
                       type="button"
                       className={`source-option${source === "display" ? " selected" : ""}`}
                       onClick={() => setSource("display")}
                     >
                       <span className="source-option-title">屏幕捕获</span>
-                      <span className="source-option-desc">直接捕获本机的屏幕 / 标签页 / 窗口（桌面浏览器）</span>
                     </button>
                   )}
+                  <button type="button"
+                    className={source === "video" ? "source-option selected" : "source-option"}
+                    onClick={() => setSource("video")}>
+                    <span className="source-option-title">本地录像</span>
+                  </button>
                 </div>
               )}
               {stage === "scanning" && (
-                <div className="fps-badge">{captureFps} fps</div>
+                <div className="fps-badge">{paused ? "已暂停" : captureFps + " fps"}
+                  {source === "video" && " · " + videoRate + "×"}</div>
               )}
             </div>
           )}
 
           {stage === "camera" && (
             <div className="receive-actions">
+              <input ref={videoFileInput} type="file" hidden accept="video/*"
+                onChange={e => { const f = e.target.files?.[0]; if (f) void scanVideo(f) }} />
+              <input ref={recordInput} type="file" hidden accept="video/*" capture="environment"
+                onChange={e => { const f = e.target.files?.[0]; if (f) void scanVideo(f) }} />
               <button
                 onClick={async () => {
+                  if (source === "video") { videoFileInput.current?.click(); return }
                   if (startingRef.current) return
                   startingRef.current = true
                   try {
@@ -1459,11 +2201,28 @@ export function ReceivePage(): React.ReactElement {
                 }}
                 className="btn primary"
               >
-                开始接收
+                {source === "video" ? "选择视频" : "开始接收"}
               </button>
+              {source === "video" && navigator.maxTouchPoints > 0 && (
+                <button type="button" className="btn secondary" onClick={() => recordInput.current?.click()}>
+                  录制后导入
+                </button>
+              )}
             </div>
           )}
 
+          {stage === "scanning" && (
+            <div className="receive-actions">
+              <button type="button" className="btn secondary" onClick={togglePause} disabled={saving}>
+                {paused ? "继续接收" : "暂停"}
+              </button>
+              {progress.durable && (!!progress.storage?.checkpoint_bytes || progress.decodedBlocks > 0)
+                ? <button type="button" className="btn secondary" onClick={saveAndReturn} disabled={saving}>
+                    {saving ? "保存中…" : "保留断点并返回"}
+                  </button>
+                : <button type="button" className="btn secondary" onClick={reset}>停止接收</button>}
+            </div>
+          )}
           {(stage === "scanning" || stage === "recovering") && (
             <ScanProgress progress={progress} />
           )}
@@ -1478,13 +2237,56 @@ export function ReceivePage(): React.ReactElement {
                 <ErrorIcon size={16} />
                 <span>{error}</span>
               </p>
-              <button onClick={reset} className="btn primary">
+              <button onClick={retryPreservingResume} className="btn primary">
                 重试
               </button>
+              {activeTransferIdRef.current !== "" && (
+                <button
+                  onClick={reset}
+                  className="btn secondary"
+                  style={{ marginTop: 8, width: "100%" }}
+                  title="删除断点（OPFS .partial + 账本），从零开始接收"
+                >
+                  放弃断点并重新开始
+                </button>
+              )}
             </div>
           )}
         </div>
       </main>
+
+      <div style={{ padding: "4px 16px 8px" }}>
+        <button
+          type="button"
+          className="btn secondary btn-sm"
+          onClick={() => setDiagOpen((o) => !o)}
+          aria-expanded={diagOpen}
+          title="最近 200 条关键事件（仅本地记录，零网络上传）"
+        >
+          {diagOpen ? "收起诊断日志" : "诊断日志"}
+        </button>
+        {diagOpen && (
+          <div
+            role="log"
+            style={{
+              marginTop: 8,
+              maxHeight: 220,
+              overflowY: "auto",
+              background: "rgba(127,127,127,0.12)",
+              borderRadius: 8,
+              padding: 8,
+              fontSize: 12,
+              fontFamily: "monospace",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-all",
+            }}
+          >
+            {diagLogs.length === 0
+              ? "暂无事件（仅本地记录，零网络上传）"
+              : diagLogs.join("\n")}
+          </div>
+        )}
+      </div>
 
       <footer className="app-footer">
         <span className="app-footer-hint">AirFerry · 无网文件传输</span>
@@ -1522,17 +2324,9 @@ function ScanProgress({
 }: {
   progress: ProgressInfo
 }): React.ReactElement {
-  const wireTotal = progress.totalSymbols * Math.max(1, progress.symbolSize)
-  const showOrig = progress.fileSize > 0
-  const showWire = wireTotal > 0 && progress.symbolSize > 0
-  let sizeStr = ""
-  if (showOrig || showWire) {
-    if (showOrig) {
-      sizeStr += formatSize(progress.fileSize)
-      if (showWire) sizeStr += "~压缩后 "
-    }
-    if (showWire) sizeStr += formatSize(wireTotal)
-  }
+  // The total-symbol count is derived from RAW bytes, not a compressed
+  // wire size. Reporting it twice was misleading for compressed transfers.
+  const sizeStr = progress.fileSize > 0 ? formatSize(progress.fileSize) : ""
   const speedStr =
     progress.recentWireBps > 0 ? formatSize(progress.recentWireBps) + "/s" : ""
   const elapsedStr =
@@ -1554,13 +2348,19 @@ function ScanProgress({
         <div className="progress-pct-lg">{progress.progressPct}%</div>
       </div>
 
+      <div className="scan-state" role="status">
+        {progress.statusText}
+        {!!progress.storage?.restored_symbols && " · 已恢复 " + progress.storage.restored_symbols + " 个符号"}
+        {progress.hint && <div className="scan-advice">{progress.hint}</div>}
+      </div>
+
       {/* Parameter card — always shown; values fill in as meta arrives. */}
       <div className="progress-card">
         {progress.fileName !== "" ? (
           <div className="progress-file-name">{progress.fileName}</div>
         ) : (
           <div className="progress-file-name progress-file-name-placeholder">
-            等待识别二维码…
+            等待识别传输码…
           </div>
         )}
         <div className="progress-row">
@@ -1569,11 +2369,20 @@ function ScanProgress({
             {sizeStr !== "" ? sizeStr : "—"}
           </span>
         </div>
+        {progress.totalBlocks > 1 && (
+          <div className="progress-row">
+            <span className="progress-label">已收分块</span>
+            <span className="progress-value">
+              {progress.decodedBlocks} / {progress.totalBlocks}
+              {progress.firstMissing >= 0 && ` · 首个缺块 ${progress.firstMissing + 1}`}
+            </span>
+          </div>
+        )}
         <div className="progress-row">
-          <span className="progress-label">已识别符号</span>
+          <span className="progress-label">有效进度估算</span>
           <span className="progress-value">
             {hasMeta
-              ? `${progress.receivedSymbols} / ${progress.totalSymbols}`
+              ? `${Math.min(progress.usefulSymbols, progress.totalSymbols)} / ${progress.totalSymbols} 符号`
               : "—"}
           </span>
         </div>
@@ -1723,13 +2532,7 @@ function FileView({
   data: Blob
 }): React.ReactElement {
   const onDownload = () => {
-    const url = URL.createObjectURL(data)
-    const a = document.createElement("a")
-    a.href = url
-    a.download = sanitizeDownloadName(name)
-    a.click()
-    // Firefox cancels the download if the URL is revoked synchronously.
-    revokeDownloadUrlLater(url)
+    void saveBlobToDisk(name, data)
   }
   const sizeKiB = (data.size / 1024).toFixed(1)
   return (
@@ -1755,8 +2558,11 @@ function BundleView({
   entries: { name: string; data: Blob }[]
 }): React.ReactElement {
   const [zipError, setZipError] = useState("")
+  const [zipping, setZipping] = useState(false)
   const onDownloadZip = async () => {
+    if (zipping) return
     setZipError("")
+    setZipping(true)
     let zipBlob: Blob
     try {
       zipBlob = await createZipBlob(entries)
@@ -1768,14 +2574,11 @@ function BundleView({
         `打包失败：${e instanceof Error ? e.message : String(e)}。请尝试逐个下载，或重新接收后再下载。`
       )
       return
+    } finally {
+      setZipping(false)
     }
-    const url = URL.createObjectURL(zipBlob)
-    const a = document.createElement("a")
-    a.href = url
     const dateStr = new Date().toISOString().slice(0, 10)
-    a.download = `AirFerry-文件包-${dateStr}.zip`
-    a.click()
-    revokeDownloadUrlLater(url)
+    await saveBlobToDisk(`AirFerry-文件包-${dateStr}.zip`, zipBlob)
   }
 
   const onDownloadAll = () => {
@@ -1818,8 +2621,8 @@ function BundleView({
         })}
       </ul>
       <div className="bundle-actions" style={{ display: "flex", gap: "10px", marginTop: "6px" }}>
-        <button onClick={onDownloadZip} className="btn primary" style={{ flex: 2 }}>
-          打包下载 (.zip)
+        <button onClick={onDownloadZip} disabled={zipping} className="btn primary" style={{ flex: 2 }}>
+          {zipping ? "打包中…" : "打包下载 (.zip)"}
         </button>
         <button onClick={onDownloadAll} className="btn" style={{ flex: 1 }}>
           逐个下载

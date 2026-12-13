@@ -73,10 +73,23 @@ pub fn encode_chunk_balanced(raw: &[u8], channel_bps: u64, force_full: bool) -> 
     if raw.len() < 64 {
         return (CODEC_RAW, raw.to_vec());
     }
-    // Rule 1: sample skip. 4096 keeps the verdict off tiny tail chunks where
-    // the sample IS the chunk and the full pass below is cheaper than logic.
-    let sample = &raw[..raw.len().min(BALANCED_SAMPLE_BYTES)];
-    if sample.len() >= 4096 {
+    // Rule 1: 3-point sample skip (start + middle + end, up to 64 KiB each = 192 KiB).
+    // Sampling across the chunk prevents an incompressible prefix (e.g. an alphabetically
+    // earlier .jpg/.zip at the start of an 8 MiB chunk) from blinding compression on the
+    // remaining 7.75 MiB of compressible data.
+    if raw.len() >= 4096 {
+        let mut sample_buf = Vec::new();
+        let sample: &[u8] = if raw.len() <= BALANCED_SAMPLE_BYTES {
+            raw
+        } else {
+            const SLICE: usize = 64 * 1024;
+            sample_buf.reserve(SLICE * 3);
+            let mid = (raw.len() - SLICE) / 2;
+            sample_buf.extend_from_slice(&raw[..SLICE]);
+            sample_buf.extend_from_slice(&raw[mid..mid + SLICE]);
+            sample_buf.extend_from_slice(&raw[raw.len() - SLICE..]);
+            &sample_buf
+        };
         let sz = qr_protocol::compress::compress(sample, 1).unwrap_or_default();
         let sx = qr_protocol::compress::compress_xz_preset(sample, 2).unwrap_or_default();
         if sz.len() as u64 * 100 >= sample.len() as u64 * BALANCED_SAMPLE_KEEP_PCT
@@ -91,35 +104,39 @@ pub fn encode_chunk_balanced(raw: &[u8], channel_bps: u64, force_full: bool) -> 
     // check and would sail through every downstream guard as
     // {codec: ZSTD, data: []} — a chunk that can never be decoded (OTI F=0).
     let z_vec = qr_protocol::compress::compress(raw, 1).ok();
-    let mut best = (CODEC_RAW, raw.to_vec());
-    if let Some(z) = &z_vec {
-        if z.len() < best.1.len() {
-            best = (CODEC_ZSTD, z.clone());
-        }
-    }
+    let z_len = z_vec.as_ref().map(|z| z.len());
+    let mut best = match z_vec {
+        Some(z) if z.len() < raw.len() => (CODEC_ZSTD, z),
+        _ => (CODEC_RAW, raw.to_vec()),
+    };
     if let Ok(x2) = qr_protocol::compress::compress_xz_preset(raw, 2) {
         if x2.len() < best.1.len() {
             best = (CODEC_XZ, x2);
         }
     }
-    // Rule 3: escalate to the standard preset when the projected p6 ratio
-    // (≈ 0.8 × the p2 ratio, calibrated on text/JSON/base64 corpora) saves
-    // more channel time than the encode costs.
+    // Rule 3: escalate to the standard high-ratio preset when the projected
+    // extra saving over `r_best` (≈ (1 - P6_RATIO_FACTOR) * r_best) beats the
+    // encode cost, or when xz-p2 already beat zstd by >= 10% of raw size.
     let r_best = best.1.len() as f64 / raw.len() as f64;
     let r_zstd = if best.0 == CODEC_ZSTD {
         r_best
     } else {
-        // zstd lost or failed; clamp its measured ratio at 1.0 (the
-        // escalation is measured against the worst case it replaces).
-        z_vec
-            .as_deref()
-            .map_or(1.0, |z| z.len() as f64 / raw.len() as f64)
+        z_len
+            .map_or(1.0, |len| len as f64 / raw.len() as f64)
             .min(1.0)
     };
+    let projected_gain = ((1.0 - P6_RATIO_FACTOR) * r_best).max(r_zstd - P6_RATIO_FACTOR * r_best);
     let escalate = force_full
         || (channel_bps > 0
-            && r_zstd - P6_RATIO_FACTOR * r_best > channel_bps as f64 / P6_ENCODE_BPS);
+            && (projected_gain > channel_bps as f64 / P6_ENCODE_BPS
+                || (best.0 == CODEC_XZ && r_zstd - r_best >= 0.10 && channel_bps <= 400_000)));
     if escalate {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(z15) = qr_protocol::compress::compress(raw, 15) {
+            if z15.len() < best.1.len() {
+                best = (CODEC_ZSTD, z15);
+            }
+        }
         if let Ok(x6) = qr_protocol::compress::compress_xz_standard(raw) {
             if x6.len() < best.1.len() {
                 best = (CODEC_XZ, x6);
@@ -137,9 +154,12 @@ const BALANCED_SAMPLE_KEEP_PCT: u64 = 98;
 /// Rule-3 calibration: standard-preset output ≈ this factor × the p2 output
 /// (measured 0.75 JSON / 0.94 base64 / ~1.0 text on the bench corpora).
 const P6_RATIO_FACTOR: f64 = 0.8;
-/// Rule-3 calibration: conservative wasm32 standard-preset encode throughput
+/// Rule-3 calibration: target-aware standard-preset encode throughput
 /// in bytes/second (native measures 3.3–12 MB/s; wasm ≈ 2.5× slower).
+#[cfg(target_arch = "wasm32")]
 const P6_ENCODE_BPS: f64 = 1_200_000.0;
+#[cfg(not(target_arch = "wasm32"))]
+const P6_ENCODE_BPS: f64 = 4_500_000.0;
 
 /// Decode one chunk with full bounded verification. `expected_raw_len` is the
 /// canonical chunk length (from ROOT); the output must match it exactly.

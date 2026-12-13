@@ -51,16 +51,44 @@ self.addEventListener("message", (e: MessageEvent) => {
       return
     }
     c.drawImage(bitmap, 0, 0, w, h)
-    const img = c.getImageData(0, 0, w, h)
-    const rgba = img.data
-    const y = new Uint8Array(w * h)
-    // BT.601 integer luma (matches the previous main-thread implementation —
-    // the receivers' white-balance/contrast behaviour depends on it).
-    for (let i = 0; i < w * h; i++) {
-      const o = i * 4
-      y[i] = (rgba[o] * 77 + rgba[o + 1] * 150 + rgba[o + 2] * 29 + 128) >> 8
+    const y = d.buffer instanceof ArrayBuffer && d.buffer.byteLength === w * h
+      ? new Uint8Array(d.buffer) : new Uint8Array(w * h)
+    const crop = d.crop as { x: number; y: number; w: number; h: number } | undefined
+    let isCropped = false
+    if (
+      crop &&
+      crop.x >= 0 &&
+      crop.y >= 0 &&
+      crop.w > 0 &&
+      crop.h > 0 &&
+      crop.x + crop.w <= w &&
+      crop.y + crop.h <= h &&
+      crop.w * crop.h < w * h * 0.8
+    ) {
+      isCropped = true
+      // ROI-cropped RGBA readback + luma conversion: preserves full-frame stride
+      // and coordinates so tracked bboxes remain 100% aligned with less readback.
+      const img = c.getImageData(crop.x, crop.y, crop.w, crop.h)
+      const rgba = img.data
+      let src = 0
+      for (let ry = 0; ry < crop.h; ry++) {
+        let dst = (crop.y + ry) * w + crop.x
+        for (let rx = 0; rx < crop.w; rx++) {
+          y[dst++] = (rgba[src] * 77 + rgba[src + 1] * 150 + rgba[src + 2] * 29 + 128) >> 8
+          src += 4
+        }
+      }
+    } else {
+      const img = c.getImageData(0, 0, w, h)
+      const rgba = img.data
+      // BT.601 integer luma (matches the previous main-thread implementation —
+      // the receivers' white-balance/contrast behaviour depends on it).
+      for (let i = 0; i < w * h; i++) {
+        const o = i * 4
+        y[i] = (rgba[o] * 77 + rgba[o + 1] * 150 + rgba[o + 2] * 29 + 128) >> 8
+      }
     }
-    post({ type: "yplane", yPlane: y, width: w, height: h, jobId, qrSlot }, [
+    post({ type: "yplane", yPlane: y, width: w, height: h, jobId, qrSlot, isCropped }, [
       y.buffer as ArrayBuffer,
     ])
   } catch (err) {

@@ -4,8 +4,15 @@ use raptorq::ObjectTransmissionInformation;
 /// RFC 6330 §5.1.2 ceiling on source symbols per block (K'_max). raptorq
 /// `assert!`s on this internally, so a descriptor must never exceed it.
 pub const MAX_SOURCE_SYMBOLS_PER_BLOCK: u32 = 56403;
-/// RFC 6330 ceiling on the number of source blocks (Z_max).
-pub const MAX_SOURCE_BLOCKS: usize = 256;
+/// Maximum number of source blocks (Z) an object may span.
+///
+/// RFC 6330 nominally allows Z up to 256, but the AF2 wire frame carries the
+/// source block number in an 8-bit SBN field whose legal domain is 0..=254
+/// (255 reserved), so at most 255 blocks are addressable on this wire. Kept
+/// equal to `af2::frame::MAX_SOURCE_BLOCKS` (= MAX_SBN + 1) — the single
+/// source of truth shared with the receiver's OTI gate and the sender's
+/// encoder builds — so the 254/255/256 semantics cannot drift apart.
+pub const MAX_SOURCE_BLOCKS: usize = 255;
 /// Wire (compressed) transfer ceiling. This bounds the **RaptorQ object length**
 /// — the compressed payload carried symbol-by-symbol over the QR stream
 /// (`ObjectMeta::transfer_length`). It is deliberately conservative: a 32 MiB
@@ -130,7 +137,7 @@ impl ObjectMeta {
         if oti.sub_blocks() == 0 || oti.symbol_alignment() == 0 {
             return Err("OTI sub-block/alignment must be non-zero");
         }
-        if oti.symbol_size() % u16::from(oti.symbol_alignment()) != 0 {
+        if !oti.symbol_size().is_multiple_of(u16::from(oti.symbol_alignment())) {
             return Err("OTI symbol_size is not alignment-divisible");
         }
         let aligned_units = oti.symbol_size() / u16::from(oti.symbol_alignment());
@@ -143,10 +150,7 @@ impl ObjectMeta {
         if self.transfer_length == 0 || self.transfer_length > MAX_OBJECT_BYTES {
             return Err("transfer_length exceeds local receiver budget");
         }
-        if self.blocks.is_empty()
-            || self.blocks.len() > MAX_SOURCE_BLOCKS
-            || self.blocks.len() > u8::MAX as usize
-        {
+        if self.blocks.is_empty() || self.blocks.len() > MAX_SOURCE_BLOCKS {
             return Err("source block count out of range");
         }
         if usize::from(oti.source_blocks()) != self.blocks.len() {

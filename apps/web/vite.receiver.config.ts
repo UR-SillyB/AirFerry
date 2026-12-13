@@ -30,7 +30,9 @@ export default defineConfig({
   build: {
     outDir: "dist-receiver",
     emptyOutDir: true,
-    target: "esnext",
+    // Browser floor for old phone WebViews / older desktops (mirrors
+    // vite.config.ts); esnext syntax crashes them at parse time.
+    target: ["chrome88", "firefox91", "safari14"],
     rollupOptions: {
       input: {
         receiver: path.resolve(__dirname, "receiver.html"),

@@ -16,13 +16,16 @@ cargo build -p transfer-engine --target wasm32-unknown-unknown --features wasm
 
 # 前端：浏览器扩展、Web 发送/接收端与单文件版（apps/web）
 cd apps/web && npm ci && npm run wasm && npm run build:all
+# build:all 已包含：4 扩展目标 + build + build:receiver + build:standalone
+# + build:receiver:standalone（接收端单文件版，Chromium file:// 双击即用）
 
 # Android 扫码端（apps/scanner）
 cd apps/scanner && ./gradlew :app:testDebugUnitTest :app:assembleDebug
 
-# 门禁与校验
+# 门禁与校验（verify-dist 必须在构建完成后执行：它只打包+校验，不编译）
 node scripts/version.mjs check
-node scripts/verify-dist.mjs
+./scripts/build-all.sh dist        # 打包到 dist/（若尚未打包）
+node scripts/verify-dist.mjs       # 产物内容级门禁（版本/私钥/WASM 指纹/16 KiB 对齐等）
 ```
 
 ---
@@ -40,10 +43,12 @@ AirFerry/
 │   └── testdata/               # 跨端 golden fixtures（线格式一致性断言）
 ├── apps/
 │   ├── web/                    # 前端（浏览器扩展 + Web 发送/接收端 + 单文件版，Vite + React + TS，单一 package）
+│   ├── python/                 # 离线 MP4 发送端（Python 接口 + Rust 核心：文件 → 二维码视频）
 │   ├── scanner/                # Android 端（接收扫码 + 发送 QR 播放，Kotlin + CameraX + ZXing-C++）
 │   └── windows/                # Windows 扫码端 (C# WPF + HandyControl + OpenCvSharp)
 ├── docs/                       # 契约与构建规范（唯一线协议源 docs/SPEC.md）
-├── scripts/                    # 构建、门禁与发布辅助脚本
+├── scripts/                    # 构建、门禁与发布辅助脚本（build-all.sh / build-fastzxing.sh /
+│                               #   build-windows.ps1 / verify-dist.mjs / version.mjs / check-interop.mjs 等）
 └── dist/                       # 发布产物目录（git-ignored，不放私钥）
 ```
 
@@ -60,4 +65,5 @@ AirFerry/
 4. **WASM 单轨化**：`wasm-bindgen = 0.2.92` 标量构建，单一 `wasm-pkg/` 通吃 Chrome 87 到最新版。
 5. **FAST-only 接收端**：接收端 QR 解码使用自编译 FAST ZXing-C++（Y 灰度平面），构建缺失即失败。
 6. **单一快照 FFI**：JNI (`receiverSnapshotJson`) 与 C-ABI (`airferry_receiver_snapshot_json`) 统一返回 Schema 2 快照 JSON。
-7. **版本事实源**：以根 `Cargo.toml [workspace.package].version` 为准，`node scripts/version.mjs check` 门禁保证版本位点一致。
+7. **版本事实源**：以根 `Cargo.toml [workspace.package].version` 为准，`node scripts/version.mjs check` 门禁保证版本位点一致。升版本时须同步在 `scripts/version.mjs` 的 `[versionCodes]` 表登记新版本的 Android `versionCode`（严格递增，门禁校验表序与 gradle 位点）。
+8. **产物门禁**：构建完成后必须执行 `node scripts/verify-dist.mjs`——内容级校验 dist/ 全部产物（版本一致性、无私钥泄漏、扩展 bundle 内嵌当前 WASM 的 SHA-256、接收端 FAST ZXing 在位、发送端 zip 不含接收端专用资产、单文件版自包含、APK `.so` 16 KiB 页对齐）。

@@ -178,11 +178,11 @@ jobs:
         shell: pwsh
         run: |
           $BinRoot = "apps/windows/AirFerry.Windows/bin"
-          $publishDirs = Get-ChildItem -Path $BinRoot -Recurse -Directory -Filter "publish" -ErrorAction SilentlyContinue
+          $publishDirs = @(Get-ChildItem -Path $BinRoot -Recurse -Directory -Filter "publish" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
           if ($publishDirs.Count -eq 0) {
             throw "未找到 publish 目录"
           }
-          $PublishDir = $publishDirs[-1].FullName
+          $PublishDir = $publishDirs[0].FullName
           foreach ($required in @("transfer_engine.dll", "airferry_zxing.dll")) {
             $runtimeDll = Join-Path "apps/windows/AirFerry.Windows/runtime" $required
             Copy-Item $runtimeDll (Join-Path $PublishDir $required) -Force
@@ -207,9 +207,10 @@ jobs:
   # ③ dotnet publish -r win-x64 single-file self-contained=false → publish/
   # ④ Compress publish/ → airferry-receiver-windows-x64-v${VER}.zip
   # ⑤ gh release upload 到 v${VER}（tag 已存在，--clobber 覆盖同名 asset）
-  # 只在 workflow_dispatch + 打包后手动触发上传（避免每次 push 都发 release）。
-  # 版本号从手动输入的现有 release_tag 派生，并与 checkout commit 及
-  # web package/manifest 核对；workflow 内不保存另一份版本副本。
+  # 仅在 workflow_dispatch 手动触发时运行（push/PR 不发布）；上传目标为输入的
+  # 现有 release tag。版本号从手动输入的现有 release_tag 派生，并与触发
+  # commit（github.sha）、tag 所在 commit、根 Cargo.toml 事实源及 web
+  # package/manifest 核对；workflow 内不保存另一份版本副本。
   windows-pack:
     name: Windows receiver publish + upload to release
     needs: [rust-cffi, csharp-tests, windows-build]
@@ -229,6 +230,8 @@ jobs:
 
       - name: Verify release tag, commit and version identity
         shell: pwsh
+        env:
+          DISPATCH_SHA: ${{ github.sha }}
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') {
             throw "Invalid release tag: $env:RELEASE_TAG"
@@ -262,6 +265,19 @@ jobs:
           $headCommit = (git rev-parse HEAD).Trim()
           if ($tagCommit -ne $headCommit) {
             throw "Checked-out commit $headCommit does not match tag $env:RELEASE_TAG ($tagCommit)"
+          }
+          # W3 修复（fail-closed）：workflow_dispatch 下，质量门
+          # （rust-cffi / csharp-tests / windows-build）与本打包 job 一律通过
+          # checkout（actions/checkout）的 ref: inputs.release_tag 检出 tag 代码，
+          # 「质量门验证的代码」与「即将打包的代码」因此是同一份。但这依赖
+          # 触发姿势强制 --ref <tag>：workflow_dispatch 的 github.sha 是触发
+          # ref 的 commit，漏掉 --ref 时会落在默认分支 HEAD 上——触发上下文与
+          # tag 不一致，无法证明这次 run 是针对该 tag 的完整质量门 run，拒绝
+          # 发布，并提醒用正确姿势重新触发：
+          #   gh workflow run windows.yml --ref $env:RELEASE_TAG -f release_tag=$env:RELEASE_TAG
+          $dispatchSha = $env:DISPATCH_SHA.Trim()
+          if ($dispatchSha -ne $tagCommit) {
+            throw "github.sha $dispatchSha（workflow 触发 ref 的 commit）与 release tag $env:RELEASE_TAG 所在 commit $tagCommit 不一致——触发时漏掉了 --ref，请在 tag 所在 commit 上重新触发 workflow_dispatch（gh workflow run windows.yml --ref $env:RELEASE_TAG -f release_tag=$env:RELEASE_TAG）"
           }
           "VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
@@ -333,9 +349,9 @@ jobs:
           AIRFERRY_WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
           AIRFERRY_WINDOWS_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_CERT_THUMBPRINT }}
         run: |
-          $publishDirs = Get-ChildItem apps/windows/AirFerry.Windows/bin -Recurse -Directory -Filter publish
+          $publishDirs = @(Get-ChildItem apps/windows/AirFerry.Windows/bin -Recurse -Directory -Filter publish | Sort-Object LastWriteTime -Descending)
           if ($publishDirs.Count -eq 0) { throw "publish directory not found" }
-          $PublishDir = $publishDirs[-1].FullName
+          $PublishDir = $publishDirs[0].FullName
           foreach ($required in @("transfer_engine.dll", "airferry_zxing.dll")) {
             Copy-Item (Join-Path "apps/windows/AirFerry.Windows/runtime" $required) `
               (Join-Path $PublishDir $required) -Force
@@ -362,16 +378,16 @@ jobs:
           # RID 段（win-x64）是否出现取决于 csproj 的 Platform/附带 RID，故不硬编码路径，
           # 而是在 bin 树里递归找 publish 目录（应恰有一个）。
           $BinRoot = "apps/windows/AirFerry.Windows/bin"
-          $publishDirs = Get-ChildItem -Path $BinRoot -Recurse -Directory -Filter "publish" -ErrorAction SilentlyContinue
+          $publishDirs = @(Get-ChildItem -Path $BinRoot -Recurse -Directory -Filter "publish" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
           if ($publishDirs.Count -eq 0) {
             throw "未找到 publish 目录（在 $BinRoot 下递归查找）——dotnet publish 是否真的产出了单文件？"
           }
           if ($publishDirs.Count -gt 1) {
-            # 多个 publish 目录时挑最深/最新的那个，并打印警告以便日志核对。
-            Write-Host "WARN: 找到 $($publishDirs.Count) 个 publish 目录，取最后一个："
+            # 多个 publish 目录时按 LastWriteTime 降序取最新的那个，并打印警告以便日志核对。
+            Write-Host "WARN: 找到 $($publishDirs.Count) 个 publish 目录，取最新修改的目录："
             $publishDirs | ForEach-Object { Write-Host "  - $($_.FullName)" }
           }
-          $PublishDir = $publishDirs[-1].FullName
+          $PublishDir = $publishDirs[0].FullName
           Write-Host "=== publish 目录: $PublishDir ==="
           foreach ($required in @("transfer_engine.dll", "airferry_zxing.dll")) {
             if (-not (Test-Path (Join-Path $PublishDir $required))) {
@@ -398,6 +414,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Release $Tag does not exist; refusing to upload to an implicit tag"
           }
-          # --clobber：覆盖同名 asset（覆盖式发布）。asset 不设 label（见 AGENTS.md §2.8）。
+          # --clobber：覆盖同名 asset（覆盖式发布；Windows 端发版流程与一致性
+          # 校验见 docs/build-windows.md §6）。asset 不设 label。
           gh release upload $Tag "$ZipName" --clobber
           Write-Host "已上传 $ZipName 到 release $Tag"

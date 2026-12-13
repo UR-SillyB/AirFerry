@@ -22,6 +22,18 @@ public class ProgressSnapshotTests
         """;
 
     [Fact]
+    public void Parse_UsesLiveProgressAndKeepsLegacyFallback()
+    {
+        var old = ProgressSnapshot.Parse(SampleJson);
+        Assert.Equal(old.ReceivedSymbols, old.UsefulSymbols);
+        Assert.Equal(-1, old.FirstMissingChunk);
+        var live = ProgressSnapshot.Parse(
+            """{"received_symbols":410,"useful_symbols":63,"first_missing_chunk":3}""");
+        Assert.Equal(63, live.UsefulSymbols);
+        Assert.Equal(3, live.FirstMissingChunk);
+    }
+
+    [Fact]
     public void Parse_ReadsAllFields()
     {
         var p = ProgressSnapshot.Parse(SampleJson);

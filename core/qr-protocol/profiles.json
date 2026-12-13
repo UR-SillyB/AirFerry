@@ -1,0 +1,8 @@
+{
+  "phone":    { "codeMode": "afgrid", "symbolSize": 1680, "multiQr": 6, "fps": 60, "redundancyPct":  5, "quietZone": 0 },
+  "stable":   { "codeMode": "afgrid", "symbolSize":  896, "multiQr": 4, "fps": 30, "redundancyPct": 25, "quietZone": 4 },
+  "recovery": { "codeMode": "afgrid", "symbolSize": 1440, "multiQr": 4, "fps": 30, "redundancyPct": 40, "quietZone": 4 },
+  "capture":  { "codeMode": "afgrid", "symbolSize": 1680, "multiQr": 8, "fps": 60, "redundancyPct":  5, "quietZone": 3 },
+  "remote":   { "codeMode": "qr",     "symbolSize":  560, "multiQr": 4, "fps": 18, "redundancyPct": 25, "quietZone": 6 },
+  "qr":       { "codeMode": "qr",     "symbolSize": 1440, "multiQr": 4, "fps": 60, "redundancyPct":  5, "quietZone": 0 }
+}

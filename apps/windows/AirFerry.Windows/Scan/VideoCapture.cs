@@ -65,9 +65,21 @@ public sealed class VideoCapture : IFrameSource
         _lastGoodTick = Stopwatch.GetTimestamp();
         if (_cap.IsOpened())
         {
+            _cap.Set(VideoCaptureProperties.BufferSize, 1);
+            // Request MJPG before dimensions/FPS: DirectShow otherwise defaults
+            // many UVC cameras/capture cards to uncompressed YUY2 (~5-10 fps at 1080p).
+            _ = _cap.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G'));
             _cap.FrameWidth = width;
             _cap.FrameHeight = height;
             _cap.Fps = fps;
+            double actualFps = _cap.Get(VideoCaptureProperties.Fps);
+            if (fps >= 50 && actualFps > 0 && actualFps < 20)
+            {
+                // Some USB 2.0 cameras drop back to 5fps YUY2 when 60fps is unsupported;
+                // negotiating 30fps MJPG preserves crisp 1080p frames.
+                _ = _cap.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G'));
+                _cap.Fps = 30;
+            }
         }
     }
 

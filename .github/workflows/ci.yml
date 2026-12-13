@@ -14,6 +14,13 @@
 #             + dotnet build（WPF 主项目编译验证；完整 native 构建在
 #             windows.yml 的 windows-build job）
 #
+# 互操作汇总：scripts/check-interop.mjs 是四端互操作矩阵汇总表的执行载体
+# （本地/手动入口）。它的每个子检查与本 workflow 的 job 一一对应（cargo
+# test/clippy → rust job；npm typecheck/test/build → web job；gradle 单测 →
+# android job；dotnet test → windows job 与 windows.yml），CI 不在矩阵里
+# 重复跑同一套检查以免双倍耗时；需要汇总表时在本地或手动执行：
+#   node scripts/check-interop.mjs
+#
 # 注意：所有 actions 均 pin commit SHA（与 pages.yml/windows.yml 同策略）。
 
 name: ci
@@ -51,6 +58,13 @@ jobs:
             target
           key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: rust-${{ runner.os }}-
+
+      # apps/python（airferry-python，PyO3 绑定）是 workspace 成员：
+      # cargo test --workspace 会编译它的测试 harness 并链接系统 libpython。
+      # ubuntu-latest 镜像的 python3-dev 头文件/库与默认 python3 次版本可能
+      # 错位（cannot find -lpython3.12），显式安装消除链接风险。
+      - name: Install python3-dev (airferry-python test harness link dependency)
+        run: sudo apt-get update && sudo apt-get install -y python3-dev
 
       - name: Workspace tests (default features)
         run: cargo test --workspace
@@ -146,10 +160,40 @@ jobs:
       - name: Version gate (single source of truth)
         run: node scripts/version.mjs check
 
-      # 产物门禁（计划 F4）：build:all 已产出 dist-standalone 等全部目标，
-      # 校验产物完整性 / manifest / FAST WASM 在位 / 无私钥泄漏。
+      # 产物门禁（计划 F4）：build:all 已产出 dist-standalone / dist-receiver-standalone
+      # 等全部目标，verify-dist 校验产物完整性 / manifest / WASM 指纹 / 16 KiB 对齐 /
+      # FAST WASM 在位 / 无私钥泄漏（内部会先跑 build-all.sh dist 打包）。
       - name: Dist gate
         run: node scripts/verify-dist.mjs
+
+      # Node 级产物冒烟：两个单文件版 HTML 必须存在、自包含（无外部
+      # <script src=）且全部内联 <script> 块能通过 ES 语法编译（vm.Script），
+      # 防「打包成功但双击打不开」的产物进入 Release。
+      - name: Standalone HTML smoke (inline script parse check)
+        run: |
+          node - <<'NODE_EOF'
+          const { readFileSync } = require("node:fs")
+          const { execFileSync } = require("node:child_process")
+          const { Script } = require("node:vm")
+          const ver = execFileSync("node", ["scripts/version.mjs", "print"], { encoding: "utf8" }).trim()
+          const files = [
+            `dist/airferry-sender-web-standalone-v${ver}.html`,
+            `dist/airferry-receiver-web-standalone-v${ver}.html`,
+          ]
+          for (const file of files) {
+            const html = readFileSync(file, "utf8")
+            if (/<script[^>]+\bsrc\s*=/i.test(html)) {
+              throw new Error(`${file}: external <script src=> found — standalone must be self-contained`)
+            }
+            let blocks = 0
+            for (const m of html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/gi)) {
+              if (/\bsrc\s*=/i.test(m[1])) continue
+              if (m[2].trim()) { new Script(m[2]); blocks++ }
+            }
+            if (blocks === 0) throw new Error(`${file}: no inline <script> block parsed`)
+            console.log(`smoke OK: ${file} (${blocks} inline script block(s) parsed)`)
+          }
+          NODE_EOF
 
       - name: Package web release artifacts to dist/
         run: ./scripts/build-all.sh dist
@@ -202,16 +246,95 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('apps/scanner/gradle/wrapper/gradle-wrapper.properties', 'apps/scanner/app/build.gradle.kts') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('apps/scanner/gradle/wrapper/gradle-wrapper.properties', 'apps/scanner/build.gradle.kts', 'apps/scanner/settings.gradle.kts', 'apps/scanner/gradle.properties', 'apps/scanner/app/build.gradle.kts', 'apps/scanner/app/proguard-rules.pro') }}
           restore-keys: gradle-${{ runner.os }}-
 
       - name: Unit tests + debug APK
         working-directory: apps/scanner
         env:
+          # ANDROID_HOME 与 ANDROID_SDK_ROOT 并列：cargo-ndk（compileRustJni 经
+          # Gradle 前置调用）对两者的发现策略不同，双保险确保 NDK 稳定被发现。
+          ANDROID_HOME: /usr/local/lib/android/sdk
           ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
         # assembleDebug 的 compileRustJni 前置会自动 cargo-ndk 重编 .so，
         # 打进 APK 的 JNI 库永远与源码同步（v1.2.0 防护）。
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Release R8/ProGuard build + 16 KiB alignment gate
+        working-directory: apps/scanner
+        env:
+          # 与 debug 步骤同理：ANDROID_HOME 与 ANDROID_SDK_ROOT 并列，
+          # 保证 cargo-ndk 稳定发现 NDK。
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+        # CI 没有真实 release 密钥：生成一次性临时 keystore 驱动 release 签名
+        # 配置（否则 taskGraph guard 直接拒绝 release 任务），专门验证 R8 混淆
+        # + JNI keep 规则可编译、mapping.txt 产出、且两个 .so 均 16 KiB 页对齐。
+        # 临时密钥与 keystore.properties 用完即删，此 APK 绝不上传（发布 APK
+        # 必须由本地固定 release 证书签名，见 build-all.sh 的 verify_apk_signature）。
+        run: |
+          set -euo pipefail
+          CI_KS="$RUNNER_TEMP/airferry-ci-release.keystore"
+          keytool -genkeypair -keystore "$CI_KS" -storetype JKS \
+            -storepass airferry -keypass airferry -alias airferry \
+            -dname "CN=AirFerry CI, OU=CI, O=AirFerry, L=NA, ST=NA, C=CN" \
+            -keyalg RSA -keysize 2048 -validity 1
+          cat > keystore.properties <<EOF
+          storeFile=$CI_KS
+          storePassword=airferry
+          keyAlias=airferry
+          keyPassword=airferry
+          EOF
+          trap 'rm -f "$CI_KS" keystore.properties' EXIT
+          ./gradlew :app:assembleRelease
+          # R8 确实跑过：混淆映射表必须产出
+          test -s app/build/outputs/mapping/release/mapping.txt
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -s "$APK"
+          # 16 KiB 页对齐门禁：Android 15+ 16 KiB 页设备拒绝 dlopen 4 KiB 对齐的
+          # .so（UnsatisfiedLinkError → 扫码全灭）。与 verify-dist.mjs 的纯 Node
+          # ELF64 parser 同构，这里用 runner 自带 python3 直接解 APK。
+          python3 - <<'PY_EOF'
+          import struct, sys, zipfile
+
+          APK_MIN_ALIGN = 16384
+          REQUIRED = (
+              "lib/arm64-v8a/libtransfer_engine.so",
+              "lib/arm64-v8a/libairferry_zxing.so",
+          )
+          zf = zipfile.ZipFile("app/build/outputs/apk/release/app-release.apk")
+          failed = []
+          for name in REQUIRED:
+              try:
+                  data = zf.read(name)
+              except KeyError:
+                  failed.append(f"{name}: missing from APK")
+                  continue
+              if data[:4] != b"\x7fELF" or data[4] != 2:
+                  failed.append(f"{name}: not an ELF64 binary")
+                  continue
+              e_phoff = struct.unpack_from("<Q", data, 32)[0]
+              e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+              min_align = None
+              for i in range(e_phnum):
+                  ph = e_phoff + i * e_phentsize
+                  if struct.unpack_from("<I", data, ph)[0] != 1:  # PT_LOAD
+                      continue
+                  align = struct.unpack_from("<Q", data, ph + 48)[0]
+                  if min_align is None or align < min_align:
+                      min_align = align
+              if min_align is None:
+                  failed.append(f"{name}: no PT_LOAD segments")
+              elif min_align < APK_MIN_ALIGN:
+                  failed.append(f"{name}: min PT_LOAD p_align {min_align} < {APK_MIN_ALIGN}")
+              else:
+                  print(f"OK {name}: min PT_LOAD p_align = {min_align} (>= {APK_MIN_ALIGN})")
+          if failed:
+              print("FAIL:", file=sys.stderr)
+              for item in failed:
+                print(f"  {item}", file=sys.stderr)
+              sys.exit(1)
+          PY_EOF
 
       - name: Upload Android APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -225,6 +348,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # NuGet 缓存（与 windows.yml 同策略）：dotnet restore/test 的包下载是大头，
+      # 命中时跳过重复还原。
+      - name: Cache NuGet packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('apps/windows/**/*.csproj') }}
+          restore-keys: ${{ runner.os }}-nuget-
 
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:

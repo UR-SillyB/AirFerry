@@ -1,0 +1,5 @@
+# Single-file receiver build output (apps/web/dist-receiver-standalone/).
+# The root .gitignore covers dist/, dist-receiver/ and dist-standalone/; this
+# nested file keeps the 2.0 receiver single-file artifact out of git the same
+# way (nested .gitignore is honoured by git).
+dist-receiver-standalone/

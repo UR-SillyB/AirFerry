@@ -27,6 +27,38 @@ class IngestStatusTest {
     }
 
     @Test
+    fun acceptedRootRefreshesFrozenManifestWithoutDiscardingDuplicateFrames() {
+        var reads = 0
+        var accepted = true
+        var symbolSize = 1400
+        val manager = ReceiverSessionManager(
+            createReceiver = { 1L },
+            ingestReceiver = { _, _ -> if (accepted) 2L else 0L },
+            readSnapshot = {
+                reads++
+                """{"meta_confirmed":true,"symbol_size":$symbolSize,"entries":[{"path":"test.bin"}]}"""
+            }
+        )
+        val root = byteArrayOf(0x41, 0x46, 2, 1)
+        manager.ingest(root)
+        assertEquals("test.bin", manager.fileName())
+        assertEquals(1400, manager.symbolSizeBytes())
+        accepted = false
+        manager.ingest(root)
+        manager.snapshot()
+        assertEquals(1, reads)
+        accepted = true
+        manager.ingest(byteArrayOf(0x41, 0x46, 2, 3))
+        manager.snapshot()
+        assertEquals(1, reads)
+        symbolSize = 1432
+        manager.ingest(root)
+        assertEquals("test.bin", manager.fileName())
+        assertEquals(1432, manager.symbolSizeBytes())
+        assertEquals(2, reads)
+    }
+
+    @Test
     fun destroyedManagerCannotBeResumed() {
         val manager = ReceiverSessionManager()
         manager.destroy()

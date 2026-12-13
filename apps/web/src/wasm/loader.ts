@@ -29,6 +29,9 @@ import init, {
   encode_qr,
   encode_chunk_balanced,
   plan_chunks,
+  raw_pass_codes,
+  cache_budget,
+  recommended_chunk_raw_size,
 } from "@airferry-wasm/transfer_engine.js"
 import wasmUrl from "@airferry-wasm/transfer_engine_bg.wasm?url"
 import { base64ToBuffer } from "./base64"
@@ -97,4 +100,7 @@ export {
   encode_qr,
   encode_chunk_balanced,
   plan_chunks,
+  raw_pass_codes,
+  cache_budget,
+  recommended_chunk_raw_size,
 }

@@ -10,6 +10,8 @@
 #include "airferry_zxing_core.h"
 
 namespace {
+// A miss clears the hint so a new layout or carrier can lock immediately.
+thread_local int last_grid_side = 0;
 
 struct PinnedY {
     JNIEnv* env;
@@ -90,6 +92,20 @@ void WriteBbox(JNIEnv* env, jintArray target, const AirFerryZxing::Bbox& bbox)
 
 extern "C" {
 
+JNIEXPORT jint JNICALL
+Java_com_airferry_app_scan_ZxingDecoder_track(
+    JNIEnv* env, jobject, jintArray state, jint op, jint count)
+{
+    constexpr jsize words = static_cast<jsize>(AirFerryZxing::TrackingWords);
+    if (!state || env->GetArrayLength(state) != words) return -1;
+    std::array<jint, words> values{};
+    env->GetIntArrayRegion(state, 0, words, values.data());
+    if (env->ExceptionCheck()) return -1;
+    const auto result = AirFerryZxing::TrackTiles(values.data(), words, op, count);
+    if (result >= 0) env->SetIntArrayRegion(state, 0, words, values.data());
+    return result;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_airferry_app_scan_ZxingDecoder_decodeY(
     JNIEnv* env, jobject, jbyteArray y_plane, jint width, jint height, jint row_stride)
@@ -164,9 +180,11 @@ Java_com_airferry_app_scan_ZxingDecoder_decodeMultiY(
     try {
         auto pinned = PinY(env, y_plane, width, height, row_stride);
         if (!pinned) return nullptr;
-        return ToJavaMulti(env, AirFerryZxing::DecodeMultiFull(
+        auto results = AirFerryZxing::DecodeMultiFull(
             reinterpret_cast<const uint8_t*>(pinned->bytes), pinned->len,
-            width, height, row_stride));
+            width, height, row_stride);
+        last_grid_side = results.empty() ? 0 : results.front().grid_side;
+        return ToJavaMulti(env, results);
     } catch (...) {
         return nullptr;
     }
@@ -194,7 +212,9 @@ Java_com_airferry_app_scan_ZxingDecoder_decodeMultiYTracked(
                     reinterpret_cast<const uint8_t*>(pinned->bytes), pinned->len,
                     width, height, row_stride,
                     reinterpret_cast<const int32_t*>(hint_values),
-                    static_cast<size_t>(hint_count), margin_fraction);
+                    static_cast<size_t>(hint_count), margin_fraction,
+                    hint_count >= 6 ? last_grid_side : 0);
+                last_grid_side = results.empty() ? 0 : results.front().grid_side;
             }
         } catch (...) {
             env->ReleaseIntArrayElements(hints, hint_values, JNI_ABORT);

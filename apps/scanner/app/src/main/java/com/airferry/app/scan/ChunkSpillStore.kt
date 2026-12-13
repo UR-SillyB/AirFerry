@@ -157,12 +157,17 @@ class ChunkSpillStore(
         size: Long,
         destination: File,
         bufferSize: Int = 1024 * 1024,
+        onSha256Hex: ((String) -> Unit)? = null,
     ): Boolean {
         requireOpen()
         if (offset < 0 || size < 0 || bufferSize <= 0) return false
+        if (size == 0L) {
+            destination.parentFile?.mkdirs()
+            if (!destination.createNewFile()) return false
+            onSha256Hex?.invoke("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            return true
+        }
         if (!path.isFile && raf == null) return false
-        // Same read-write rationale as [readRange]: the cached handle must
-        // stay writable for subsequent chunk spills.
         val f = raf ?: try {
             RandomAccessFile(path, "rw").also { raf = it }
         } catch (_: Exception) {
@@ -172,11 +177,12 @@ class ChunkSpillStore(
         destination.parentFile?.mkdirs()
         var createdDestination = false
         return try {
-            // Never truncate caller data. Callers normally use UUID temp
-            // names, but this primitive must still fail closed on collision.
             if (!destination.createNewFile()) return false
             createdDestination = true
             f.seek(offset)
+            val digest = if (onSha256Hex != null) {
+                java.security.MessageDigest.getInstance("SHA-256")
+            } else null
             FileOutputStream(destination, false).use { out ->
                 val buffer = ByteArray(
                     minOf(bufferSize.toLong(), size.coerceAtLeast(1L)).toInt()
@@ -187,11 +193,16 @@ class ChunkSpillStore(
                     val n = f.read(buffer, 0, want)
                     if (n <= 0) throw java.io.EOFException("spill range truncated")
                     out.write(buffer, 0, n)
+                    digest?.update(buffer, 0, n)
                     remaining -= n.toLong()
                 }
                 out.fd.sync()
             }
-            destination.isFile && destination.length() == size
+            if (!destination.isFile || destination.length() != size) return false
+            if (digest != null) {
+                onSha256Hex?.invoke(digest.digest().joinToString("") { "%02x".format(it) })
+            }
+            true
         } catch (e: Exception) {
             android.util.Log.w("ChunkSpillStore", "copyRangeToFile failed", e)
             if (createdDestination) destination.delete()

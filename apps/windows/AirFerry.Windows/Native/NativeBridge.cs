@@ -63,6 +63,15 @@ internal static class NativeBridge
         EntryPoint = "airferry_receiver_create")]
     public static extern IntPtr ReceiverCreate(ulong sidLo, ulong sidHi);
 
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_receiver_set_storage")]
+    public static extern int ReceiverSetStorage(IntPtr handle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string directory, ulong free);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_receiver_discard_equations")]
+    public static extern int ReceiverDiscardEquations(IntPtr handle);
+
     /// <summary>
     /// Destroy a receiver. <see cref="IntPtr.Zero"/> is a no-op. After this
     /// returns the handle is invalid and must not be reused.
@@ -134,6 +143,16 @@ internal static class NativeBridge
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
         EntryPoint = "airferry_receiver_assemble_chunk")]
     public static extern int ReceiverAssembleChunk(IntPtr handle, uint index, out IntPtr outBuf, out nuint outLen);
+
+    /// <summary>Atomically take and evict completed chunk <paramref name="index"/>.</summary>
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_receiver_take_chunk")]
+    public static extern int ReceiverTakeChunk(IntPtr handle, uint index, out IntPtr outBuf, out nuint outLen);
+
+    /// <summary>Adaptive chunk raw size aligned to total transfer size.</summary>
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_recommended_chunk_raw_size")]
+    public static extern uint RecommendedChunkRawSize(ulong totalRawSize);
 
     /// <summary>
     /// Index of the chunk completed by the most recent ChunkReady frame, or -1.
@@ -283,4 +302,5 @@ internal static class NativeBridge
     public const uint NativeAbiVersion2 = 2;
     /// <summary>Bounded-memory incremental final-verification ABI.</summary>
     public const uint NativeAbiVersion3 = 3;
+    public const uint NativeAbiVersion4 = 4;
 }

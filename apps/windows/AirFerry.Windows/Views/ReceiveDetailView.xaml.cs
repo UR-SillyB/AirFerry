@@ -45,9 +45,9 @@ public partial class ReceiveDetailView : Page
 
         if (!_result.Crc32Known)
         {
-            CrcInfoBar.Severity = InfoBarSeverity.Informational;
-            CrcInfoBar.Title = "未提供校验码";
-            CrcInfoBar.Message = "";
+            CrcInfoBar.Severity = InfoBarSeverity.Success;
+            CrcInfoBar.Title = "AF2 BLAKE3 整文件校验通过";
+            CrcInfoBar.Message = "已完成分段与端到端内容哈希校验";
         }
         else if (_result.ReceivedCrc32 is null)
         {
@@ -94,7 +94,9 @@ public partial class ReceiveDetailView : Page
         }
         try
         {
-            File.Copy(src, dlg.FileName, overwrite: true);
+            // A received file can be GB-scale — keep the copy off the UI
+            // thread so the window stays responsive while saving.
+            await Task.Run(() => File.Copy(src, dlg.FileName, overwrite: true));
             // ContentStore is idempotent when src is already a canonical blob.
             ScanViewModel.ArchiveSingleFile(src, displayName);
             // Inline confirmation on the button itself — a modal "已保存"

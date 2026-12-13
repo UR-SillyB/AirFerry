@@ -105,6 +105,10 @@ internal static class ScreenNative
     [DllImport("user32.dll")]
     public static extern bool IsWindow(IntPtr hWnd);
 
+    /// <summary>True when the window is minimized (iconic).</summary>
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
@@ -167,6 +171,21 @@ internal static class ScreenNative
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    // --- winmm (1 ms multimedia timer resolution for accurate 60 fps throttling) ---
+    [DllImport("winmm.dll")]
+    public static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    public static extern uint timeEndPeriod(uint uPeriod);
+
+    // --- kernel32: keep screen & system awake during active scanning ---
+    public const uint ES_CONTINUOUS = 0x80000000;
+    public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+    public const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
+    [DllImport("kernel32.dll")]
+    public static extern uint SetThreadExecutionState(uint esFlags);
 
     /// <summary>
     /// Visible bounds of a window excluding the DWM shadow and invisible

@@ -1,14 +1,19 @@
-use crate::{ObjectMeta, Result, Symbol};
+use crate::{ObjectMeta, Result, Symbol, SymbolId};
 use raptorq::{EncodingPacket, PayloadId, SourceBlockDecoder};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Per-source-block reconstruction state.
-struct BlockState {
-    decoder: SourceBlockDecoder,
-    decoded: Option<Vec<u8>>,
-    /// Mirror the upstream decoder's private ESI set so callers can distinguish
-    /// a genuinely new equation from a camera re-reading the same displayed QR.
-    seen_esi: HashSet<u32>,
+enum BlockState {
+    Receiving {
+        // Before K equations, keep the original owned packets. The upstream
+        // solver cannot return a result yet and would hide this state.
+        pending: Vec<EncodingPacket>,
+        decoder: Option<Box<SourceBlockDecoder>>,
+        /// Mirror the upstream ESI set to distinguish novel equations from repeats.
+        seen_esi: HashSet<u32>,
+    },
+    Decoded(Vec<u8>),
 }
 
 /// RaptorQ decoder for a single object.
@@ -32,17 +37,43 @@ impl Decoder {
         k.saturating_add((k / 4).max(64))
     }
 
+    /// Estimate the retained memory to reserve for an object with validated metadata.
+    /// Charge the full accepted payload and an allowance per symbol for both ESI
+    /// sets, packet storage and allocation overhead. Reconstructed blocks replace
+    /// their packet state. Temporary RaptorQ solver and output buffers are separate.
+    pub fn estimated_retained_bytes(meta: &ObjectMeta) -> u64 {
+        const PER_SYMBOL_OVERHEAD: u64 = 128;
+        let bytes_per_symbol = u64::from(meta.symbol_size) + PER_SYMBOL_OVERHEAD;
+        // The sender also uses this estimate for playlist selection. Fixed
+        // conservative allowances keep native and wasm32 schedules identical.
+        const BLOCK_BYTES: u64 = 512;
+        const DECODER_BYTES: u64 = 256;
+        debug_assert!(
+            size_of::<BlockState>() + size_of::<crate::SourceBlockMeta>() <= BLOCK_BYTES as usize
+        );
+        debug_assert!(size_of::<Self>() <= DECODER_BYTES as usize);
+        DECODER_BYTES
+            + meta
+                .blocks
+                .iter()
+                .map(|block| {
+                    BLOCK_BYTES
+                        + u64::from(Self::symbol_budget(block.num_source_symbols))
+                            * bytes_per_symbol
+                })
+                .sum::<u64>()
+    }
+
     /// Create a decoder from object metadata (typically received out-of-band
     /// via the first QR frame's header, or reconstructed from a resume file).
     pub fn new(meta: ObjectMeta) -> Result<Self> {
         meta.validate().map_err(crate::Error::InvalidObjectMeta)?;
-        let oti = meta.oti();
         let blocks = meta
             .blocks
             .iter()
-            .map(|b| BlockState {
-                decoder: SourceBlockDecoder::new(b.sbn as u8, &oti, b.block_length),
-                decoded: None,
+            .map(|_| BlockState::Receiving {
+                pending: Vec::new(),
+                decoder: None,
                 seen_esi: HashSet::new(),
             })
             .collect();
@@ -52,6 +83,41 @@ impl Decoder {
     #[inline]
     pub fn meta(&self) -> &ObjectMeta {
         &self.meta
+    }
+
+    /// Read-only access to equations still owned by the pre-solver buffer.
+    fn pending(&self, block: usize) -> Option<&[EncodingPacket]> {
+        match self.blocks.get(block)? {
+            BlockState::Receiving { decoder: None, pending, .. } => Some(pending),
+            _ => None,
+        }
+    }
+
+    pub fn pending_len(&self, block: usize) -> Option<usize> {
+        Some(self.pending(block)?.len())
+    }
+
+    pub fn last_pending(&self, block: usize) -> Option<&EncodingPacket> {
+        self.pending(block)?.last()
+    }
+
+    /// Collect replayable pending packets across all source blocks when every
+    /// incomplete block is still below K (before the solver owns equations).
+    /// Returns `None` if any block already handed equations to its solver, if
+    /// any block is already decoded (partial decode), or if no packets exist.
+    pub fn pending_packets(&self) -> Option<Vec<&EncodingPacket>> {
+        let mut out = Vec::new();
+        for block in &self.blocks {
+            match block {
+                BlockState::Receiving {
+                    pending,
+                    decoder: None,
+                    ..
+                } => out.extend(pending.iter()),
+                _ => return None,
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// Number of distinct symbols received so far for block `sbn`.
@@ -64,7 +130,7 @@ impl Decoder {
         // we report K once the block is decoded, else None.
         let b = self.blocks.get(sbn as usize)?;
         let k = self.meta.blocks[sbn as usize].num_source_symbols;
-        if b.decoded.is_some() {
+        if matches!(b, BlockState::Decoded(_)) {
             Some(k)
         } else {
             None
@@ -85,7 +151,16 @@ impl Decoder {
     /// duplicates, malformed symbols, and symbols targeting an already-decoded
     /// block; those frames must not inflate progress or throughput counters.
     pub fn add_symbol_with_novelty(&mut self, symbol: &Symbol) -> Result<(bool, bool)> {
-        let sbn = symbol.id.sbn as usize;
+        self.add_payload(symbol.id, Cow::Borrowed(&symbol.data))
+    }
+
+    /// Consume a wire payload directly. No additional symbol buffer is needed.
+    pub fn add_owned_symbol(&mut self, symbol: Symbol) -> Result<(bool, bool)> {
+        self.add_payload(symbol.id, Cow::Owned(symbol.data))
+    }
+
+    fn add_payload(&mut self, id: SymbolId, data: Cow<'_, [u8]>) -> Result<(bool, bool)> {
+        let sbn = id.sbn as usize;
         if sbn >= self.blocks.len() {
             // Same class as the out-of-range ESI / wrong-symbol-size drops
             // below: a hostile or corrupt coordinate, not an unusable decoder.
@@ -101,47 +176,86 @@ impl Decoder {
         // an out-of-range slice. A fountain code just needs other symbols, so
         // silently ignoring a malformed one is safe. This guards both the live
         // path and the cache-replay path (which also calls add_symbol).
-        if symbol.id.esi >= (1 << 24) || symbol.data.len() != self.meta.symbol_size as usize {
+        if id.esi >= (1 << 24) || data.len() != self.meta.symbol_size as usize {
             return Ok((self.is_complete(), false));
         }
         let block = &mut self.blocks[sbn];
-        if block.decoded.is_some() {
-            // Already reconstructed; ignore further symbols for this block.
+        let BlockState::Receiving {
+            decoder,
+            pending,
+            seen_esi,
+        } = block
+        else {
             return Ok((self.is_complete(), false));
-        }
-        if block.seen_esi.contains(&symbol.id.esi) {
-            return Ok((self.is_complete(), false));
-        }
+        };
         let k = self.meta.blocks[sbn].num_source_symbols;
         let limit = Self::symbol_budget(k);
-        if block.seen_esi.len() >= limit as usize {
-            return Err(crate::Error::SymbolBudgetExceeded {
-                sbn: symbol.id.sbn,
-                limit,
-            });
+        if seen_esi.len() >= limit as usize {
+            if seen_esi.contains(&id.esi) {
+                return Ok((self.is_complete(), false));
+            }
+            return Err(crate::Error::SymbolBudgetExceeded { sbn: id.sbn, limit });
         }
-        block.seen_esi.insert(symbol.id.esi);
-        // `SourceBlockDecoder::decode` both ingests the packet and attempts
-        // reconstruction in one call (it is safe to call repeatedly; it keeps
-        // all previously-seen symbols internally and re-runs the solver).
-        let pkt = EncodingPacket::new(
-            PayloadId::new(symbol.id.sbn as u8, symbol.id.esi),
-            symbol.data.clone(),
-        );
-        if let Some(result) = block.decoder.decode(std::iter::once(pkt)) {
-            block.decoded = Some(result);
+        if !seen_esi.insert(id.esi) {
+            return Ok((self.is_complete(), false));
+        }
+        let pkt = EncodingPacket::new(PayloadId::new(id.sbn as u8, id.esi), data.into_owned());
+        let result = if let Some(solver) = decoder {
+            solver.decode(std::iter::once(pkt))
+        } else {
+            pending.push(pkt);
+            if pending.len() < k as usize {
+                return Ok((false, true));
+            }
+            let oti = self.meta.oti();
+            let packets = std::mem::take(pending);
+            // K distinct systematic ESIs form a permutation. Only a single
+            // sub-block has the same byte layout as the source symbols.
+            if oti.sub_blocks() == 1
+                && packets
+                    .iter()
+                    .all(|p| p.payload_id().encoding_symbol_id() < k)
+            {
+                let t = self.meta.symbol_size as usize;
+                let mut out = vec![0; packets.len() * t];
+                for p in packets {
+                    let start = p.payload_id().encoding_symbol_id() as usize * t;
+                    out[start..start + t].copy_from_slice(p.data());
+                }
+                Some(out)
+            } else {
+                let mut solver = Box::new(SourceBlockDecoder::new(
+                    id.sbn as u8,
+                    &oti,
+                    self.meta.blocks[sbn].block_length,
+                ));
+                let result = solver.decode(packets);
+                if result.is_none() {
+                    *decoder = Some(solver);
+                }
+                result
+            }
+        };
+        if let Some(result) = result {
+            // Keep only the recovered bytes while other blocks/chunks continue.
+            *block = BlockState::Decoded(result);
         }
         Ok((self.is_complete(), true))
     }
 
     /// True once every source block has been reconstructed.
     pub fn is_complete(&self) -> bool {
-        self.blocks.iter().all(|b| b.decoded.is_some())
+        self.blocks
+            .iter()
+            .all(|b| matches!(b, BlockState::Decoded(_)))
     }
 
     /// Number of source blocks fully reconstructed.
     pub fn decoded_block_count(&self) -> usize {
-        self.blocks.iter().filter(|b| b.decoded.is_some()).count()
+        self.blocks
+            .iter()
+            .filter(|b| matches!(b, BlockState::Decoded(_)))
+            .count()
     }
 
     /// Reassemble the original object. Returns `None` until complete.
@@ -151,10 +265,26 @@ impl Decoder {
         }
         let mut out = Vec::with_capacity(self.meta.transfer_length as usize);
         for b in &self.blocks {
-            out.extend_from_slice(b.decoded.as_ref().unwrap());
+            if let BlockState::Decoded(bytes) = b {
+                let remaining = self.meta.transfer_length as usize - out.len();
+                out.extend_from_slice(&bytes[..remaining.min(bytes.len())]);
+            }
         }
-        out.truncate(self.meta.transfer_length as usize);
         Some(out)
+    }
+
+    /// Take the recovered single block directly, including for a padded tail.
+    pub fn into_bytes(mut self) -> Option<Vec<u8>> {
+        if self.blocks.len() != 1 {
+            return self.assemble();
+        }
+        match self.blocks.pop()? {
+            BlockState::Decoded(mut bytes) => {
+                bytes.truncate(self.meta.transfer_length as usize);
+                Some(bytes)
+            }
+            BlockState::Receiving { .. } => None,
+        }
     }
 }
 
@@ -217,6 +347,26 @@ mod tests {
     }
 
     #[test]
+    fn pending_log_survives_duplicates_and_reversed_padded_sources() {
+        let data = random_data(30_001);
+        let enc = Encoder::new(&data, Config::default()).unwrap();
+        let mut dec = Decoder::new(enc.meta().clone()).unwrap();
+        assert!(dec.pending_packets().is_none());
+        let mut sources = enc.source_symbols(0).unwrap();
+        let last = sources.remove(0);
+        for s in sources.iter().rev() {
+            assert_eq!(dec.add_symbol_with_novelty(s).unwrap(), (false, true));
+            assert_eq!(dec.add_symbol_with_novelty(s).unwrap(), (false, false));
+        }
+        let pending = dec.pending_packets().unwrap();
+        assert_eq!(pending.len(), sources.len());
+        assert_eq!(pending[0].data(), sources.last().unwrap().data);
+        assert_eq!(dec.add_owned_symbol(last).unwrap(), (true, true));
+        assert!(dec.pending_packets().is_none());
+        assert_eq!(dec.into_bytes().unwrap(), data);
+    }
+
+    #[test]
     fn decodes_lossless() {
         let data = random_data(70_000);
         let got = encode_decode(&data, 0, false, false).unwrap();
@@ -253,7 +403,10 @@ mod tests {
         // Seed only the wrapper's hostile-input ledger: this models an upstream
         // decoder that has retained the maximum allowed non-decodable equations
         // without relying on a particular RaptorQ rank outcome in the test.
-        dec.blocks[0].seen_esi.extend(0..limit);
+        let BlockState::Receiving { seen_esi, .. } = &mut dec.blocks[0] else {
+            panic!("fresh block must be receiving");
+        };
+        seen_esi.extend(0..limit);
         let extra = Symbol::new(0, k + limit, vec![0; 1024]);
         assert!(matches!(
             dec.add_symbol_with_novelty(&extra),
@@ -291,6 +444,9 @@ mod tests {
         assert!(!novel, "a dropped symbol must not inflate progress");
 
         // The previously accepted symbol is still there.
-        assert!(dec.blocks[0].seen_esi.contains(&good.id.esi));
+        assert!(matches!(
+            &dec.blocks[0],
+            BlockState::Receiving { seen_esi, .. } if seen_esi.contains(&good.id.esi)
+        ));
     }
 }

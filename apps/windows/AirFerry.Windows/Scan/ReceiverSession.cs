@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -25,11 +27,21 @@ namespace AirFerry.Windows.Scan;
 /// </remarks>
 public sealed class ReceiverSession : IDisposable
 {
+    private static readonly long SnapshotTtlTicks = Stopwatch.Frequency * 150 / 1000;
+
     private readonly object _gate = new();
     private IntPtr _handle = IntPtr.Zero;
     private bool _initialized;
     private bool _destroyed;
     private Snapshot? _cachedSnapshot;
+    private long _cachedSnapshotTicks;
+    /// <summary>
+    /// A8 circuit breaker: once the native <c>ReceiverCreate</c> has returned
+    /// NULL, stop retrying the allocation on EVERY ingested frame (a wedged
+    /// OOM/ABI failure would otherwise spin a fresh native attempt per frame
+    /// forever). Latched until the session is disposed/replaced.
+    /// </summary>
+    private bool _createCircuitOpen;
 
     public bool IsInitialized { get { lock (_gate) return _initialized; } }
     /// <summary>Estimated total symbols from the locked transfer (0 before ROOT).</summary>
@@ -104,13 +116,9 @@ public sealed class ReceiverSession : IDisposable
                 return null;
             }
 
-            if (!_initialized)
+            if (!_initialized && !TryCreateReceiver())
             {
-                CreateReceiver();
-                if (!_initialized)
-                {
-                    return null;
-                }
+                return null;
             }
 
             ulong word = NativeBridge.ReceiverIngest(_handle, frameBytes, (nuint)frameBytes.Length);
@@ -121,13 +129,14 @@ public sealed class ReceiverSession : IDisposable
             }
             IngestStatus s = status.Value;
 
-            if (s.Relocked)
+            bool isControlRoot = frameBytes.Length >= 4 && frameBytes[3] is 1 or 4 or 5;
+            if (s.Relocked || s.ManifestReady ||
+                (s.Accepted && (isControlRoot || _cachedSnapshot is { MetaConfirmed: false })))
             {
-                // A foreign transfer owns the session: clear the stale snapshot
-                // cache. (Never infer this from Accepted && ReceivedSymbols == 0
-                // — that signature also matches the first accepted META of a
-                // §12-resumed session.)
+                // An accepted AF2 ROOT (1), CONTROL_BUNDLE (4), or INLINE_SMALL (5)
+                // can switch broadcast instances or confirm metadata immediately.
                 _cachedSnapshot = null;
+                _cachedSnapshotTicks = 0;
             }
 
             return s;
@@ -139,6 +148,50 @@ public sealed class ReceiverSession : IDisposable
         _handle = NativeBridge.ReceiverCreate(0, 0);
         _initialized = _handle != IntPtr.Zero;
         _cachedSnapshot = null;
+        if (!_initialized) return;
+        try
+        {
+            string root = Directory.CreateDirectory(DurablePaths.Root).FullName;
+            long free = new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace;
+            if (NativeBridge.ReceiverSetStorage(_handle, root, (ulong)free) != 1)
+                Debug.WriteLine("[ReceiverSession] symbol journal unavailable");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            Debug.WriteLine($"[ReceiverSession] storage estimate unavailable: {e.Message}");
+        }
+    }
+
+    public void DiscardEquations()
+    {
+        lock (_gate)
+        {
+            if (_initialized && _handle != IntPtr.Zero)
+                NativeBridge.ReceiverDiscardEquations(_handle);
+        }
+    }
+
+    /// <summary>
+    /// Creates the native receiver with the A8 circuit breaker: a failed
+    /// creation latches <see cref="_createCircuitOpen"/> so later frames do
+    /// not retry the allocation indefinitely. Callers hold <see cref="_gate"/>.
+    /// </summary>
+    private bool TryCreateReceiver()
+    {
+        if (_createCircuitOpen)
+        {
+            return false;
+        }
+        CreateReceiver();
+        if (_initialized)
+        {
+            return true;
+        }
+        _createCircuitOpen = true;
+        System.Diagnostics.Debug.WriteLine(
+            "[ReceiverSession] native ReceiverCreate returned NULL; " +
+            "ingest creation circuit-broken for this session");
+        return false;
     }
 
     /// <summary>Verify a staged raw chunk against the ROOT-bound Manifest table (§11).</summary>
@@ -196,6 +249,10 @@ public sealed class ReceiverSession : IDisposable
             {
                 CreateReceiver();
             }
+            if (!_initialized && !TryCreateReceiver())
+            {
+                return false;
+            }
             if (!_initialized || _handle == IntPtr.Zero || rootFrameBytes is null || completedIndices is null)
             {
                 return false;
@@ -203,7 +260,11 @@ public sealed class ReceiverSession : IDisposable
             bool resumed = NativeBridge.ReceiverResume(
                 _handle, rootFrameBytes, (nuint)rootFrameBytes.Length,
                 completedIndices, (nuint)completedIndices.Length) == 1;
-            if (resumed) _cachedSnapshot = null;
+            if (resumed)
+            {
+                _cachedSnapshot = null;
+                _cachedSnapshotTicks = 0;
+            }
             return resumed;
         }
     }
@@ -265,16 +326,15 @@ public sealed class ReceiverSession : IDisposable
     // The former 16 per-field P/Invoke getters were folded into ONE
     // `airferry_receiver_snapshot_json` call (native ABI v2). The public
     // per-field methods below keep their shapes so callers are unchanged, but
-    // read a cached snapshot: snapshot fields are immutable once
-    // `meta_confirmed` is true, so the cache refreshes only until confirmation
-    // and freezes afterwards — one P/Invoke + one JSON parse per session
-    // instead of 16 per UI refresh.
+    // read a cached snapshot after ManifestReady. An accepted ROOT also
+    // invalidates this cache when a sender changes broadcast instances.
 
     /// <summary>Parsed <c>ReceiverSnapshotV2</c> fields.</summary>
     public sealed class Snapshot
     {
         public bool MetaConfirmed;
         public string TransferIdHex = "";
+        public string DisplayName = "文件传输";
         public string ContentIdHex = "";
         public ulong TotalRawSize;
         public uint EntryCount;
@@ -304,9 +364,17 @@ public sealed class ReceiverSession : IDisposable
             // the AF2 snapshot merely means the ROOT locked — freezing there
             // (a v1-era refactor) pins Entries = [] for the whole session and
             // staging falls back to one nameless concatenated file.
-            if (_cachedSnapshot is { MetaConfirmed: true, Entries.Count: > 0 } cached)
+            if (_cachedSnapshot is { } cached)
             {
-                return cached;
+                if (cached.MetaConfirmed && cached.Entries.Count > 0)
+                {
+                    return cached;
+                }
+                if (_cachedSnapshotTicks != 0 &&
+                    Stopwatch.GetTimestamp() - _cachedSnapshotTicks < SnapshotTtlTicks)
+                {
+                    return cached;
+                }
             }
             IntPtr ptr = NativeBridge.ReceiverSnapshotJson(_handle);
             if (ptr == IntPtr.Zero)
@@ -350,7 +418,12 @@ public sealed class ReceiverSession : IDisposable
                     }
                     snap.Entries = list;
                 }
+                var files = snap.Entries.Where(e => e.Kind != 3).ToList();
+                if (files.Count == 1) snap.DisplayName = files[0].SavePath;
+                else if (files.Count > 1) snap.DisplayName = $"多文件传输包 ({files.Count} 项)";
+                else if (snap.EntryCount > 1) snap.DisplayName = $"多文件传输包 ({snap.EntryCount} 项)";
                 _cachedSnapshot = snap;
+                _cachedSnapshotTicks = Stopwatch.GetTimestamp();
                 return snap;
             }
             catch (Exception ex) when (ex is System.Text.Json.JsonException
@@ -375,15 +448,7 @@ public sealed class ReceiverSession : IDisposable
         catch (FormatException) { return Array.Empty<byte>(); }
     }
 
-    public string FileName()
-    {
-        var snap = GetSnapshot();
-        var nonDir = snap.Entries.Where(e => e.Kind != 3).ToList();
-        if (nonDir.Count == 1) return nonDir[0].SavePath;
-        if (nonDir.Count > 1) return $"多文件传输包 ({nonDir.Count} 项)";
-        if (snap.EntryCount > 1) return $"多文件传输包 ({snap.EntryCount} 项)";
-        return "文件传输";
-    }
+    public string FileName() => GetSnapshot().DisplayName;
     public ulong FileSize() => GetSnapshot().TotalRawSize;
     public bool IsSegmented() => GetSnapshot().ChunkCount > 1;
     public uint SegmentIndex() => 0u;
@@ -492,22 +557,66 @@ public sealed class ReceiverSession : IDisposable
     /// Drain the chunk completed by the frame just ingested: hand it to
     /// <paramref name="sink"/> and evict it from native memory (bounded-memory
     /// ledger). Call on the ingest thread right after Ingest reported
-    /// ChunkReady. The gate Monitor is reentrant, so the nested
-    /// snapshot/chunk calls under the same gate are safe.
+    /// ChunkReady.
     /// </summary>
-    public bool DrainLastChunk(Action<int, int, byte[]> sink)
+    /// <remarks>
+    /// P1 (audit round 2): <see cref="_gate"/> is held ONLY to lift
+    /// (index, chunkRawSize, bytes) out of native state — the sink (an
+    /// 8 MiB spill pwrite+fsync plus ledger commit) runs OUTSIDE the gate so
+    /// the ~7 Hz UI progress poll (Progress/FileName/… take this same gate)
+    /// never queues behind chunk disk I/O. The gate Monitor is reentrant, so
+    /// the nested snapshot/chunk calls inside the lift stay safe.
+    /// After the sink succeeds the gate is re-acquired and ForgetChunk runs
+    /// ONLY while the session is still the same live handle — a teardown or
+    /// replacement during the I/O makes eviction moot (the chunk is already
+    /// durable), and native calls on a destroyed handle would be UB.
+    /// </remarks>
+    public byte[]? TakeChunk(uint index)
     {
         lock (_gate)
         {
-            int index = LastChunkIndex();
+            if (!_initialized) return null;
+            int ok = NativeBridge.ReceiverTakeChunk(_handle, index, out IntPtr buf, out nuint len);
+            if (ok == 0 || buf == IntPtr.Zero || len == 0) return null;
+            if (len > int.MaxValue)
+            {
+                NativeBridge.BufferFree(buf, len);
+                return null;
+            }
+            try
+            {
+                byte[] data = new byte[(int)len];
+                Marshal.Copy(buf, data, 0, (int)len);
+                return data;
+            }
+            finally
+            {
+                NativeBridge.BufferFree(buf, len);
+            }
+        }
+    }
+
+    public bool DrainLastChunk(Action<int, int, byte[]> sink)
+    {
+        int index;
+        int chunkRawSize;
+        byte[] bytes;
+        lock (_gate)
+        {
+            index = LastChunkIndex();
             if (index < 0) return false;
             uint rawSize = GetSnapshot().ChunkRawSize;
             if (rawSize == 0 || rawSize > int.MaxValue) return false;
-            byte[]? bytes = AssembleChunk((uint)index);
-            if (bytes is null) return false;
-            sink(index, (int)rawSize, bytes);
-            return ForgetChunk((uint)index);
+            byte[]? data = TakeChunk((uint)index);
+            if (data is null) return false;
+            chunkRawSize = (int)rawSize;
+            bytes = data;
         }
+
+        // Disk I/O (spill pwrite+fsync + ledger commit) runs OUTSIDE _gate;
+        // TakeChunk already evicted completed_chunks atomically.
+        sink(index, chunkRawSize, bytes);
+        return true;
     }
 
     /// <summary>This object's transmitted payload length.</summary>

@@ -9,7 +9,7 @@
     <LangVersion>latest</LangVersion>
     <!-- Version mirrors apps/web/package.json, apps/scanner build.gradle.kts,
          and Cargo.toml workspace version — keep all four in sync. -->
-    <Version>1.2.7</Version>
+    <Version>2.0.0</Version>
     <AssemblyName>AirFerry</AssemblyName>
     <RootNamespace>AirFerry.Windows</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -33,10 +33,12 @@
 
   <ItemGroup>
     <!-- Camera + capture-card capture via OpenCV's DirectShow/Media Foundation
-         backends. OpenCvSharp4.runtime.win brings the native OpenCV DLLs. -->
+         backends. OpenCvSharp4.runtime.win brings the native OpenCV DLLs.
+         (A7: the redundant OpenCvSharp4.windows metapackage reference was
+         removed — OpenCvSharp4 + OpenCvSharp4.runtime.win is the complete,
+         non-duplicated set.) -->
     <PackageReference Include="OpenCvSharp4" Version="4.9.0.20240103" />
     <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.9.0.20240103" />
-    <PackageReference Include="OpenCvSharp4.windows" Version="4.9.0.20240103" />
     <!-- DirectShow video-input device enumeration (webcams + USB/HDMI capture
          cards are the same FilterCategory.VideoInputDevice). -->
     <PackageReference Include="DirectShowLib.Standard" Version="1.0.0" />

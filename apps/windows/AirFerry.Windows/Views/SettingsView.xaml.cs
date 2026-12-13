@@ -28,10 +28,6 @@ public partial class SettingsView : Page
         _populating = true;
         try
         {
-            int redundancy = AppSettings.Redundancy;
-            RedundancySlider.Value = redundancy;
-            RedundancyText.Text = $"{redundancy}%";
-
             ThemeComboBox.SelectedIndex = AppSettings.Theme switch
             {
                 AppSettings.ThemeLight => 1,
@@ -47,17 +43,6 @@ public partial class SettingsView : Page
         {
             _populating = false;
         }
-    }
-
-    private void Redundancy_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
-    {
-        int value = (int)Math.Round(e.NewValue);
-        RedundancyText.Text = $"{value}%";
-        if (_populating)
-        {
-            return;
-        }
-        AppSettings.SetRedundancy(value);
     }
 
     private void Theme_SelectionChanged(object sender, SelectionChangedEventArgs e)

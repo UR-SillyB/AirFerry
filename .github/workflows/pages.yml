@@ -1,11 +1,13 @@
-# GitHub Pages 部署：web 发送端 + web 接收端
+# GitHub Pages 部署：web 发送端 + web 接收端 + 两个单文件版
 #
 # 产物结构（单站点、相对 base，均可在子路径工作）：
-#   /                    → 发送端（index.html，来自 apps/web/dist）
-#   /receiver/           → 接收端（receiver.html 改名 index.html，来自 apps/web/dist-receiver）
+#   /                        → 发送端（index.html，来自 apps/web/dist）
+#   /receiver/               → 接收端（receiver.html 改名 index.html，来自 apps/web/dist-receiver）
+#   /sender-standalone.html  → 发送端单文件版（file:// 双击即用）
+#   /receiver-standalone.html→ 接收端单文件版（Chromium file:// 是安全上下文，摄像头可用）
 #
 # web 构建在 apps/web 下用 Rust/wasm-pack 编译单一 WASM 产物（wasm-pkg），
-# 再构建 web 两端。
+# 再构建 web 各目标（发送/接收多文件版 + 两个单文件版）。
 
 name: pages
 
@@ -39,8 +41,8 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      # actions 一律 pin commit SHA（与 windows.yml 同策略），注释保留版本号便于升级
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # actions 一律 pin commit SHA（与 ci.yml/windows.yml 同策略同 SHA），注释保留版本号便于升级
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -54,20 +56,35 @@ jobs:
         run: node scripts/version.mjs check
 
       # npm run wasm 需要 Rust + wasm32 目标 + wasm-pack
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable（与 windows.yml 同 pin）
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable（与 ci.yml 同 pin）
         with:
           targets: wasm32-unknown-unknown
 
+      # cargo 工具缓存：registry/git + 已安装的 wasm-pack 二进制（对齐 ci.yml web job），
+      # 命中时 Install wasm-pack 变为 no-op（command -v 守卫）。
+      - name: Cache cargo (registry + wasm-pack binary)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+          key: pages-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-wasmpack0150
+          restore-keys: pages-cargo-${{ runner.os }}-
+
       - name: Install wasm-pack
         # 钉住版本：未锁版本时 crates.io 发新版会静默改变 WASM 产物/toolchain 行为
-        run: cargo install wasm-pack --locked --version 0.15.0
+        run: command -v wasm-pack >/dev/null || cargo install wasm-pack --locked --version 0.15.0
 
       - name: Build WASM package (wasm-pkg)
         working-directory: apps/web
         run: |
           npm ci
-          npm run typecheck
+          # wasm 必须在 typecheck 之前（与 ci.yml web job 同序）：tsconfig 的
+          # @airferry-wasm/* paths 指向 npm run wasm 生成的 wasm-pkg/（JS 绑定 +
+          # .d.ts），干净 runner 上先 typecheck 会因模块解析失败必红。
           npm run wasm
+          npm run typecheck
 
       # Behavior tests include the real WASM ownership boundary, so build that
       # prerequisite first; fail before building or deploying the Pages site.
@@ -77,7 +94,8 @@ jobs:
 
       # FAST ZXing-C++ → WASM fast path for the web receiver's QR decode worker.
       # Produces apps/web/src/fastzxing/airferry_zxing.{js,wasm} (git-ignored);
-      # prepare-wasm.cjs (web prebuild) copies them into public/. Pinned to the
+      # 2.0 的接收端经 Vite import 直接打包（hashed 进 dist-receiver/assets/），
+      # prepare-wasm.cjs 只校验指纹并清理 public/ 陈旧拷贝。Pinned to the
       # same Emscripten version as core/zxing-decoder/link-wasm.sh. ZXing-C++ is
       # fetched at the pinned immutable commit (first run needs network).
       - name: Setup Emscripten
@@ -96,6 +114,14 @@ jobs:
         working-directory: apps/web
         run: npm run build:receiver
 
+      - name: Build web sender standalone (dist-standalone/)
+        working-directory: apps/web
+        run: npm run build:standalone
+
+      - name: Build web receiver standalone (dist-receiver-standalone/)
+        working-directory: apps/web
+        run: npm run build:receiver:standalone
+
       - name: Assemble GitHub Pages site
         run: |
           set -euo pipefail
@@ -106,10 +132,14 @@ jobs:
           # 接收端 → /receiver/（receiver.html 作为该子路径的 index）
           cp -r apps/web/dist-receiver/. _site/receiver/
           mv _site/receiver/receiver.html _site/receiver/index.html
-          # 发送端不使用 QR 解码器，但 Vite 会把整个 public/（含接收端的
-          # airferry_zxing.*）拷进每个构建产物 —— 从站点根清掉，只留在 /receiver/
-          # （favicon 属发送端自身资产，保留）。
-          rm -f _site/airferry_zxing.js _site/airferry_zxing.wasm
+          # 单文件版可直接从站点下载（双击 file:// 运行；接收端单文件版在
+          # Chromium 下 file:// 是安全上下文，摄像头可用）
+          cp apps/web/dist-standalone/index.html _site/sender-standalone.html
+          cp apps/web/dist-receiver-standalone/index.html _site/receiver-standalone.html
+          # 发送端不使用 QR 解码器，但历史版本曾把接收端的 airferry_zxing.* /
+          # SOURCE.sha256 拷进 public/ 而被 Vite 全量复制 —— 从站点根清掉，
+          # 只留在 /receiver/（favicon 属发送端自身资产，保留）。
+          rm -f _site/airferry_zxing.js _site/airferry_zxing.wasm _site/SOURCE.sha256
 
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
 

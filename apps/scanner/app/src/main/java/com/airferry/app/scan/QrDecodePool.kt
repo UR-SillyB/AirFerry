@@ -4,6 +4,7 @@ import android.util.Log
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
@@ -47,6 +48,20 @@ class QrDecodePool(
 
     private val workerCount =
         (Runtime.getRuntime().availableProcessors() - 3).coerceIn(2, 6)
+    private val timings = DecodeTimings()
+    private val workerGate = java.lang.Object()
+    @Volatile private var activeWorkers = workerCount
+
+    internal fun tune(heat: HeatLevel, fps: Int, dropPct: Int): Pair<Int, Int> {
+        val p95 = timings.takeP95()
+        val target = ScanTuning.workers(workerCount, heat, fps, p95, dropPct)
+        synchronized(workerGate) {
+            activeWorkers = target
+            workerGate.notifyAll()
+        }
+        return p95 to target
+    }
+
     private val queue = ArrayBlockingQueue<YFrame>(workerCount + 2)
     private val freeList = ArrayDeque<ByteArray>()
     private val freeLock = Any()
@@ -74,29 +89,7 @@ class QrDecodePool(
     @Volatile
     private var lastQrBbox: IntArray? = null
 
-    /**
-     * Multi-QR tracking: the last known bboxes of each on-screen code (a packed
-     * IntArray of 4×N ints: {minX,minY,maxX,maxY} per code). null before the
-     * latest full-frame discovery. Published as a single immutable reference so a
-     * worker reading a stale copy merely re-scans one extra frame harmlessly.
-     */
-    private data class MultiTrackingState(val bboxes: IntArray, val count: Int)
-    private val multiTrackingLock = Any()
-    @Volatile
-    private var multiTrackingState: MultiTrackingState? = null
-    /**
-     * Maximum number of on-screen codes discovered by full-frame scans. The
-     * count can grow when a periodic scan repairs an initially partial lock.
-     * A transient partial scan preserves old slots; three consecutive smaller
-     * full scans age stale slots out so tracking cost cannot remain inflated.
-     */
-    private var lowerFullCountStreak: Int = 0
-    /** Consecutive tracked-region misses in multi mode → trigger re-lock. */
-    private val multiMiss = AtomicLong(0)
-    /** Consecutive partial tracked hits → repair a moved/starved slot sooner. */
-    private val partialMiss = AtomicLong(0)
-    /** Periodic full scans discover codes omitted by an initially partial lock. */
-    private val multiFrames = AtomicLong(0)
+    private val tracking = QrTrackingPolicy()
 
     /**
      * Analysis-stream sensor rotation in degrees (0/90/180/270), published by
@@ -123,7 +116,7 @@ class QrDecodePool(
     fun start() {
         if (running.getAndSet(true)) return
         for (i in 0 until workerCount) {
-            val t = Thread({ workerLoop() }, "qr-decode-$i").apply { isDaemon = true }
+            val t = Thread({ workerLoop(i) }, "qr-decode-$i").apply { isDaemon = true }
             workers.add(t)
             t.start()
         }
@@ -147,7 +140,7 @@ class QrDecodePool(
         // than that (or a stale width/height after a resolution change) would
         // hand ZXing a truncated frame that decodes to nothing — silently
         // wasting CPU. Reject such frames up front instead.
-        if (width <= 0 || height <= 0 || rowStride <= 0 ||
+        if (width <= 0 || height <= 0 || rowStride < width ||
             len.toLong() < (height - 1).toLong() * rowStride.toLong() + width.toLong()
         ) {
             droppedFrames.incrementAndGet()
@@ -158,6 +151,12 @@ class QrDecodePool(
         analysisWidth = width
         analysisHeight = height
         capturedFrames.incrementAndGet()
+        // Drop-newest before copying a full camera plane under sustained load.
+        // offer() below remains authoritative if a producer races this check.
+        if (queue.remainingCapacity() == 0) {
+            droppedFrames.incrementAndGet()
+            return
+        }
         val buf = obtainBuffer(len)
         src.get(buf, 0, len)
         val frame = YFrame(buf, width, height, rowStride, len)
@@ -167,7 +166,7 @@ class QrDecodePool(
         }
     }
 
-    private fun workerLoop() {
+    private fun workerLoop(index: Int) {
         // Per-worker scratch for the native bbox write-back (decodeYRegionTracked
         // fills [0..3]). Avoids allocating per frame and avoids cross-worker
         // contention on a shared array.
@@ -207,6 +206,15 @@ class QrDecodePool(
             }
         }
         while (running.get()) {
+            if (index >= activeWorkers) {
+                flushPending()
+                try {
+                    synchronized(workerGate) {
+                        while (running.get() && index >= activeWorkers) workerGate.wait()
+                    }
+                } catch (_: InterruptedException) { break }
+                continue
+            }
             val polled = try {
                 queue.poll(200, TimeUnit.MILLISECONDS)
             } catch (e: InterruptedException) {
@@ -221,6 +229,7 @@ class QrDecodePool(
                 continue
             }
             val frame = polled
+            val startedNs = System.nanoTime()
             try {
                 if (multiMode) {
                     // Multi-QR tracked pipeline:
@@ -228,7 +237,7 @@ class QrDecodePool(
                     //     decode each in a tight expanded window (ReadBarcode singular
                     //     per window) — avoids the full-frame finder scan entirely.
                     //  2. Cold path: a periodic full-frame ReadBarcodes re-locks all
-                    //     code positions (every MULTI_FULL_DECODE_EVERY misses, or on
+                    //     code positions (as scheduled by FAST, or on
                     //     the very first frame). This is the only place that pays for
                     //     a whole-frame scan.
                     val results = decodeMultiTracked(frame)
@@ -250,6 +259,7 @@ class QrDecodePool(
                 // Flush the batch under one lock acquire when it fills, or when the
                 // queue has run dry (drain eagerly so latency stays low when the
                 // camera is feeding us slower than we can decode).
+                timings.record(System.nanoTime() - startedNs)
                 if (pending.size >= INGEST_BATCH ||
                     (pending.isNotEmpty() && queue.isEmpty())
                 ) {
@@ -272,185 +282,32 @@ class QrDecodePool(
     /** One decoded symbol buffered in a worker, awaiting a batched flush. */
     private class PendingSym(@JvmField val payload: ByteArray, @JvmField val bbox: IntArray?)
 
-    /**
-     * Multi-QR decode with per-code ROI tracking.
-     *
-     * Hot path: each code's last-known bbox (from the previous lock) is passed
-     * to `decodeMultiYTracked`, which crops a zero-copy expanded window around
-     * each and runs ReadBarcode (singular) inside it. This skips the full-frame
-     * finder scan — the dominant cost of multi decode — reducing per-frame work
-     * from O(frame pixels) to O(Σ code module pixels).
-     *
-     * Cold path: every [MULTI_FULL_DECODE_EVERY] consecutive tracked misses,
-     * periodically during successful tracking, or on the first frame (no
-     * bboxes yet), run a full-frame `ReadBarcodes` to (re-)lock all positions.
-     * Later full scans can grow an initially partial slot set, while shrinking
-     * only after repeated confirmation rather than one blurry frame.
-     *
-     * Returns the decoded codes (payloads). RaptorQ dedups by sbn/esi, so it's
-     * fine if a code occasionally fails to decode in its window.
-     */
+    // Keep two full searches in flight for reacquisition. Other workers
+    // continue tracking instead of all repeating the same expensive search.
+    private val searches = Semaphore(2)
+
     private fun decodeMultiTracked(frame: YFrame): List<ZxingDecoder.MultiResult> {
-        val tracking = multiTrackingState
-        val tracked = tracking?.bboxes
-        val lockedCount = tracking?.count ?: 0
-        val frameOrdinal = multiFrames.incrementAndGet()
-        // Hot path: region decode per code when we have a lock AND we're not due
-        // for a full-frame re-lock. We track `lockedCount` slots (the maximum
-        // discovered so far), NOT results.size — a partial decode (some codes missed)
-        // must still hint all original positions next frame. The periodic
-        // re-lock counts CONSECUTIVE misses (mirrors the single-code path's
-        // `roiMiss.incrementAndGet() % N`): multiMiss is 0 right after any
-        // success, and `0 % N == 0` would then force a full-frame scan on every
-        // frame — exactly what this tracker exists to avoid.
-        val dueFullLock = tracked == null || lockedCount == 0 ||
-            frameOrdinal % MULTI_PERIODIC_FULL_EVERY == 0L ||
-            (multiMiss.get() > 0 && multiMiss.get() % MULTI_FULL_DECODE_EVERY == 0L) ||
-            (partialMiss.get() > 0 &&
-                partialMiss.get() % PARTIAL_FULL_DECODE_EVERY == 0L)
-        if (!dueFullLock && tracked != null && lockedCount > 0) {
-            val buf = try {
-                ZxingDecoder.decodeMultiYTracked(
+        val plan = tracking.plan()
+        var permit = plan == null && searches.tryAcquire()
+        try {
+            val boxes = if (permit) null else plan ?: tracking.boxes
+            if (boxes != null) {
+                val hits = ZxingDecoder.parseMulti(ZxingDecoder.decodeMultiYTracked(
                     frame.y, frame.width, frame.height, frame.rowStride,
-                    tracked, lockedCount, TRACK_MARGIN,
-                )
-            } catch (e: UnsatisfiedLinkError) {
-                Log.e(TAG, "ZXing native lib not loaded", e); null
-            } catch (e: Exception) {
-                null
+                    boxes, boxes.size / 4, TRACK_MARGIN,
+                ))
+                tracking.observe(hits, full = false)
+                if (hits.isNotEmpty()) return hits
             }
-            val results = ZxingDecoder.parseMulti(buf)
-            if (results.isNotEmpty()) {
-                // Refresh the slots: update matched positions, KEEP stale bboxes
-                // for codes that missed this frame (so they're hinted again next
-                // frame instead of being permanently dropped).
-                updateTrackedSlots(results)
-                if (results.size < lockedCount) {
-                    partialMiss.incrementAndGet()
-                } else {
-                    partialMiss.set(0)
-                }
-                multiMiss.set(0)
-                return results
-            }
-            // All-region miss → fall through to full-frame re-lock this frame.
-            multiMiss.incrementAndGet()
-        }
-        // Cold path: full-frame scan, seeds/re-seeds the tracker.
-        val buf = try {
-            ZxingDecoder.decodeMultiY(
-                frame.y, frame.width, frame.height, frame.rowStride
-            )
-        } catch (e: UnsatisfiedLinkError) {
-            Log.e(TAG, "ZXing native lib not loaded", e); return emptyList()
-        } catch (e: Exception) {
-            return emptyList()
-        }
-        val results = ZxingDecoder.parseMulti(buf)
-        if (results.isNotEmpty()) {
-            mergeFullTrackedSlots(results)
-            multiMiss.set(0)
-        } else {
-            multiMiss.incrementAndGet()
-        }
-        partialMiss.set(0)
-        return results
-    }
-
-    /**
-     * Seed the tracker from a full-frame decode. Callers use
-     * [mergeFullTrackedSlots] for later scans so a partial result never shrinks
-     * the slot count.
-     */
-    private fun seedTrackedSlots(results: List<ZxingDecoder.MultiResult>) {
-        if (results.isEmpty()) return
-        synchronized(multiTrackingLock) {
-            val limited = results.take(MAX_TRACKED_CODES)
-            val packed = IntArray(limited.size * 4)
-            for (i in limited.indices) {
-                val b = limited[i].bbox
-                packed[i * 4] = b[0]
-                packed[i * 4 + 1] = b[1]
-                packed[i * 4 + 2] = b[2]
-                packed[i * 4 + 3] = b[3]
-            }
-            multiTrackingState = MultiTrackingState(packed, limited.size)
-            lowerFullCountStreak = 0
-        }
-    }
-
-    /** Grow a partial initial lock when a periodic full scan discovers more
-     * codes; never shrink a known slot set because one full scan was blurry. */
-    private fun mergeFullTrackedSlots(results: List<ZxingDecoder.MultiResult>) {
-        synchronized(multiTrackingLock) {
-            val current = multiTrackingState
-            if (current == null || results.size > current.count) {
-                seedTrackedSlots(results)
-                return
-            }
-            if (results.size < current.count) {
-                lowerFullCountStreak++
-                if (lowerFullCountStreak >= TRACK_SHRINK_AFTER_FULL_SCANS) {
-                    seedTrackedSlots(results)
-                    return
-                }
-            } else {
-                lowerFullCountStreak = 0
-            }
-            updateTrackedSlots(results)
-        }
-    }
-
-    /**
-     * Update the tracked slots from a region decode. Each freshly decoded bbox
-     * is matched to its nearest current slot (by center distance — the codes are
-     * on a fixed screen grid, so the nearest slot is the same physical code) and
-     * that slot's position is refreshed. Slots with no match (codes that missed
-     * this frame) KEEP their last bbox, so they're hinted again next frame with
-     * only the native TRACK_MARGIN expansion compensating for motion. This is the
-     * fix for the partial-decode shrinking bug: a transient miss no longer drops
-     * a code from the tracking list.
-     */
-    private fun updateTrackedSlots(results: List<ZxingDecoder.MultiResult>) {
-        synchronized(multiTrackingLock) {
-            val current = multiTrackingState ?: return seedTrackedSlots(results)
-            val old = current.bboxes
-            val n = current.count
-            if (n == 0 || old.size < n * 4) return seedTrackedSlots(results)
-            // A complete ROI hit proves every tracked slot is still alive.
-            // Cancel partial-full-scan aging so three widely-spaced blurry
-            // discovery scans cannot permanently shrink four-code mode.
-            lowerFullCountStreak = QrTrackingPolicy.shrinkStreakAfterTrackedResult(
-                lowerFullCountStreak,
-                results.size,
-                n,
-            )
-            val updated = old.copyOf()
-            val claimed = BooleanArray(n)
-            for (r in results.take(MAX_TRACKED_CODES)) {
-                val b = r.bbox
-                val cx = (b[0] + b[2]) / 2
-                val cy = (b[1] + b[3]) / 2
-                var bestSlot = -1
-                var bestDist = Long.MAX_VALUE
-                for (i in 0 until n) {
-                    if (claimed[i]) continue
-                    val ocx = (old[i * 4] + old[i * 4 + 2]) / 2
-                    val ocy = (old[i * 4 + 1] + old[i * 4 + 3]) / 2
-                    val dx = cx.toLong() - ocx
-                    val dy = cy.toLong() - ocy
-                    val d = dx * dx + dy * dy
-                    if (d < bestDist) { bestDist = d; bestSlot = i }
-                }
-                if (bestSlot >= 0) {
-                    claimed[bestSlot] = true
-                    updated[bestSlot * 4] = b[0]
-                    updated[bestSlot * 4 + 1] = b[1]
-                    updated[bestSlot * 4 + 2] = b[2]
-                    updated[bestSlot * 4 + 3] = b[3]
-                }
-            }
-            multiTrackingState = MultiTrackingState(updated, n)
+            if (!permit) permit = searches.tryAcquire()
+            if (!permit) return emptyList()
+            val hits = ZxingDecoder.parseMulti(ZxingDecoder.decodeMultiY(
+                frame.y, frame.width, frame.height, frame.rowStride,
+            ))
+            tracking.observe(hits, full = true)
+            return hits
+        } finally {
+            if (permit) searches.release()
         }
     }
 
@@ -616,8 +473,8 @@ class QrDecodePool(
      * as immutable by callers — copy if you need to retain it across frames).
      * Intended to be read at the UI refresh cadence (~7 Hz), NOT per-frame.
      */
-    fun snapshotMultiBboxes(): IntArray? = multiTrackingState?.bboxes
-    fun snapshotMultiCount(): Int = multiTrackingState?.count ?: 0
+    fun snapshotMultiBboxes(): IntArray? = tracking.boxes
+    fun snapshotMultiCount(): Int = (tracking.boxes?.size ?: 0) / 4
 
     /**
      * Run [action] while holding the ingest lock, so it cannot overlap any
@@ -647,20 +504,6 @@ class QrDecodePool(
          * frames while keeping the window much smaller than the center ROI.
          */
         private const val TRACK_MARGIN = 0.35f
-        /**
-         * In multi-QR mode, re-run a full-frame scan (re-lock all code
-         * positions) this many consecutive tracked misses after the last
-         * success. Codes on a screen barely move frame-to-frame, so the tracked
-         * path stays locked; this only fires when motion/blur breaks the lock.
-         */
-        private const val MULTI_FULL_DECODE_EVERY = 3L
-        /** Full discovery scan even while some tracked regions keep succeeding. */
-        private const val MULTI_PERIODIC_FULL_EVERY = 30L
-        /** Repair one moved/missed lane without waiting for the periodic scan. */
-        private const val PARTIAL_FULL_DECODE_EVERY = 5L
-        private const val MAX_TRACKED_CODES = 4
-        /** Require several lower-count full discoveries before retiring stale slots. */
-        private const val TRACK_SHRINK_AFTER_FULL_SCANS = 3
         /**
          * Max decoded symbols a worker accumulates before flushing them to the
          * ingest lock in one acquire. Larger → fewer lock acquires (less contention

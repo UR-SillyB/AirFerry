@@ -25,14 +25,17 @@ fi
 
 EXTRA_CMAKE=()
 if [[ "${1:-}" == "--use-cache" ]]; then
-  CACHE_SRC="$HERE/apps/scanner/app/.cxx/Debug/3m4r2j6m/arm64-v8a/zxing-src"
-  if [[ ! -f "$CACHE_SRC/CMakeLists.txt" ]]; then
-    CACHE_CMAKE="$(find "$HERE/apps/scanner/app/.cxx" -type f -path '*/zxing-src/CMakeLists.txt' -print -quit 2>/dev/null || true)"
-    if [[ -n "$CACHE_CMAKE" ]]; then
-      CACHE_SRC="$(dirname "$CACHE_CMAKE")"
-    fi
+  # 复用 Android .cxx 缓存里的 zxing-cpp 源码树。注意：.cxx 下的哈希目录名
+  # （如 Debug/<hash>/arm64-v8a）随 AGP/机器变化，绝不硬编码具体哈希路径——
+  # 直接 find 任意 */zxing-src/CMakeLists.txt；命中后由 zxing-source.cmake 的
+  # .airferry-verified-source 戳（commit + 归档 SHA-256）验证同一性，
+  # 验不过会拒绝编译而不是静默用旧源码。
+  CACHE_SRC=""
+  CACHE_CMAKE="$(find "$HERE/apps/scanner/app/.cxx" -type f -path '*/zxing-src/CMakeLists.txt' 2>/dev/null | head -1 || true)"
+  if [[ -n "$CACHE_CMAKE" ]]; then
+    CACHE_SRC="$(dirname "$CACHE_CMAKE")"
   fi
-  if [[ -f "$CACHE_SRC/CMakeLists.txt" ]]; then
+  if [[ -n "$CACHE_SRC" && -f "$CACHE_SRC/CMakeLists.txt" ]]; then
     EXTRA_CMAKE=("-DZXING_SRC_DIR=$CACHE_SRC")
     echo "using cached zxing-cpp source: $CACHE_SRC"
   else
@@ -53,7 +56,10 @@ rm -rf "$BUILD/CMakeCache.txt" "$BUILD/CMakeFiles" "$BUILD/CopyOfCMakeCache.txt"
 emcmake cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release ${EXTRA_CMAKE[@]+"${EXTRA_CMAKE[@]}"}
 
 echo "== build =="
-emmake cmake --build "$BUILD" -j"$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+# 并行度：nproc（GNU）→ getconf（POSIX/macOS）→ sysctl（macOS 兼容）→ 4。
+# 只用 sysctl 会让 Linux CI 永远拿不到核数（sysctl 不存在时静默回退 -j4）。
+JOBS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+emmake cmake --build "$BUILD" -j"$JOBS"
 
 echo "== link =="
 mkdir -p "$OUT"
@@ -75,7 +81,17 @@ if ! grep -q "_airferry_wasm_decode_multi_y" "$OUT/airferry_zxing.js"; then
   echo "error: airferry_zxing.js does not export _airferry_wasm_decode_multi_y" >&2
   exit 1
 fi
-echo "FAST ZXing artifacts verified (js + wasm, decoder export present)"
+if ! grep -q "_airferry_wasm_track" "$OUT/airferry_zxing.js"; then
+  echo "error: FAST tracking ABI missing" >&2
+  exit 1
+fi
+for view in HEAPU8 HEAPU32 HEAP32; do
+  if ! grep -q "Module\[\"$view\"\]" "$OUT/airferry_zxing.js"; then
+    echo "error: airferry_zxing.js does not export Module[\"$view\"] (check link-wasm.sh EXPORTED_RUNTIME_METHODS)" >&2
+    exit 1
+  fi
+done
+echo "FAST ZXing artifacts verified (js + wasm, decoder + HEAPU8/HEAPU32/HEAP32 exports present)"
 
 echo "== done =="
 ls -la "$OUT"
