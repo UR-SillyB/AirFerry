@@ -43,6 +43,8 @@ constexpr uint8_t kMagic0 = 'A';
 constexpr uint8_t kMagic1 = 'G';
 constexpr uint8_t kVersion1 = 1;
 constexpr uint8_t kVersion2 = 2;
+constexpr uint8_t kVersion3 = 3;
+constexpr int kDenseSide = 151;
 constexpr int kMinSide = 33;
 constexpr int kMaxSide = 177;
 constexpr int kCenterMinSide = 105;
@@ -55,6 +57,9 @@ constexpr size_t kMaxRsParity = 48;
 struct GfTables {
     uint8_t exp[512]{};
     uint8_t log[256]{};
+    // Reed-Solomon evaluates at the same small set of roots for every
+    // codeword. Keep their products contiguous (12 KiB for all parities).
+    uint8_t products[kMaxRsParity][256]{};
     GfTables() {
         uint16_t x = 1;
         for (int i = 0; i < 255; ++i) {
@@ -66,6 +71,9 @@ struct GfTables {
         }
         exp[510] = exp[0];
         exp[511] = exp[1];
+        for (size_t i = 0; i < kMaxRsParity; ++i)
+            for (int j = 1; j < 256; ++j)
+                products[i][j] = exp[log[j] + i];
     }
 };
 
@@ -98,34 +106,45 @@ inline uint16_t Crc16Ccitt(const uint8_t* data, size_t len) {
     return crc;
 }
 
-// Systematic RS(n, n - nsym) decoder over GF(256) with roots alpha^0..alpha^(nsym-1).
-// Returns true if codeword is valid or successfully corrected in place.
-bool RsDecodeInPlace(uint8_t* cw, size_t n, size_t nsym) {
-    if (n <= nsym || n > 255 || nsym == 0 || nsym > kMaxRsParity) return false;
+// Systematic RS(n, n - nsym) errors-and-erasures decoder over GF(256) with
+// roots alpha^0..alpha^(nsym-1). Corrects e unknown errors and s_er known
+// erasures as long as 2*e + s_er <= nsym. Returns true if valid/corrected.
+bool RsDecodeWithErasures(uint8_t* cw, size_t n, size_t nsym, const size_t* erasures = nullptr, size_t s_er = 0) {
+    if (n <= nsym || n > 255 || nsym == 0 || nsym > kMaxRsParity || s_er > nsym) return false;
     const auto& gf = Gf();
 
     uint8_t synd[kMaxRsParity]{};
     bool has_err = false;
     for (size_t i = 0; i < nsym; ++i) {
         uint8_t s = 0;
-        const uint8_t root = gf.exp[i];
+        const auto& product = gf.products[i];
         for (size_t j = 0; j < n; ++j) {
-            s = GfMul(s, root) ^ cw[j];
+            s = product[s] ^ cw[j];
         }
         synd[i] = s;
         if (s != 0) has_err = true;
     }
     if (!has_err) return true;
 
-    // Berlekamp-Massey for error locator polynomial C(x)
+    // Seed C(x) and B(x) with the erasure locator Gamma(x) = prod(1 + X_k * x).
     uint8_t C[kMaxRsParity + 1]{};
     uint8_t B[kMaxRsParity + 1]{};
     C[0] = 1;
-    B[0] = 1;
     size_t L = 0;
+    for (size_t e = 0; e < s_er; ++e) {
+        const size_t pos = erasures[e];
+        if (pos >= n) return false;
+        const uint8_t X = gf.exp[(n - 1 - pos) % 255];
+        for (size_t i = L + 1; i > 0; --i) {
+            C[i] ^= GfMul(X, C[i - 1]);
+        }
+        ++L;
+    }
+    std::copy(std::begin(C), std::end(C), std::begin(B));
+
     size_t m = 1;
     uint8_t b_val = 1;
-    for (size_t r = 0; r < nsym; ++r) {
+    for (size_t r = s_er; r < nsym; ++r) {
         uint8_t d = synd[r];
         for (size_t i = 1; i <= L; ++i) {
             d ^= GfMul(C[i], synd[r - i]);
@@ -139,8 +158,8 @@ bool RsDecodeInPlace(uint8_t* cw, size_t n, size_t nsym) {
             for (size_t i = 0; i + m <= nsym; ++i) {
                 C[i + m] ^= GfMul(coef, B[i]);
             }
-            if (2 * L <= r) {
-                L = r + 1 - L;
+            if (2 * L - s_er <= r) {
+                L = r + 1 + s_er - L;
                 std::copy(std::begin(T), std::end(T), std::begin(B));
                 b_val = d;
                 m = 1;
@@ -149,9 +168,9 @@ bool RsDecodeInPlace(uint8_t* cw, size_t n, size_t nsym) {
             }
         }
     }
-    if (L == 0 || L * 2 > nsym) return false;
+    if (L == 0 || L > nsym || (2 * L - s_er) > nsym) return false;
 
-    // Chien search for error locations
+    // Chien search for error + erasure locations
     size_t err_pos[kMaxRsParity]{};
     size_t found = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -181,6 +200,9 @@ bool RsDecodeInPlace(uint8_t* cw, size_t n, size_t nsym) {
         omega[i] = val;
     }
 
+    uint8_t work[255];
+    std::copy(cw, cw + n, work);
+
     // Forney algorithm (roots start at alpha^0, so fcr = 0 => mag = X_k * Omega(X_k^-1) / C'(X_k^-1))
     for (size_t k = 0; k < L; ++k) {
         const size_t pos = err_pos[k];
@@ -204,19 +226,24 @@ bool RsDecodeInPlace(uint8_t* cw, size_t n, size_t nsym) {
         }
         if (den == 0) return false;
         const uint8_t mag = GfMul(X, GfDiv(num, den));
-        cw[pos] ^= mag;
+        work[pos] ^= mag;
     }
 
-    // Re-verify all syndromes are zero
+    // Re-verify all syndromes are zero before committing in place
     for (size_t i = 0; i < nsym; ++i) {
         uint8_t s = 0;
-        const uint8_t root = gf.exp[i];
+        const auto& product = gf.products[i];
         for (size_t j = 0; j < n; ++j) {
-            s = GfMul(s, root) ^ cw[j];
+            s = product[s] ^ work[j];
         }
         if (s != 0) return false;
     }
+    std::copy(work, work + n, cw);
     return true;
+}
+
+bool RsDecodeInPlace(uint8_t* cw, size_t n, size_t nsym) {
+    return RsDecodeWithErasures(cw, n, nsym, nullptr, 0);
 }
 
 inline bool IsFunctionModule(int n, int r, int c, bool has_center = false) {
@@ -304,6 +331,199 @@ inline int SampleLumBilinear(const ZXing::ImageView& view, double x, double y) {
     return static_cast<int>(std::lround(top * (1.0 - fy) + bot * fy));
 }
 
+inline int SampleLumSharp(const ZXing::ImageView& view, double x, double y, double alpha) {
+    const int w1 = view.width() - 1;
+    const int h1 = view.height() - 1;
+    const double cx = std::clamp(x, 0.0, static_cast<double>(w1));
+    const double cy = std::clamp(y, 0.0, static_cast<double>(h1));
+    const int ix = static_cast<int>(std::floor(cx));
+    const int iy = static_cast<int>(std::floor(cy));
+    const int x1 = std::min(ix + 1, w1);
+    const int y1 = std::min(iy + 1, h1);
+    const double fx = cx - ix;
+    const double fy = cy - iy;
+    const double w00 = (1.0 - fx) * (1.0 - fy);
+    const double w10 = fx * (1.0 - fy);
+    const double w01 = (1.0 - fx) * fy;
+    const double w11 = fx * fy;
+    const size_t stride = static_cast<size_t>(view.rowStride());
+    const uint8_t* base = view.data();
+    const uint8_t* r0 = base + static_cast<size_t>(iy) * stride;
+    const uint8_t* r1 = base + static_cast<size_t>(y1) * stride;
+    const double c = r0[ix] * w00 + r0[x1] * w10 + r1[ix] * w01 + r1[x1] * w11;
+    if (alpha <= 0.0) {
+        return static_cast<int>(std::lround(c));
+    }
+    const int xm = std::max(0, ix - 1);
+    const int x2 = std::min(ix + 2, w1);
+    const int ym = std::max(0, iy - 1);
+    const int y2 = std::min(iy + 2, h1);
+    const uint8_t* rm = base + static_cast<size_t>(ym) * stride;
+    const uint8_t* r2 = base + static_cast<size_t>(y2) * stride;
+    const double l = r0[xm] * w00 + r0[ix] * w10 + r1[xm] * w01 + r1[ix] * w11;
+    const double r = r0[x1] * w00 + r0[x2] * w10 + r1[x1] * w01 + r1[x2] * w11;
+    const double u = rm[ix] * w00 + rm[x1] * w10 + r0[ix] * w01 + r0[x1] * w11;
+    const double d = r1[ix] * w00 + r1[x1] * w10 + r2[ix] * w01 + r2[x1] * w11;
+    return static_cast<int>(std::lround(c + alpha * (c - 0.25 * (l + r + u + d))));
+}
+
+// Projective base + 9-node biquadratic Lagrange residual surface: preserves exact
+// projective tilt while smoothly modeling radial lens barrel / rolling-shutter curvature.
+struct WarpGrid {
+    Homography H;
+    double half_span = 1.0;
+    double mid = 0.0;
+    // Residual deltas (px) at [r_idx: 0=top, 1=mid, 2=bot][c_idx: 0=left, 1=mid, 2=right]
+    // Corners (0,0),(0,2),(2,0),(2,2) are zero (already anchored by H).
+    double dx[3][3]{};
+    double dy[3][3]{};
+    bool has_warp = false;
+
+    inline Point2f MapGrid(int r, int c, double du = 0.0, double dv = 0.0) const {
+        Point2f p = H.Map(c + 0.5 + du, r + 0.5 + dv);
+        if (!has_warp) return p;
+        const double u = std::clamp((c + du - mid) / half_span, -1.0, 1.0);
+        const double v = std::clamp((r + dv - mid) / half_span, -1.0, 1.0);
+        const double lu[3] = {0.5 * u * (u - 1.0), 1.0 - u * u, 0.5 * u * (u + 1.0)};
+        const double lv[3] = {0.5 * v * (v - 1.0), 1.0 - v * v, 0.5 * v * (v + 1.0)};
+        // Only the 5 non-corner nodes (TM, ML, C, MR, BM) have non-zero residuals.
+        const double w01 = lv[0] * lu[1];
+        const double w10 = lv[1] * lu[0];
+        const double w11 = lv[1] * lu[1];
+        const double w12 = lv[1] * lu[2];
+        const double w21 = lv[2] * lu[1];
+        p.x += w01 * dx[0][1] + w10 * dx[1][0] + w11 * dx[1][1] + w12 * dx[1][2] + w21 * dx[2][1];
+        p.y += w01 * dy[0][1] + w10 * dy[1][0] + w11 * dy[1][1] + w12 * dy[1][2] + w21 * dy[2][1];
+        return p;
+    }
+};
+
+// Continuous grayscale symmetry score for a 7x7 finder (is_br=true for hollow-dot BR).
+double ScoreCornerContinuous(const ZXing::ImageView& view, double cx, double cy,
+                             const Point2f& u_unit, const Point2f& v_unit,
+                             double mod_px, bool is_br) {
+    double white_sum = 0.0, dark_sum = 0.0, sym_pen = 0.0;
+    const double r_in = 2.0 * mod_px;
+    const double r_out = 3.0 * mod_px;
+    const double axes[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    double l_ring[4]{}, d_ring[4]{};
+    for (int k = 0; k < 4; ++k) {
+        const double dx = axes[k][0] * u_unit.x + axes[k][1] * v_unit.x;
+        const double dy = axes[k][0] * u_unit.y + axes[k][1] * v_unit.y;
+        l_ring[k] = SampleLumBilinear(view, cx + dx * r_in, cy + dy * r_in);
+        d_ring[k] = SampleLumBilinear(view, cx + dx * r_out, cy + dy * r_out);
+        white_sum += l_ring[k];
+        dark_sum += d_ring[k];
+        const double r1 = SampleLumBilinear(view, cx + dx * mod_px, cy + dy * mod_px) * 0.5;
+        if (is_br) white_sum += r1;
+        else dark_sum += r1;
+    }
+    sym_pen += std::abs(d_ring[0] - d_ring[1]) + std::abs(d_ring[2] - d_ring[3]);
+    sym_pen += std::abs(l_ring[0] - l_ring[1]) + std::abs(l_ring[2] - l_ring[3]);
+    const double diags[4][2] = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+    for (int k = 0; k < 4; ++k) {
+        const double dx = diags[k][0] * u_unit.x + diags[k][1] * v_unit.x;
+        const double dy = diags[k][0] * u_unit.y + diags[k][1] * v_unit.y;
+        white_sum += SampleLumBilinear(view, cx + dx * r_in, cy + dy * r_in) * 0.7;
+        dark_sum += SampleLumBilinear(view, cx + dx * r_out, cy + dy * r_out) * 0.7;
+    }
+    return (white_sum - dark_sum) - 0.85 * sym_pen;
+}
+
+void RefineCornerSubpixel(const ZXing::ImageView& view, Point2f& pt,
+                          const Point2f& u_unit, const Point2f& v_unit,
+                          double mod_px, bool is_br, double max_shift_mod) {
+    double bx = pt.x, by = pt.y;
+    double best = ScoreCornerContinuous(view, bx, by, u_unit, v_unit, mod_px, is_br);
+    const double ox0 = bx, oy0 = by;
+    const double lim = mod_px * max_shift_mod;
+    for (double step : {0.40, 0.16, 0.06}) {
+        const double cx = bx, cy = by;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                const double nx = cx + dx * step * mod_px;
+                const double ny = cy + dy * step * mod_px;
+                if (nx < 3.0 || nx >= view.width() - 3.0 || ny < 3.0 || ny >= view.height() - 3.0) continue;
+                if (std::hypot(nx - ox0, ny - oy0) > lim) continue;
+                const double sc = ScoreCornerContinuous(view, nx, ny, u_unit, v_unit, mod_px, is_br);
+                if (sc > best) {
+                    best = sc;
+                    bx = nx;
+                    by = ny;
+                }
+            }
+        }
+    }
+    pt.x = bx;
+    pt.y = by;
+}
+
+double ScoreGridPhase(const ZXing::ImageView& view, const Point2f& tl, const Point2f& tr,
+                      const Point2f& bl, const Point2f& br, int n, double alpha) {
+    const Point2f src[4] = {{3.5, 3.5}, {n - 3.5, 3.5}, {3.5, n - 3.5}, {n - 3.5, n - 3.5}};
+    const Point2f dst[4] = {tl, tr, bl, br};
+    Homography H;
+    if (!ComputeHomography(src, dst, H)) return -1e9;
+    double score = 0.0;
+    const int step = (n >= 100) ? 2 : 2;
+    for (int k = 8; k < n - 8; k += step) {
+        if (n >= 105 && k >= 36 && k <= n - 37) continue;
+        const double sgn = ((k & 1) == 0) ? -1.0 : 1.0;
+        const Point2f pts[4] = {
+            H.Map(k + 0.5, 6.5),
+            H.Map(k + 0.5, n - 6.5),
+            H.Map(6.5, k + 0.5),
+            H.Map(n - 6.5, k + 0.5),
+        };
+        for (int t = 0; t < 4; ++t) {
+            score += sgn * SampleLumSharp(view, pts[t].x, pts[t].y, alpha);
+        }
+    }
+    const double cx4[4] = {3.5, n - 3.5, 3.5, n - 3.5};
+    const double cy4[4] = {3.5, 3.5, n - 3.5, n - 3.5};
+    for (int i = 0; i < 4; ++i) {
+        const double ox = cx4[i], oy = cy4[i];
+        for (int sgn_d : {-1, 1}) {
+            const Point2f hi = H.Map(ox + sgn_d * 2.0, oy), vi = H.Map(ox, oy + sgn_d * 2.0);
+            const Point2f ho = H.Map(ox + sgn_d * 3.0, oy), vo = H.Map(ox, oy + sgn_d * 3.0);
+            score += 0.6 * (SampleLumSharp(view, hi.x, hi.y, alpha) + SampleLumSharp(view, vi.x, vi.y, alpha));
+            score -= 0.6 * (SampleLumSharp(view, ho.x, ho.y, alpha) + SampleLumSharp(view, vo.x, vo.y, alpha));
+        }
+    }
+    return score;
+}
+
+void RefineQuadWithTiming(const ZXing::ImageView& view, Point2f& tl, Point2f& tr,
+                          Point2f& bl, Point2f& br, int n, double true_mod) {
+    const double alpha = (true_mod < 2.2) ? 1.0 : 0.4;
+    Point2f* corners[4] = {&tl, &tr, &bl, &br};
+    double cur = ScoreGridPhase(view, tl, tr, bl, br, n, alpha);
+    const double d_lim = true_mod * 0.75;
+    const Point2f orig[4] = {tl, tr, bl, br};
+    for (double step : {0.36, 0.16, 0.06}) {
+        const double st = step * true_mod;
+        for (int ci = 0; ci < 4; ++ci) {
+            const Point2f base = *corners[ci];
+            Point2f best_pt = base;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const Point2f cand{base.x + dx * st, base.y + dy * st};
+                    if (std::hypot(cand.x - orig[ci].x, cand.y - orig[ci].y) > d_lim) continue;
+                    *corners[ci] = cand;
+                    const double sc = ScoreGridPhase(view, tl, tr, bl, br, n, alpha);
+                    if (sc > cur) {
+                        cur = sc;
+                        best_pt = cand;
+                    }
+                }
+            }
+            *corners[ci] = best_pt;
+        }
+    }
+}
+
 // Local adaptive binarization grid (16x16 pixel blocks with 3x3 smoothing,
 // mirroring ZXing's HybridBinarizer). Immune to dark room bezels around a bright
 // monitor, screen glare gradients, and phone exposure shifts.
@@ -359,9 +579,7 @@ struct HybridBlockGrid {
             }
         }
 
-        // 3x3 neighborhood median over high-contrast blocks: completely rejects
-        // dark-room bezel outliers and flat white quiet zones while preserving
-        // the true local monitor black/white midpoint across glare gradients.
+        // Ignore flat quiet zones when estimating local screen contrast.
         thresh.assign(static_cast<size_t>(bw) * bh, 128);
         uint8_t hc[9];
         for (int by = 0; by < bh; ++by) {
@@ -382,11 +600,30 @@ struct HybridBlockGrid {
                 }
                 if (hc_n > 0) {
                     std::sort(hc, hc + hc_n);
-                    thresh[static_cast<size_t>(by) * bw + bx] = hc[hc_n / 2];
+                    // A dark bezel can occupy half the window at a corner.
+                    // Blend towards the upper quintile, limiting the shift
+                    // so a bright glare patch cannot dominate the threshold.
+                    const int median = hc[hc_n / 2];
+                    const int upper = hc[hc_n * 4 / 5];
+                    thresh[static_cast<size_t>(by) * bw + bx] = median + std::min(18, (upper - median) / 2);
                 } else {
                     thresh[static_cast<size_t>(by) * bw + bx] =
                         static_cast<uint8_t>(all_sum / std::max(1, all_n));
                 }
+            }
+        }
+        // At grid intersections the quiet zones can dominate a 3x3
+        // window. Clip isolated threshold spikes to the surrounding
+        // screen level, keeping smooth illumination gradients intact.
+        const auto local = thresh;
+        for (int by = 1; by + 1 < bh; ++by) {
+            for (int bx = 1; bx + 1 < bw; ++bx) {
+                const size_t i = static_cast<size_t>(by) * bw + bx;
+                if (contrast[i] < 24) continue;
+                const int a = local[i - bw - 1], b = local[i - bw + 1];
+                const int c = local[i + bw - 1], d = local[i + bw + 1];
+                const int mid = (a + b + c + d - std::min({a, b, c, d}) - std::max({a, b, c, d})) / 2;
+                if (std::abs(local[i] - mid) > 12) thresh[i] = static_cast<uint8_t>(mid);
             }
         }
     }
@@ -395,6 +632,25 @@ struct HybridBlockGrid {
         const int bx = std::clamp((x - ox) >> kShift, 0, bw - 1);
         const int by = std::clamp((y - oy) >> kShift, 0, bh - 1);
         return thresh[static_cast<size_t>(by) * bw + bx];
+    }
+
+    inline double ThreshAtBilinear(double x, double y) const {
+        if (bw <= 1 || bh <= 1) {
+            return static_cast<double>(ThreshAt(static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y))));
+        }
+        const double fx_pos = std::clamp((x - (ox + 7.5)) / static_cast<double>(kBlock), 0.0, static_cast<double>(bw - 1));
+        const double fy_pos = std::clamp((y - (oy + 7.5)) / static_cast<double>(kBlock), 0.0, static_cast<double>(bh - 1));
+        const int bx0 = static_cast<int>(std::floor(fx_pos));
+        const int by0 = static_cast<int>(std::floor(fy_pos));
+        const int bx1 = std::min(bx0 + 1, bw - 1);
+        const int by1 = std::min(by0 + 1, bh - 1);
+        const double fx = fx_pos - bx0;
+        const double fy = fy_pos - by0;
+        const size_t r0 = static_cast<size_t>(by0) * bw;
+        const size_t r1 = static_cast<size_t>(by1) * bw;
+        const double t0 = thresh[r0 + bx0] * (1.0 - fx) + thresh[r0 + bx1] * fx;
+        const double t1 = thresh[r1 + bx0] * (1.0 - fx) + thresh[r1 + bx1] * fx;
+        return t0 * (1.0 - fy) + t1 * fy;
     }
 
     inline bool IsDark(const ZXing::ImageView& view, double x, double y) const {
@@ -411,7 +667,7 @@ struct FinderCenter {
     int votes = 1;
 };
 
-inline bool CheckRatio11311(const int runs[5]) {
+inline bool CheckRatio11311(const int runs[5], double small_slack = 0.45) {
     const int total = runs[0] + runs[1] + runs[2] + runs[3] + runs[4];
     if (total < 7) return false;
     // Reject 1:1:1:1:1 checkerboard/timing patterns: center bar must be ~3x the ring width.
@@ -419,12 +675,26 @@ inline bool CheckRatio11311(const int runs[5]) {
         return false;
     }
     const double mod = total / 7.0;
-    const double tol = mod * 0.50;
+    // Allow sub-pixel edge quantization slack when modules are only 2-3 px wide.
+    const double tol = mod * 0.50 + (total <= 24 ? small_slack : 0.0);
     return std::abs(runs[0] - mod) <= tol &&
            std::abs(runs[1] - mod) <= tol &&
            std::abs(runs[2] - 3.0 * mod) <= 3.0 * tol &&
            std::abs(runs[3] - mod) <= tol &&
            std::abs(runs[4] - mod) <= tol;
+}
+
+int FinderHits2D(const ZXing::ImageView& view, const HybridBlockGrid& grid,
+                    double cx, double cy, double mod_px) {
+    int hits = 0;
+    const double d1 = mod_px * 0.9, d2 = mod_px * 1.9, d3 = mod_px * 2.85;
+    const double dirs[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+    for (const auto& d : dirs) {
+        if (grid.IsDark(view, cx + d[0] * d1, cy + d[1] * d1)) ++hits;
+        if (!grid.IsDark(view, cx + d[0] * d2, cy + d[1] * d2)) ++hits;
+        if (grid.IsDark(view, cx + d[0] * d3, cy + d[1] * d3)) ++hits;
+    }
+    return hits;
 }
 
 bool VerifyVertical11311(const ZXing::ImageView& view, const HybridBlockGrid& grid,
@@ -455,7 +725,7 @@ bool VerifyVertical11311(const ZXing::ImageView& view, const HybridBlockGrid& gr
     while (r < h && r - cy < max_half && is_dark(r)) { ++r; ++c4; }
 
     const int runs[5] = {c0, c1, c2_up + c2_dn, c3, c4};
-    if (!CheckRatio11311(runs)) return false;
+    if (!CheckRatio11311(runs, 0.62)) return false;
     const int total = runs[0] + runs[1] + runs[2] + runs[3] + runs[4];
     const int top_y = cy - c2_up - c1 - c0 + 1;
     out_cy = top_y + total * 0.5 - 0.5;
@@ -507,7 +777,7 @@ bool VerifyDiagonal11311(const ZXing::ImageView& view, const HybridBlockGrid& gr
                               total <= static_cast<int>(approx_mod * 11.5);
         has_struct = scale_ok && (c0 >= 1 && c1 >= 1 && c2 >= 2 && c3 >= 1 && c4 >= 1);
         const int runs[5] = {c0, c1, c2, c3, c4};
-        return scale_ok && CheckRatio11311(runs);
+        return scale_ok && CheckRatio11311(runs, 0.55);
     };
     bool s1 = false, s2 = false;
     const bool ok1 = check_dir(1, 1, s1);
@@ -519,7 +789,7 @@ bool VerifyDiagonal11311(const ZXing::ImageView& view, const HybridBlockGrid& gr
 
 std::vector<FinderCenter> FindStandardFinders(
     const ZXing::ImageView& view, const HybridBlockGrid& grid,
-    int x0, int y0, int x1, int y1, int row_step)
+    int x0, int y0, int x1, int y1, int row_step, bool edge_rows)
 {
     std::vector<FinderCenter> centers;
     x0 = std::clamp(x0, 0, view.width());
@@ -529,23 +799,26 @@ std::vector<FinderCenter> FindStandardFinders(
     if (x1 - x0 < 14 || y1 - y0 < 14) return centers;
 
     for (int y = y0; y < y1; y += row_step) {
+        if (edge_rows && y - y0 >= (y1 - y0) / 4 && y1 - y > (y1 - y0) / 4) continue;
         const uint8_t* row = view.data() + static_cast<size_t>(y) * view.rowStride();
         int runs[5]{};
         int state = 0; // 0:B, 1:W, 2:B, 3:W, 4:B
         // A finder ending exactly at the right crop boundary has no
         // trailing white pixel. Flush the last run with one synthetic
         // separator. Never read beyond the exclusive crop (or row stride).
+        const int gby = std::clamp((y - grid.oy) >> HybridBlockGrid::kShift, 0, grid.bh - 1);
+        const uint8_t* trow = grid.thresh.data() + static_cast<size_t>(gby) * grid.bw;
         for (int x = x0;; ++x) {
-            const bool dark = x < x1 && row[x] < grid.ThreshAt(x, y);
+            const bool dark = x < x1 && row[x] < trow[std::clamp((x - grid.ox) >> HybridBlockGrid::kShift, 0, grid.bw - 1)];
             if ((state & 1) == 0) { // expecting dark
                 if (dark) {
                     runs[state]++;
                 } else {
                     if (state == 4) {
-                        if (CheckRatio11311(runs)) {
+                        if (CheckRatio11311(runs, 0.62)) {
                             const int total = runs[0] + runs[1] + runs[2] + runs[3] + runs[4];
                             const double h_mod = total / 7.0;
-                            if (h_mod >= 1.5) {
+                            if (h_mod >= 1.32) {
                             const double h_cx = x - 0.5 - runs[4] - runs[3] - runs[2] * 0.5;
                             double v_cy = 0.0, v_mod = 0.0;
                             const int icx = std::clamp(static_cast<int>(std::lround(h_cx)), x0, x1 - 1);
@@ -553,7 +826,11 @@ std::vector<FinderCenter> FindStandardFinders(
                                 std::abs(h_mod - v_mod) <= std::max(1.5, 0.35 * std::max(h_mod, v_mod))) {
                                 const double avg_mod = 0.5 * (h_mod + v_mod);
                                 const int icy = std::clamp(static_cast<int>(std::lround(v_cy)), y0, y1 - 1);
-                                if (VerifyDiagonal11311(view, grid, icx, icy, avg_mod)) {
+                                // At two pixels per module, a diagonal can lose a whole
+                                // white run to blur. Strong ring agreement on eight rays
+                                // can confirm the two axial runs independently.
+                                const int hits = FinderHits2D(view, grid, h_cx, v_cy, avg_mod);
+                                if (hits >= 20 || (hits >= 17 && VerifyDiagonal11311(view, grid, icx, icy, avg_mod))) {
                                     bool merged = false;
                                     for (auto& c : centers) {
                                         if (std::abs(c.x - h_cx) <= avg_mod * 2.5 &&
@@ -603,7 +880,8 @@ std::vector<FinderCenter> FindStandardFinders(
 // Perspective- and rotation-aware BR hollow-dot corner refinement using the
 // quad's own (u, v) unit axes and local adaptive thresholds.
 bool RefineBrCorner(const ZXing::ImageView& view, const HybridBlockGrid& grid,
-                    Point2f& br, const Point2f& u_unit, const Point2f& v_unit, double mod_px)
+                    Point2f& br, const Point2f& u_unit, const Point2f& v_unit,
+                    double mod_px, bool allow_wide = true)
 {
     const auto score_center = [&](double cx, double cy) -> int {
         int score = 0;
@@ -662,45 +940,71 @@ bool RefineBrCorner(const ZXing::ImageView& view, const HybridBlockGrid& grid,
     double best_x = br.x, best_y = br.y;
     int best_score = score_center(br.x, br.y);
     double best_dist2 = 0.0;
-    const int search_r = std::max(10, static_cast<int>(std::ceil(mod_px * 11.0)));
-    const int coarse_step = std::max(2, static_cast<int>(std::lround(mod_px * 0.9)));
-    for (int dy = -search_r; dy <= search_r; dy += coarse_step) {
-        const double cy = br.y + dy;
-        if (cy < 4 || cy >= view.height() - 4) continue;
-        for (int dx = -search_r; dx <= search_r; dx += coarse_step) {
-            const double cx = br.x + dx;
-            if (cx < 4 || cx >= view.width() - 4) continue;
-            int white_ok = 0;
-            for (int k = 0; k < 4; ++k) {
-                if (!grid.IsDark(view, cx + gu[k], cy + gv[k])) ++white_ok;
-            }
-            if (white_ok < 3) continue;
-            const int sc = score_center(cx, cy);
-            const double d2 = static_cast<double>(dx) * dx + static_cast<double>(dy) * dy;
-            if (sc > best_score || (sc == best_score && d2 < best_dist2)) {
-                best_score = sc;
-                best_dist2 = d2;
-                best_x = cx;
-                best_y = cy;
+    // Check immediate +-3px neighborhood first so well-predicted tiles stay locked on true BR.
+    if (best_score < 34) {
+        for (int dy = -3; dy <= 3; ++dy) {
+            const double cy = br.y + dy;
+            if (cy < 4 || cy >= view.height() - 4) continue;
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                const double cx = br.x + dx;
+                if (cx < 4 || cx >= view.width() - 4) continue;
+                const int sc = score_center(cx, cy);
+                const double d2 = static_cast<double>(dx) * dx + static_cast<double>(dy) * dy;
+                if (sc > best_score || (sc == best_score && d2 < best_dist2)) {
+                    best_score = sc;
+                    best_dist2 = d2;
+                    best_x = cx;
+                    best_y = cy;
+                }
             }
         }
     }
-    // Stage 2: 1-pixel fine search around coarse peak
-    const double peak_x = best_x, peak_y = best_y;
-    const int fine_r = coarse_step + 1;
-    for (int dy = -fine_r; dy <= fine_r; ++dy) {
-        const double cy = peak_y + dy;
-        if (cy < 4 || cy >= view.height() - 4) continue;
-        for (int dx = -fine_r; dx <= fine_r; ++dx) {
-            const double cx = peak_x + dx;
-            if (cx < 4 || cx >= view.width() - 4) continue;
-            const int sc = score_center(cx, cy);
-            const double d2 = (cx - br.x) * (cx - br.x) + (cy - br.y) * (cy - br.y);
-            if (sc > best_score || (sc == best_score && d2 < best_dist2)) {
-                best_score = sc;
-                best_dist2 = d2;
-                best_x = cx;
-                best_y = cy;
+    const int local_best = best_score;
+    const int search_r = std::max(10, static_cast<int>(std::ceil(mod_px * 11.0)));
+    const int coarse_step = std::max(2, static_cast<int>(std::lround(mod_px * 0.75)));
+    if (allow_wide && best_score < (local_best >= 22 ? 30 : 34)) {
+        for (int dy = -search_r; dy <= search_r; dy += coarse_step) {
+            const double cy = br.y + dy;
+            if (cy < 4 || cy >= view.height() - 4) continue;
+            for (int dx = -search_r; dx <= search_r; dx += coarse_step) {
+                const double cx = br.x + dx;
+                if (cx < 4 || cx >= view.width() - 4) continue;
+                int white_ok = 0;
+                for (int k = 0; k < 4; ++k) {
+                    if (!grid.IsDark(view, cx + gu[k], cy + gv[k])) ++white_ok;
+                }
+                if (white_ok < 3) continue;
+                const int sc = score_center(cx, cy);
+                const double d2 = static_cast<double>(dx) * dx + static_cast<double>(dy) * dy;
+                const int min_need = (local_best >= 22 && d2 > 16.0) ? (local_best + 6) : -999;
+                if (sc >= min_need && (sc > best_score || (sc == best_score && d2 < best_dist2))) {
+                    best_score = sc;
+                    best_dist2 = d2;
+                    best_x = cx;
+                    best_y = cy;
+                }
+            }
+        }
+    }
+    // Stage 2: 1-pixel fine search around peak when not already strongly locked
+    if (best_score < 38) {
+        const double peak_x = best_x, peak_y = best_y;
+        const int fine_r = coarse_step + 1;
+        for (int dy = -fine_r; dy <= fine_r; ++dy) {
+            const double cy = peak_y + dy;
+            if (cy < 4 || cy >= view.height() - 4) continue;
+            for (int dx = -fine_r; dx <= fine_r; ++dx) {
+                const double cx = peak_x + dx;
+                if (cx < 4 || cx >= view.width() - 4) continue;
+                const int sc = score_center(cx, cy);
+                const double d2 = (cx - br.x) * (cx - br.x) + (cy - br.y) * (cy - br.y);
+                if (sc > best_score || (sc == best_score && d2 < best_dist2)) {
+                    best_score = sc;
+                    best_dist2 = d2;
+                    best_x = cx;
+                    best_y = cy;
+                }
             }
         }
     }
@@ -708,16 +1012,17 @@ bool RefineBrCorner(const ZXing::ImageView& view, const HybridBlockGrid& grid,
     br.x = best_x;
     br.y = best_y;
 
-    // Stage 3: 2-pass sub-pixel centroid of the 7x7 dark outer ring in quad coordinates
-    const double inner_r = mod_px * 2.0;
-    const double outer_r = mod_px * 3.8;
+    // Stage 3: constrained sub-pixel refinement of the 7x7 dark outer ring
+    const double s1_x = best_x, s1_y = best_y;
+    const double inner_r = mod_px * 2.2;
+    const double outer_r = mod_px * 3.45;
     for (int iter = 0; iter < 2; ++iter) {
-        const int rad = std::max(6, static_cast<int>(std::ceil(mod_px * 4.2)));
+        const int rad = std::max(6, static_cast<int>(std::ceil(mod_px * 3.8)));
         const int x0 = std::clamp(static_cast<int>(std::lround(br.x)) - rad, 0, view.width() - 1);
         const int x1 = std::clamp(static_cast<int>(std::lround(br.x)) + rad, 0, view.width() - 1);
         const int y0 = std::clamp(static_cast<int>(std::lround(br.y)) - rad, 0, view.height() - 1);
         const int y1 = std::clamp(static_cast<int>(std::lround(br.y)) + rad, 0, view.height() - 1);
-        double sum_x = 0.0, sum_y = 0.0;
+        double sum_x = 0.0, sum_y = 0.0, weight_sum = 0.0;
         int count = 0;
         for (int y = y0; y <= y1; ++y) {
             const uint8_t* row = view.data() + static_cast<size_t>(y) * view.rowStride();
@@ -727,26 +1032,138 @@ bool RefineBrCorner(const ZXing::ImageView& view, const HybridBlockGrid& grid,
                 const double du = std::abs(dx * u_unit.x + dy * u_unit.y);
                 const double dv = std::abs(dx * v_unit.x + dy * v_unit.y);
                 const double cheb = std::max(du, dv);
-                if (cheb >= inner_r && cheb <= outer_r && row[x] < grid.ThreshAt(x, y)) {
-                    sum_x += x;
-                    sum_y += y;
+                const uint8_t th = grid.ThreshAt(x, y);
+                if (cheb >= inner_r && cheb <= outer_r && row[x] < th) {
+                    const double w = static_cast<double>(th - row[x]);
+                    sum_x += x * w;
+                    sum_y += y * w;
+                    weight_sum += w;
                     ++count;
                 }
             }
         }
-        if (count < 8) return false;
-        br.x = sum_x / count;
-        br.y = sum_y / count;
+        if (count < 8 || weight_sum <= 0.0) return false;
+        const double nx = sum_x / weight_sum;
+        const double ny = sum_y / weight_sum;
+        if (std::hypot(nx - s1_x, ny - s1_y) <= mod_px * 0.75) {
+            br.x = nx;
+            br.y = ny;
+        } else {
+            br.x = s1_x;
+            br.y = s1_y;
+            break;
+        }
+    }
+    if (mod_px < 2.7) {
+        br.x = s1_x;
+        br.y = s1_y;
+        RefineCornerSubpixel(view, br, u_unit, v_unit, mod_px, true, 0.85);
     }
     return true;
 }
 
-bool ParseHeaderCopy(const uint8_t raw16[kHeaderTotal], int expected_n, size_t& out_payload_len, size_t& out_rs_parity, uint8_t& out_version) {
+// v3 uses 25 protected 5x5 targets, spaced 32 modules apart. Fit residuals
+// in module coordinates so the same search works at any sensor rotation.
+struct AlignmentMesh {
+    Point2f offsets[5][5]{};
+
+    bool Fit(const ZXing::ImageView& view, const Homography& H) {
+        int found = 0;
+        for (int y = 0; y < 5; ++y) {
+            for (int x = 0; x < 5; ++x) {
+                const double u = 11.5 + 32 * x, v = 11.5 + 32 * y;
+                Point2f best{};
+                double peak = 0;
+                for (double step : {0.55, 0.18, 0.06}) {
+                    const Point2f origin = best;
+                    const int radius = step > 0.5 ? 3 : 1;
+                    for (int j = -radius; j <= radius; ++j) {
+                        for (int i = -radius; i <= radius; ++i) {
+                            const double du = origin.x + step * i, dv = origin.y + step * j;
+                            int black = 0, white = 0;
+                            for (int r = -2; r <= 2; ++r) {
+                                for (int c = -2; c <= 2; ++c) {
+                                    const auto p = H.Map(u + du + c, v + dv + r);
+                                    const int lum = SampleLumBilinear(view, p.x, p.y);
+                                    if (std::max(std::abs(r), std::abs(c)) == 1) white += lum;
+                                    else black += lum;
+                                }
+                            }
+                            const double score = white / 8.0 - black / 17.0 - 2 * (du * du + dv * dv);
+                            if (score > peak) {
+                                peak = score;
+                                best = {du, dv};
+                            }
+                        }
+                    }
+                }
+                if (peak >= 15) {
+                    offsets[y][x] = best;
+                    ++found;
+                }
+            }
+        }
+        return found >= 16;
+    }
+
+    // Interpolate between neighbouring targets. Taper the residual at
+    // the outer finders, whose centres already define the homography.
+    Point2f At(int r, int c) const {
+        const double x = std::clamp((c - 11) / 32.0, 0.0, 4.0);
+        const double y = std::clamp((r - 11) / 32.0, 0.0, 4.0);
+        const int i = std::min(3, static_cast<int>(x));
+        const int j = std::min(3, static_cast<int>(y));
+        const double fx = x - i, fy = y - j;
+        const int last = kDenseSide - 1;
+        const int corner_distance = std::max(std::min(r, last - r), std::min(c, last - c));
+        const double weight = std::clamp((corner_distance - 3) / 8.0, 0.0, 1.0);
+        const auto blend = [&](double Point2f::*axis) {
+            const double a = offsets[j][i].*axis * (1 - fx) + offsets[j][i + 1].*axis * fx;
+            const double b = offsets[j + 1][i].*axis * (1 - fx) + offsets[j + 1][i + 1].*axis * fx;
+            return weight * ((1 - fy) * a + fy * b);
+        };
+        return {blend(&Point2f::x), blend(&Point2f::y)};
+    }
+};
+
+// Unknown headers in a wide tracked window often belong to a triangle
+// spanning two tiles. Check the alternating tracks near all four corners
+// before spending a full alignment search on such a candidate.
+bool PlausibleMesh(const ZXing::ImageView& view, const HybridBlockGrid& grid, const Homography& H) {
+    int hits = 0;
+    for (int i = 8; i < 16; ++i) {
+        for (int k : {i, kDenseSide - 1 - i}) {
+            for (int edge : {6, kDenseSide - 7}) {
+                for (auto p : {H.Map(k + 0.5, edge + 0.5), H.Map(edge + 0.5, k + 0.5)}) {
+                    const bool dark = SampleLumBilinear(view, p.x, p.y) < grid.ThreshAtBilinear(p.x, p.y);
+                    hits += dark == ((k & 1) == 0);
+                }
+            }
+        }
+    }
+    return hits >= 44;
+}
+
+inline bool V3Axis(int x) {
+    return x % 32 >= 9 && x % 32 <= 13;
+}
+
+inline int MaskDelta(int id, int r, int c) {
+    switch (id) {
+        case 1: return (r / 2 + c / 3) & 1;
+        case 2: return (r / 3 + c / 2) & 1;
+        case 3: return ((r + c) / 3) & 1;
+        default: return 0;
+    }
+}
+
+bool ParseHeaderCopy(const uint8_t raw16[kHeaderTotal], int expected_n, size_t& out_payload_len, size_t& out_rs_parity, uint8_t& out_version, uint8_t& out_mask) {
     uint8_t buf[kHeaderTotal];
     std::copy(raw16, raw16 + kHeaderTotal, buf);
     if (!RsDecodeInPlace(buf, kHeaderTotal, kHeaderParity)) return false;
     if (buf[0] != kMagic0 || buf[1] != kMagic1) return false;
-    if (buf[2] != kVersion1 && buf[2] != kVersion2) return false;
+    if (buf[2] != kVersion1 && buf[2] != kVersion2 && buf[2] != kVersion3) return false;
+    if (buf[2] == kVersion3 && (expected_n != kDenseSide || buf[5] > 3 || buf[4] != 16)) return false;
     if (buf[3] != static_cast<uint8_t>(expected_n)) return false;
     const size_t rs_p = buf[4];
     if (rs_p == 0 || rs_p > kMaxRsParity) return false;
@@ -758,13 +1175,44 @@ bool ParseHeaderCopy(const uint8_t raw16[kHeaderTotal], int expected_n, size_t& 
     out_payload_len = plen;
     out_rs_parity = rs_p;
     out_version = buf[2];
+    out_mask = buf[2] == kVersion3 ? buf[5] : 0;
     return true;
 }
+
+// Worker-local geometric hints only. No pixels or payloads survive a call.
+// With a stationary camera the previous corners and residuals can bypass
+// finder detection. A failed header or RS check falls back to normal tracking.
+struct DensePose {
+    Bbox box{};
+    Point2f tl{}, tr{}, bl{}, br{};
+    double mod = 0;
+    bool curved = false;
+    AlignmentMesh mesh{};
+};
+struct PoseCache {
+    std::array<DensePose, MaxTrackedCodes> poses{};
+    size_t next = 0;
+
+    DensePose* Find(const Bbox& box) {
+        for (auto& pose : poses)
+            if (pose.box == box) return &pose;
+        return nullptr;
+    }
+
+    void Save(const DensePose& pose) {
+        if (auto* existing = Find(pose.box)) *existing = pose;
+        else {
+            poses[next] = pose;
+            next = (next + 1) % poses.size();
+        }
+    }
+};
+thread_local PoseCache dense_cache;
 
 std::optional<DecodeResult> TryDecodeQuad(
     const ZXing::ImageView& view, const HybridBlockGrid& grid,
     const Point2f& tl, const Point2f& tr, const Point2f& bl, const Point2f& br,
-    double mod_px, int grid_side)
+    double mod_px, int grid_side, const DensePose* cached = nullptr, bool quick = false)
 {
     const double d_top = std::hypot(tr.x - tl.x, tr.y - tl.y);
     const double d_left = std::hypot(bl.x - tl.x, bl.y - tl.y);
@@ -773,24 +1221,28 @@ std::optional<DecodeResult> TryDecodeQuad(
     if ((n_est & 1) == 0) n_est += 1;
     n_est = std::clamp(n_est, kMinSide, kMaxSide);
 
-    const auto sample_bit = [&](const Homography& H, int r, int c, double du, double dv) -> uint8_t {
-        const Point2f p = H.Map(c + 0.5 + du, r + 0.5 + dv);
-        const int lum = SampleLumBilinear(view, p.x, p.y);
-        const int ix = std::clamp(static_cast<int>(std::lround(p.x)), 0, view.width() - 1);
-        const int iy = std::clamp(static_cast<int>(std::lround(p.y)), 0, view.height() - 1);
-        const uint8_t dark = lum < grid.ThreshAt(ix, iy) ? 1 : 0;
+    const double sharp_alpha = (mod_px < 2.15) ? 1.45 : (mod_px < 2.55 ? 0.65 : 0.0);
+    const auto sample_bit_warp = [&](const WarpGrid& W, int r, int c, double du, double dv,
+                                     double alpha_val, int thresh_bias, int* out_margin = nullptr) -> uint8_t {
+        const Point2f p = W.MapGrid(r, c, du, dv);
+        const int lum = SampleLumSharp(view, p.x, p.y, alpha_val);
+        const double thr = grid.ThreshAtBilinear(p.x, p.y) + thresh_bias;
+        if (out_margin) {
+            *out_margin = std::clamp(static_cast<int>(std::lround(std::abs(lum - thr))), 0, 255);
+        }
+        const uint8_t dark = lum < thr ? 1 : 0;
         const uint8_t mask = ((r + c) & 1) == 0 ? 1 : 0;
         return dark ^ mask;
     };
 
     // Rank odd grid sizes in [n_est - 16, n_est + 16] by timing-track agreement
     // along top (row 0) and left (col 0) edges so blurred finder widths never miss the true N.
-    struct NScore { int n; int score; int dist; };
+    struct NScore { int n; int score; int max_score; int anchor_score; int anchor_max; int dist; };
     std::vector<NScore> ranked;
     ranked.reserve(17);
     const auto sample_dark_raw = [&](const Homography& H, int r, int c) -> bool {
         const Point2f p = H.Map(c + 0.5, r + 0.5);
-        const int lum = SampleLumBilinear(view, p.x, p.y);
+        const int lum = SampleLumSharp(view, p.x, p.y, sharp_alpha);
         const int ix = std::clamp(static_cast<int>(std::lround(p.x)), 0, view.width() - 1);
         const int iy = std::clamp(static_cast<int>(std::lround(p.y)), 0, view.height() - 1);
         return lum < grid.ThreshAt(ix, iy);
@@ -798,7 +1250,7 @@ std::optional<DecodeResult> TryDecodeQuad(
     // A validated tracked size bypasses dimension search. Full scans always
     // rediscover the size. Header, RS and payload checks remain unchanged.
     if (grid_side >= kMinSide && grid_side <= kMaxSide && (grid_side & 1)) {
-        ranked.push_back({grid_side, 0, 0});
+        ranked.push_back({grid_side, 1, 1, 1, 1, 0});
     } else for (int delta = -16; delta <= 16; delta += 2) {
         const int n = n_est + delta;
         if (n < kMinSide || n > kMaxSide || (n & 1) == 0) continue;
@@ -806,26 +1258,47 @@ std::optional<DecodeResult> TryDecodeQuad(
         const Point2f dst[4] = {tl, tr, bl, br};
         Homography H;
         if (!ComputeHomography(src, dst, H)) continue;
-        int sc = 0;
+        int sc = 0, sc_max = 0;
+        int asc = 0, asc_max = 0;
         const int span = n - 16;
-        const int step = std::max(1, span / 12);
+        // An even stride would test only the dark half of the timing pattern.
+        const int step = std::max(1, span / 12) | 1;
         // Perimeter timing tracks live at r=6, r=n-7, c=6, c=n-7 with dark == (((r+c)&1)==0).
-        // Since n is odd, both 6 and n-7 are even, so dark == ((k & 1) == 0).
+        // Rank N uniformly across the full edge; also track corner-anchor agreement so
+        // barrel-bowed edges are not rejected prematurely at the 62% gate.
         for (int k = 8; k < n - 8; k += step) {
             const bool want = (k & 1) == 0;
-            if (sample_dark_raw(H, 6, k) == want) ++sc;
-            if (sample_dark_raw(H, n - 7, k) == want) ++sc;
-            if (sample_dark_raw(H, k, 6) == want) ++sc;
-            if (sample_dark_raw(H, k, n - 7) == want) ++sc;
+            const bool near_corner = (k < 28 || k > n - 29);
+            const int hits =
+                (sample_dark_raw(H, 6, k) == want ? 1 : 0) +
+                (sample_dark_raw(H, n - 7, k) == want ? 1 : 0) +
+                (sample_dark_raw(H, k, 6) == want ? 1 : 0) +
+                (sample_dark_raw(H, k, n - 7) == want ? 1 : 0);
+            sc += hits;
+            sc_max += 4;
+            if (near_corner) {
+                asc += hits;
+                asc_max += 4;
+            }
         }
-        ranked.push_back({n, sc, std::abs(delta)});
+        ranked.push_back({n, sc, sc_max, asc, asc_max, std::abs(delta)});
     }
     std::sort(ranked.begin(), ranked.end(), [](const NScore& a, const NScore& b) {
-        if (a.score != b.score) return a.score > b.score;
+        const int pa = a.max_score > 0 ? (a.score * 1000) / a.max_score : 0;
+        const int pb = b.max_score > 0 ? (b.score * 1000) / b.max_score : 0;
+        if (pa != pb) return pa > pb;
         return a.dist < b.dist;
     });
     const size_t try_count = std::min<size_t>(ranked.size(), 7);
     for (size_t ci = 0; ci < try_count; ++ci) {
+        // Fake inter-tile quads score around ~50% on perimeter timing tracks; allow barrel-bowed
+        // tiles whose corner anchors agree even if mid-edge points sag off the chord.
+        const bool full_ok = ranked[ci].max_score == 0 || ranked[ci].score * 100 >= ranked[ci].max_score * 62;
+        const bool anchor_ok = ranked[ci].anchor_max > 0 && ranked[ci].anchor_score * 100 >= ranked[ci].anchor_max * 75;
+        // Sorting by full-edge score does not order the corner scores.
+        if (grid_side == 0 && !full_ok && !anchor_ok) {
+            continue;
+        }
         const int n = ranked[ci].n;
         const Point2f src[4] = {
             {3.5, 3.5},
@@ -841,31 +1314,217 @@ std::optional<DecodeResult> TryDecodeQuad(
         // If a phase's header succeeds but payload RS fails, continue trying other phases.
         const double phases[5][2] = {{0.0, 0.0}, {0.20, 0.0}, {-0.20, 0.0}, {0.0, 0.20}, {0.0, -0.20}};
         uint8_t hdr_bytes[kHeaderTotal * kHeaderCopies]{};
-
-        for (int ph = 0; ph < 5; ++ph) {
-            const double du = phases[ph][0];
-            const double dv = phases[ph][1];
+        const double true_mod_n = avg_span / std::max(1, n - 7);
+        uint8_t mask_id = 0;
+        AlignmentMesh mesh;
+        if (cached && cached->curved) mesh = cached->mesh;
+        bool fit_attempted = false, fit_ok = false;
+        const auto fit_mesh = [&]() {
+            if (!fit_attempted) {
+                fit_attempted = true;
+                fit_ok = mesh.Fit(view, H);
+            }
+            return fit_ok;
+        };
+        auto sample_header_and_parse = [&](const WarpGrid& W, double pdu, double pdv, double hdr_alpha,
+                                           size_t& out_len, size_t& out_par, uint8_t& out_ver,
+                                           size_t& out_bit_idx, int& out_cr, int& out_cc, bool local = false) -> bool {
             std::fill(std::begin(hdr_bytes), std::end(hdr_bytes), 0);
-            size_t bit_idx = 0;
+            size_t bidx = 0;
             const size_t hdr_bits = kHeaderTotal * kHeaderCopies * 8;
-            int cur_r = 0, cur_c = 0;
-            for (int r = 0; r < n && bit_idx < hdr_bits; ++r) {
-                for (int c = 0; c < n && bit_idx < hdr_bits; ++c) {
+            int cr = 0, cc = 0;
+            for (int r = 0; r < n && bidx < hdr_bits; ++r) {
+                for (int c = 0; c < n && bidx < hdr_bits; ++c) {
                     if (IsFunctionModule(n, r, c, false)) continue;
-                    if (sample_bit(H, r, c, du, dv)) {
-                        hdr_bytes[bit_idx >> 3] |= static_cast<uint8_t>(1u << (7 - (bit_idx & 7)));
+                    const Point2f offset = local ? mesh.At(r, c) : Point2f{};
+                    if (sample_bit_warp(W, r, c, pdu + offset.x, pdv + offset.y, hdr_alpha, 0, nullptr)) {
+                        hdr_bytes[bidx >> 3] |= static_cast<uint8_t>(1u << (7 - (bidx & 7)));
                     }
-                    ++bit_idx;
-                    cur_r = r;
-                    cur_c = c;
+                    ++bidx;
+                    cr = r;
+                    cc = c;
                 }
             }
-            size_t payload_len = 0, rs_parity = 0;
-            uint8_t hdr_version = kVersion1;
-            if (!ParseHeaderCopy(hdr_bytes, n, payload_len, rs_parity, hdr_version) &&
-                !ParseHeaderCopy(hdr_bytes + kHeaderTotal, n, payload_len, rs_parity, hdr_version)) {
+            out_bit_idx = bidx;
+            out_cr = cr;
+            out_cc = cc;
+            return ParseHeaderCopy(hdr_bytes, n, out_len, out_par, out_ver, mask_id) ||
+                   ParseHeaderCopy(hdr_bytes + kHeaderTotal, n, out_len, out_par, out_ver, mask_id);
+        };
+
+        // Shared builder for timing-locked 9-node biquadratic WarpGrid (handles barrel/rolling warp).
+        const auto build_warp_grid = [&](const Homography& Hbase, WarpGrid& Wout) -> bool {
+            const int mid = n / 2;
+            Wout = WarpGrid{};
+            Wout.H = Hbase;
+            Wout.mid = static_cast<double>(mid);
+            Wout.half_span = std::max(1.0, mid - 3.0);
+            const double ta = (true_mod_n < 2.2) ? 1.0 : 0.4;
+            const int k_lo = std::max(8, mid - 14);
+            const int k_hi = std::min(n - 9, mid + 14);
+            auto find_edge_delta = [&](bool horiz, int fixed_rc, double& out_dx, double& out_dy) {
+                double bu = 0.0, bv = 0.0, best = -1e12;
+                for (double step : {0.55, 0.18, 0.06}) {
+                    const double cu = bu, cv = bv;
+                    for (int iv = -2; iv <= 2; ++iv) {
+                        for (int iu = -2; iu <= 2; ++iu) {
+                            const double u = cu + iu * step;
+                            const double v = cv + iv * step;
+                            if (std::abs(u) > 1.5 || std::abs(v) > 2.5) continue;
+                            double sc = 0.0;
+                            for (int k = k_lo; k <= k_hi; ++k) {
+                                const double sgn = ((k & 1) == 0) ? -1.0 : 1.0;
+                                const Point2f p = horiz
+                                    ? Hbase.Map(k + 0.5 + u, fixed_rc + 0.5 + v)
+                                    : Hbase.Map(fixed_rc + 0.5 + u, k + 0.5 + v);
+                                sc += sgn * SampleLumSharp(view, p.x, p.y, ta);
+                            }
+                            if (sc > best) { best = sc; bu = u; bv = v; }
+                        }
+                    }
+                }
+                const Point2f nom = horiz ? Hbase.Map(mid + 0.5, fixed_rc + 0.5)
+                                          : Hbase.Map(fixed_rc + 0.5, mid + 0.5);
+                const Point2f act = horiz ? Hbase.Map(mid + 0.5 + bu, fixed_rc + 0.5 + bv)
+                                          : Hbase.Map(fixed_rc + 0.5 + bu, mid + 0.5 + bv);
+                out_dx = act.x - nom.x;
+                out_dy = act.y - nom.y;
+            };
+            find_edge_delta(true, 6, Wout.dx[0][1], Wout.dy[0][1]);
+            find_edge_delta(true, n - 7, Wout.dx[2][1], Wout.dy[2][1]);
+            find_edge_delta(false, 6, Wout.dx[1][0], Wout.dy[1][0]);
+            find_edge_delta(false, n - 7, Wout.dx[1][2], Wout.dy[1][2]);
+            if (n >= kCenterMinSide) {
+                double cu_off = 0.0, cv_off = 0.0, best_c = -1e12;
+                for (double step : {0.50, 0.16, 0.05}) {
+                    const double bx = cu_off, by = cv_off;
+                    for (int iv = -2; iv <= 2; ++iv) {
+                        for (int iu = -2; iu <= 2; ++iu) {
+                            const double ox = bx + iu * step;
+                            const double oy = by + iv * step;
+                            if (std::abs(ox) > 2.2 || std::abs(oy) > 2.2) continue;
+                            int dsum = 0, dcnt = 0, lsum = 0, lcnt = 0;
+                            for (int dr = -2; dr <= 2; ++dr) {
+                                for (int dc = -2; dc <= 2; ++dc) {
+                                    const bool want_d = (dr == -2 || dr == 2 || dc == -2 || dc == 2 || (dr == 0 && dc == 0));
+                                    const Point2f pt = Hbase.Map(mid + dc + 0.5 + ox, mid + dr + 0.5 + oy);
+                                    const int lum = SampleLumBilinear(view, pt.x, pt.y);
+                                    if (want_d) { dsum += lum; ++dcnt; }
+                                    else { lsum += lum; ++lcnt; }
+                                }
+                            }
+                            const double sc = (lcnt > 0 && dcnt > 0)
+                                ? (static_cast<double>(lsum) / lcnt - static_cast<double>(dsum) / dcnt)
+                                : 0.0;
+                            if (sc > best_c) { best_c = sc; cu_off = ox; cv_off = oy; }
+                        }
+                    }
+                }
+                const Point2f nom_c = Hbase.Map(mid + 0.5, mid + 0.5);
+                const Point2f act_c = Hbase.Map(mid + 0.5 + cu_off, mid + 0.5 + cv_off);
+                Wout.dx[1][1] = act_c.x - nom_c.x;
+                Wout.dy[1][1] = act_c.y - nom_c.y;
+            } else {
+                Wout.dx[1][1] = 0.25 * (Wout.dx[0][1] + Wout.dx[2][1] + Wout.dx[1][0] + Wout.dx[1][2]);
+                Wout.dy[1][1] = 0.25 * (Wout.dy[0][1] + Wout.dy[2][1] + Wout.dy[1][0] + Wout.dy[1][2]);
+            }
+            Wout.has_warp = true;
+            return true;
+        };
+
+        const bool near_best = ci == 1 && (ranked[1].score + 2) * ranked[0].max_score >=
+                                           ranked[0].score * ranked[1].max_score;
+        const int max_ph = (grid_side > 0 || ci == 0 || near_best) ? 5 : 1;
+        const double br_nudges[5][2] = {{0.0, 0.0}, {0.30, 0.30}, {-0.30, -0.30}, {0.30, -0.30}, {-0.30, 0.30}};
+        bool header_verified_once = false;
+        bool mesh_attempted = false;
+        bool warp_attempted = false;
+        Homography Hr_cache{};
+        WarpGrid Wq_cache{};
+        const auto try_build_warp = [&]() -> bool {
+            if (warp_attempted) return false;
+            warp_attempted = true;
+            Point2f rtl = tl, rtr = tr, rbl = bl, rbr = br;
+            RefineQuadWithTiming(view, rtl, rtr, rbl, rbr, n, true_mod_n);
+            const Point2f dstr[4] = {rtl, rtr, rbl, rbr};
+            if (!ComputeHomography(src, dstr, Hr_cache)) return false;
+            return build_warp_grid(Hr_cache, Wq_cache);
+        };
+
+        Homography H_bn_scratch{};
+        WarpGrid W_top_half{};
+        for (int bn = 0; bn < (quick ? 1 : 6); ++bn) {
+            // bn == 5: ultra-cheap 1D top-edge midpoint sag probe when barrel warp bowed r=0..1 header.
+            if (bn == 5) {
+                if (header_verified_once || ci > 1 || n < 105 || mod_px >= 3.6) break;
+                const int mid = n / 2;
+                const int k_lo = std::max(8, mid - 8);
+                const int k_hi = std::min(n - 9, mid + 8);
+                double best_dv = 0.0, best_sc = -1e12, sc0 = 0.0;
+                for (double cand_dv : {0.0, -2.5, -2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, 2.5}) {
+                    double s = 0.0;
+                    for (int k = k_lo; k <= k_hi; ++k) {
+                        const Point2f pt = H.Map(k + 0.5, 6.5 + cand_dv);
+                        s += (((k & 1) == 0) ? -1.0 : 1.0) * SampleLumBilinear(view, pt.x, pt.y);
+                    }
+                    if (cand_dv == 0.0) sc0 = s;
+                    if (s > best_sc) { best_sc = s; best_dv = cand_dv; }
+                }
+                if (std::abs(best_dv) < 0.4 || best_sc <= sc0 + 60.0) break;
+                W_top_half = WarpGrid{};
+                W_top_half.H = H;
+                W_top_half.mid = static_cast<double>(mid);
+                W_top_half.half_span = std::max(1.0, mid - 3.0);
+                const Point2f nom_t = H.Map(mid + 0.5, 6.5);
+                const Point2f act_t = H.Map(mid + 0.5, 6.5 + best_dv);
+                W_top_half.dx[0][1] = act_t.x - nom_t.x;
+                W_top_half.dy[0][1] = act_t.y - nom_t.y;
+                W_top_half.has_warp = true;
+            } else if (bn > 0 && !header_verified_once) {
+                bn = 4; // skip bn == 1..4 on unverified header, try curved bn == 5 next
                 continue;
             }
+            const bool use_quad_hdr = (bn == 5);
+            const Homography* H_cur_ptr = &H;
+            if (bn > 0 && bn < 5) {
+                const Point2f dst_bn[4] = {
+                    tl, tr, bl,
+                    {br.x + br_nudges[bn][0] * mod_px, br.y + br_nudges[bn][1] * mod_px}
+                };
+                if (!ComputeHomography(src, dst_bn, H_bn_scratch)) continue;
+                H_cur_ptr = &H_bn_scratch;
+            }
+            const Homography& H_cur = *H_cur_ptr;
+            const int ph_limit = bn == 0 ? (quick ? std::min(2, max_ph) : max_ph) : 1;
+        for (int ph = 0; ph < ph_limit; ++ph) {
+            const double du = phases[ph][0];
+            const double dv = phases[ph][1];
+            WarpGrid W_cur{};
+            if (use_quad_hdr) {
+                W_cur = W_top_half;
+            } else {
+                W_cur.H = H_cur;
+            }
+            size_t payload_len = 0, rs_parity = 0, bit_idx = 0;
+            uint8_t hdr_version = kVersion1;
+            int cur_r = 0, cur_c = 0;
+            const auto read_header = [&](double alpha, bool local = false) {
+                return sample_header_and_parse(W_cur, du, dv, alpha, payload_len, rs_parity,
+                                               hdr_version, bit_idx, cur_r, cur_c, local);
+            };
+            bool local_header = false;
+            if (cached) {
+                local_header = cached->curved;
+                if (!read_header(sharp_alpha, local_header) || hdr_version != kVersion3) return std::nullopt;
+            } else if (!read_header(sharp_alpha) &&
+                !(sharp_alpha > 0.0 && ph == 0 && (bn == 0 || bn == 5) && read_header(0))) {
+                if (n != kDenseSide || bn != 0 || ph != 0 ||
+                    (grid_side == 0 && ci > 1) || !PlausibleMesh(view, grid, H) || !fit_mesh() ||
+                    !read_header(sharp_alpha, true) || hdr_version != kVersion3) continue;
+                local_header = true;
+            }
+            header_verified_once = true;
+            const bool dense = hdr_version == kVersion3;
             const bool has_center = (hdr_version >= kVersion2 && n >= kCenterMinSide);
 
             // For AF-Grid v2 (N >= 105), locate the 5x5 center alignment target
@@ -880,11 +1539,9 @@ std::optional<DecodeResult> TryDecodeQuad(
                     for (int dr = -2; dr <= 2; ++dr) {
                         for (int dc = -2; dc <= 2; ++dc) {
                             const bool want = (dr == -2 || dr == 2 || dc == -2 || dc == 2 || (dr == 0 && dc == 0));
-                            const Point2f p = H.Map(mid + dc + 0.5 + du + ox, mid + dr + 0.5 + dv + oy);
+                            const Point2f p = H_cur.Map(mid + dc + 0.5 + du + ox, mid + dr + 0.5 + dv + oy);
                             const int lum = SampleLumBilinear(view, p.x, p.y);
-                            const int ix = std::clamp(static_cast<int>(std::lround(p.x)), 0, view.width() - 1);
-                            const int iy = std::clamp(static_cast<int>(std::lround(p.y)), 0, view.height() - 1);
-                            const bool is_dark = lum < grid.ThreshAt(ix, iy);
+                            const bool is_dark = lum < grid.ThreshAtBilinear(p.x, p.y);
                             if (is_dark == want) ++sc;
                             if (want) { dark_sum += lum; ++dark_cnt; }
                             else { light_sum += lum; ++light_cnt; }
@@ -924,85 +1581,201 @@ std::optional<DecodeResult> TryDecodeQuad(
             const size_t max_data = 255 - rs_parity;
             const size_t num_blocks = std::max<size_t>(1, (payload_len + max_data - 1) / max_data);
             const size_t total_cw_bytes = kHeaderTotal * kHeaderCopies + payload_len + num_blocks * rs_parity;
-            const size_t usable_bytes = static_cast<size_t>(n * n - 4 * n - 192 - (has_center ? 25 : 0)) / 8;
+            const size_t usable_bytes = static_cast<size_t>(n * n - 4 * n - 192 - (dense ? 625 : has_center ? 25 : 0)) / 8;
             if (total_cw_bytes > usable_bytes) continue;
 
             std::vector<uint8_t> cw(total_cw_bytes, 0);
-            std::copy(hdr_bytes, hdr_bytes + kHeaderTotal * kHeaderCopies, cw.begin());
+            std::vector<uint8_t> cw_conf(total_cw_bytes, 255);
             const size_t total_bits = total_cw_bytes * 8;
             const double half_span = std::max(1.0, n * 0.5 - 3.5);
-            for (int r = cur_r; r < n && bit_idx < total_bits; ++r) {
-                const int c_start = (r == cur_r) ? cur_c + 1 : 0;
-                const double wr = std::max(0.0, 1.0 - std::abs(r + 0.5 - n * 0.5) / half_span);
-                for (int c = c_start; c < n && bit_idx < total_bits; ++c) {
-                    if (IsFunctionModule(n, r, c, has_center)) continue;
-                    double cu = du, cv = dv;
-                    if (center_du != 0.0 || center_dv != 0.0) {
-                        const double wc = std::max(0.0, 1.0 - std::abs(c + 0.5 - n * 0.5) / half_span);
-                        const double w = wr * wc;
-                        cu += center_du * w;
-                        cv += center_dv * w;
-                    }
-                    if (sample_bit(H, r, c, cu, cv)) {
-                        cw[bit_idx >> 3] |= static_cast<uint8_t>(1u << (7 - (bit_idx & 7)));
-                    }
-                    ++bit_idx;
-                }
-            }
-
-            // De-interleave and RS-decode each block
             const size_t base = payload_len / num_blocks;
             const size_t rem = payload_len % num_blocks;
             const size_t max_blk_data = base + (rem > 0 ? 1 : 0);
             std::vector<std::vector<uint8_t>> blocks(num_blocks);
+            std::vector<std::vector<uint8_t>> block_conf(num_blocks);
             for (size_t b = 0; b < num_blocks; ++b) {
                 const size_t dlen = base + (b < rem ? 1 : 0);
                 blocks[b].resize(dlen + rs_parity, 0);
-            }
-            size_t pos = kHeaderTotal * kHeaderCopies;
-            for (size_t j = 0; j < max_blk_data; ++j) {
-                for (size_t b = 0; b < num_blocks; ++b) {
-                    const size_t dlen = base + (b < rem ? 1 : 0);
-                    if (j < dlen) blocks[b][j] = cw[pos++];
-                }
-            }
-            for (size_t j = 0; j < rs_parity; ++j) {
-                for (size_t b = 0; b < num_blocks; ++b) {
-                    const size_t dlen = base + (b < rem ? 1 : 0);
-                    blocks[b][dlen + j] = cw[pos++];
-                }
+                block_conf[b].resize(dlen + rs_parity, 255);
             }
 
-            bool ok = true;
-            std::vector<uint8_t> payload;
-            payload.reserve(payload_len);
-            for (size_t b = 0; b < num_blocks; ++b) {
-                const size_t dlen = base + (b < rem ? 1 : 0);
-                if (!RsDecodeInPlace(blocks[b].data(), dlen + rs_parity, rs_parity)) {
-                    ok = false;
-                    break;
+            // Sample grid and run RS block decode (with optional low-margin erasure recovery).
+            const auto run_sample_and_rs = [&](const WarpGrid& W, bool copy_hdr,
+                                               double pdu, double pdv, double alpha_val, int thresh_bias,
+                                               bool try_erasures, std::vector<uint8_t>& out_payload,
+                                               const AlignmentMesh* mesh = nullptr) -> size_t {
+                std::fill(cw.begin(), cw.end(), 0);
+                std::fill(cw_conf.begin(), cw_conf.end(), 255);
+                size_t bidx = 0;
+                if (copy_hdr) {
+                    std::copy(hdr_bytes, hdr_bytes + kHeaderTotal * kHeaderCopies, cw.begin());
+                    bidx = bit_idx;
                 }
-                payload.insert(payload.end(), blocks[b].begin(), blocks[b].begin() + dlen);
-            }
-            if (!ok || !IsAf2Payload(payload)) continue;
-
-            const Point2f c0 = H.Map(0.0, 0.0);
-            const Point2f c1 = H.Map(n, 0.0);
-            const Point2f c2 = H.Map(0.0, n);
-            const Point2f c3 = H.Map(n, n);
-            const Bbox bbox = {
-                std::clamp(static_cast<int32_t>(std::floor(std::min({c0.x, c1.x, c2.x, c3.x}))), 0, view.width()),
-                std::clamp(static_cast<int32_t>(std::floor(std::min({c0.y, c1.y, c2.y, c3.y}))), 0, view.height()),
-                std::clamp(static_cast<int32_t>(std::ceil(std::max({c0.x, c1.x, c2.x, c3.x}))), 0, view.width()),
-                std::clamp(static_cast<int32_t>(std::ceil(std::max({c0.y, c1.y, c2.y, c3.y}))), 0, view.height()),
+                const int r_start = copy_hdr ? cur_r : 0;
+                for (int r = r_start; r < n && bidx < total_bits; ++r) {
+                    const int c_start = (copy_hdr && r == cur_r) ? cur_c + 1 : 0;
+                    const double wr = W.has_warp ? 0.0 : std::max(0.0, 1.0 - std::abs(r + 0.5 - n * 0.5) / half_span);
+                    for (int c = c_start; c < n && bidx < total_bits; ++c) {
+                        const bool fn_center = has_center && (bidx >= kHeaderTotal * kHeaderCopies * 8);
+                        if (IsFunctionModule(n, r, c, fn_center) || (dense && V3Axis(r) && V3Axis(c))) continue;
+                        double cu = pdu, cv = pdv;
+                        if (mesh) {
+                            const auto shift = mesh->At(r, c);
+                            cu += shift.x;
+                            cv += shift.y;
+                        } else if (!W.has_warp && (center_du != 0.0 || center_dv != 0.0)) {
+                            const double wc = std::max(0.0, 1.0 - std::abs(c + 0.5 - n * 0.5) / half_span);
+                            const double w = wr * wc;
+                            cu += center_du * w;
+                            cv += center_dv * w;
+                        }
+                        int bmargin = 255;
+                        const int bit = sample_bit_warp(W, r, c, cu, cv, alpha_val, thresh_bias, try_erasures ? &bmargin : nullptr);
+                        const int delta = dense && bidx >= kHeaderTotal * kHeaderCopies * 8 ? MaskDelta(mask_id, r, c) : 0;
+                        if (bit ^ delta) {
+                            cw[bidx >> 3] |= static_cast<uint8_t>(1u << (7 - (bidx & 7)));
+                        }
+                        if (try_erasures && bmargin < cw_conf[bidx >> 3]) {
+                            cw_conf[bidx >> 3] = static_cast<uint8_t>(bmargin);
+                        }
+                        ++bidx;
+                    }
+                }
+                size_t pos = kHeaderTotal * kHeaderCopies;
+                for (size_t j = 0; j < max_blk_data; ++j) {
+                    for (size_t b = 0; b < num_blocks; ++b) {
+                        const size_t dlen = base + (b < rem ? 1 : 0);
+                        if (j < dlen) {
+                            block_conf[b][j] = cw_conf[pos];
+                            blocks[b][j] = cw[pos++];
+                        }
+                    }
+                }
+                for (size_t j = 0; j < rs_parity; ++j) {
+                    for (size_t b = 0; b < num_blocks; ++b) {
+                        const size_t dlen = base + (b < rem ? 1 : 0);
+                        block_conf[b][dlen + j] = cw_conf[pos];
+                        blocks[b][dlen + j] = cw[pos++];
+                    }
+                }
+                size_t failed = 0;
+                out_payload.clear();
+                out_payload.reserve(payload_len);
+                for (size_t b = 0; b < num_blocks; ++b) {
+                    const size_t dlen = base + (b < rem ? 1 : 0);
+                    const size_t clen = dlen + rs_parity;
+                    bool ok = RsDecodeInPlace(blocks[b].data(), clen, rs_parity);
+                    if (!ok && try_erasures && failed == 0) {
+                        std::pair<uint8_t, size_t> ranked[255];
+                        for (size_t k = 0; k < clen; ++k) {
+                            ranked[k] = {block_conf[b][k], k};
+                        }
+                        const size_t max_er = std::min(rs_parity >= 6 ? rs_parity - 4 : rs_parity / 2, static_cast<size_t>(10));
+                        std::partial_sort(ranked, ranked + max_er, ranked + clen,
+                            [](const auto& a, const auto& c) { return a.first < c.first; });
+                        size_t er_idx[kMaxRsParity]{};
+                        for (size_t s_try : {static_cast<size_t>(4), static_cast<size_t>(8), max_er}) {
+                            if (s_try == 0 || s_try > max_er) continue;
+                            if (ranked[s_try - 1].first > 28) continue;
+                            for (size_t k = 0; k < s_try; ++k) er_idx[k] = ranked[k].second;
+                            if (RsDecodeWithErasures(blocks[b].data(), clen, rs_parity, er_idx, s_try)) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        // Nominal samples need every block. Recovery only
+                        // distinguishes up to five failures for the bias retry.
+                        ++failed;
+                        if (!try_erasures || failed > 5) return failed;
+                    } else if (failed == 0) {
+                        out_payload.insert(out_payload.end(), blocks[b].begin(), blocks[b].begin() + dlen);
+                    }
+                }
+                return failed;
             };
-            return DecodeResult{std::move(payload), bbox, n};
+
+            const auto make_result = [&](const Homography& Hs, std::vector<uint8_t>&& pl) -> DecodeResult {
+                const Point2f c0 = Hs.Map(0.0, 0.0), c1 = Hs.Map(n, 0.0);
+                const Point2f c2 = Hs.Map(0.0, n), c3 = Hs.Map(n, n);
+                const Bbox bbox = {
+                    std::clamp(static_cast<int32_t>(std::floor(std::min({c0.x, c1.x, c2.x, c3.x}))), 0, view.width()),
+                    std::clamp(static_cast<int32_t>(std::floor(std::min({c0.y, c1.y, c2.y, c3.y}))), 0, view.height()),
+                    std::clamp(static_cast<int32_t>(std::ceil(std::max({c0.x, c1.x, c2.x, c3.x}))), 0, view.width()),
+                    std::clamp(static_cast<int32_t>(std::ceil(std::max({c0.y, c1.y, c2.y, c3.y}))), 0, view.height()),
+                };
+                return DecodeResult{std::move(pl), bbox, n};
+            };
+
+            std::vector<uint8_t> payload;
+            if (cached && cached->curved) {
+                if (run_sample_and_rs(W_cur, false, 0, 0, sharp_alpha, 0, true, payload, &mesh) == 0 &&
+                    IsAf2Payload(payload)) return make_result(H, std::move(payload));
+                return std::nullopt;
+            }
+            const size_t fb1 = local_header ? 1 : run_sample_and_rs(W_cur, !use_quad_hdr, du, dv, sharp_alpha, 0, false, payload);
+            if (fb1 == 0 && IsAf2Payload(payload)) {
+                auto result = make_result(H_cur, std::move(payload));
+                if (dense && !cached && bn == 0 && ph == 0)
+                    dense_cache.Save({result.bbox, tl, tr, bl, br, mod_px, false, {}});
+                return result;
+            }
+            if (cached) return std::nullopt;
+            // Flat screens pay no mesh search. Only fit once per verified size.
+            if (dense && !mesh_attempted) {
+                mesh_attempted = true;
+                WarpGrid base_grid{};
+                base_grid.H = H;
+                if (fit_mesh() &&
+                    run_sample_and_rs(base_grid, false, 0, 0, sharp_alpha, 0, true, payload, &mesh) == 0 &&
+                    IsAf2Payload(payload)) {
+                    auto result = make_result(H, std::move(payload));
+                    dense_cache.Save({result.bbox, tl, tr, bl, br, mod_px, true, mesh});
+                    return result;
+                }
+            }
+            // A local-only header has already exhausted the dense model.
+            // Global shifts would invalidate that header.
+            // Under load, keep the v3 mesh but do not cascade into the
+            // independent v2 warp and further payload resampling.
+            if (local_header || (quick && dense)) break;
+            // Run smooth 9-node biquadratic WarpGrid + erasure RS once per verified grid size N.
+            if (mod_px < 3.6 && try_build_warp()) {
+                const double a2 = (sharp_alpha > 0.0) ? 0.0 : 0.95;
+                const size_t fb2 = run_sample_and_rs(Wq_cache, false, 0.0, 0.0, a2, 0, true, payload);
+                if (fb2 == 0 && IsAf2Payload(payload)) {
+                    return make_result(Hr_cache, std::move(payload));
+                }
+                if (quick) break;
+                const double a3 = (true_mod_n < 2.2) ? 1.55 : 0.85;
+                const size_t fb3 = (std::abs(a3 - a2) > 0.1)
+                    ? run_sample_and_rs(Wq_cache, false, 0.0, 0.0, a3, 0, true, payload)
+                    : fb2;
+                if (fb3 == 0 && IsAf2Payload(payload)) {
+                    return make_result(Hr_cache, std::move(payload));
+                }
+                if (std::min(fb2, fb3) <= 5) {
+                    const double ab = (fb2 <= fb3) ? a2 : a3;
+                    for (int tb : {-10, 10}) {
+                        if (run_sample_and_rs(Wq_cache, false, 0.0, 0.0, ab, tb, true, payload) == 0 &&
+                            IsAf2Payload(payload)) {
+                            return make_result(Hr_cache, std::move(payload));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         }
     }
     return std::nullopt;
 }
 
-std::vector<DecodeResult> DecodeInBounds(const ZXing::ImageView& view, int x0, int y0, int x1, int y1, int row_step, size_t max_results, int grid_side = 0) {
+std::vector<DecodeResult> DecodeInBoundsWithGrid(
+    const ZXing::ImageView& view, const HybridBlockGrid& grid,
+    int x0, int y0, int x1, int y1, int row_step, size_t max_results, int grid_side = 0,
+    const Bbox* focus = nullptr, bool edge_rows = false, bool quick = false) {
     std::vector<DecodeResult> out;
     x0 = std::clamp(x0, 0, view.width());
     x1 = std::clamp(x1, x0, view.width());
@@ -1010,112 +1783,162 @@ std::vector<DecodeResult> DecodeInBounds(const ZXing::ImageView& view, int x0, i
     y1 = std::clamp(y1, y0, view.height());
     if (x1 - x0 < 24 || y1 - y0 < 24) return out;
 
-    HybridBlockGrid grid;
-    grid.Build(view, x0, y0, x1, y1);
-    auto centers = FindStandardFinders(view, grid, x0, y0, x1, y1, row_step);
+    auto centers = FindStandardFinders(view, grid, x0, y0, x1, y1, row_step, edge_rows);
     if (centers.size() < 3) return out;
     std::sort(centers.begin(), centers.end(), [](const FinderCenter& a, const FinderCenter& b) {
         return a.votes > b.votes;
     });
-    const size_t max_centers = std::max<size_t>(24, max_results * 4 + 16);
+    const size_t max_centers = std::max<size_t>(32, max_results * 6 + 24);
     if (centers.size() > max_centers) {
         centers.resize(max_centers);
     }
 
     std::vector<bool> used(centers.size(), false);
-
-    // Try every plausible TL corner with orthogonal (TR, BL) neighbours of matching scale.
-    for (size_t i = 0; i < centers.size() && out.size() < max_results; ++i) {
-        if (used[i]) continue;
-        const auto& tl = centers[i];
-        std::vector<size_t> nbrs;
-        for (size_t j = 0; j < centers.size(); ++j) {
-            if (j == i || used[j]) continue;
-            const double ratio = centers[j].mod_px / std::max(0.5, tl.mod_px);
-            if (ratio < 0.60 || ratio > 1.65) continue;
-            const double d = std::hypot(centers[j].x - tl.x, centers[j].y - tl.y);
-            if (d >= tl.mod_px * 22.0 && d <= tl.mod_px * 180.0) {
-                nbrs.push_back(j);
+    const int min_votes_passes[3] = {3, 2, 1};
+    const int max_pass = (quick || (focus && max_results == 1 && row_step > 1)) ? 2 : 3;
+    int corner_probes = 0;
+    for (int pass = 0; pass < max_pass && out.size() < max_results; ++pass) {
+        if (pass == 2 && max_results > 1 && out.size() >= 4) break;
+        if (pass >= 1 && max_results > 1) {
+            int unused_anchor = 0;
+            for (size_t k = 0; k < centers.size(); ++k) {
+                if (!used[k] && centers[k].votes >= 3) ++unused_anchor;
             }
+            if (unused_anchor < 2 && !out.empty()) break;
         }
-        // Prefer high-vote real finders over closer single-vote noise, breaking ties by distance.
-        std::sort(nbrs.begin(), nbrs.end(), [&](size_t a, size_t b) {
-            if (centers[a].votes != centers[b].votes) return centers[a].votes > centers[b].votes;
-            const double da = std::hypot(centers[a].x - tl.x, centers[a].y - tl.y);
-            const double db = std::hypot(centers[b].x - tl.x, centers[b].y - tl.y);
-            return da < db;
-        });
-        if (nbrs.size() > 24) {
-            nbrs.resize(24);
-        }
-        bool matched = false;
-        for (size_t a = 0; a < nbrs.size() && !matched; ++a) {
-            for (size_t b = a + 1; b < nbrs.size() && !matched; ++b) {
-                const auto& p1 = centers[nbrs[a]];
-                const auto& p2 = centers[nbrs[b]];
-                const double vx1 = p1.x - tl.x, vy1 = p1.y - tl.y;
-                const double vx2 = p2.x - tl.x, vy2 = p2.y - tl.y;
-                const double d1 = std::hypot(vx1, vy1);
-                const double d2 = std::hypot(vx2, vy2);
-                if (std::abs(d1 - d2) > std::max(d1, d2) * 0.28) continue;
-                const double cos_ang = (vx1 * vx2 + vy1 * vy2) / (d1 * d2);
-                if (std::abs(cos_ang) > 0.30) continue;
+        const int min_v = min_votes_passes[pass];
 
-                // Cross product determines which neighbor is TR (clockwise from TL) vs BL
-                const double cross = vx1 * vy2 - vy1 * vx2;
-                const size_t tr_idx = cross > 0 ? nbrs[a] : nbrs[b];
-                const size_t bl_idx = cross > 0 ? nbrs[b] : nbrs[a];
-                const Point2f p_tl{tl.x, tl.y};
-                const Point2f p_tr{centers[tr_idx].x, centers[tr_idx].y};
-                const Point2f p_bl{centers[bl_idx].x, centers[bl_idx].y};
-                Point2f p_br{p_tr.x + p_bl.x - p_tl.x, p_tr.y + p_bl.y - p_tl.y};
-                const double raw_mod = (tl.mod_px + centers[tr_idx].mod_px + centers[bl_idx].mod_px) / 3.0;
-                const double d_tr = std::max(1.0, std::hypot(p_tr.x - p_tl.x, p_tr.y - p_tl.y));
-                const double d_bl = std::max(1.0, std::hypot(p_bl.x - p_tl.x, p_bl.y - p_tl.y));
-                const Point2f u_unit{(p_tr.x - p_tl.x) / d_tr, (p_tr.y - p_tl.y) / d_tr};
-                const Point2f v_unit{(p_bl.x - p_tl.x) / d_bl, (p_bl.y - p_tl.y) / d_bl};
-                // Undo the 1/max(|cos θ|,|sin θ|) scanline oblique-stretch so both
-                // RefineBrCorner and TryDecodeQuad see the true perpendicular module size.
-                const double cos_rot = 0.5 * (std::max(std::abs(u_unit.x), std::abs(u_unit.y)) +
-                                              std::max(std::abs(v_unit.x), std::abs(v_unit.y)));
-                const double avg_mod = std::max(1.0, raw_mod * cos_rot);
-
-                // Projective prediction of BR position & local module scale using the 3
-                // measured corner depths (w = 1/mod_px): handles steep camera keystone.
-                const double w_tl = 1.0 / std::max(1.0, tl.mod_px);
-                const double w_tr = std::clamp(1.0 / std::max(1.0, centers[tr_idx].mod_px), w_tl * 0.72, w_tl * 1.38);
-                const double w_bl = std::clamp(1.0 / std::max(1.0, centers[bl_idx].mod_px), w_tl * 0.72, w_tl * 1.38);
-                const double w_br = std::clamp(w_tr + w_bl - w_tl, w_tl * 0.60, w_tl * 1.65);
-                const Point2f p_br_persp{
-                    (w_tr * p_tr.x + w_bl * p_bl.x - w_tl * p_tl.x) / w_br,
-                    (w_tr * p_tr.y + w_bl * p_bl.y - w_tl * p_tl.y) / w_br,
-                };
-                const double br_mod_persp = std::max(1.0, (1.0 / w_br) * cos_rot);
-
-                const auto try_br = [&](Point2f cand_br, double cand_mod) -> std::optional<DecodeResult> {
-                    if (cand_br.x < -cand_mod * 6.0 || cand_br.x >= view.width() + cand_mod * 6.0 ||
-                        cand_br.y < -cand_mod * 6.0 || cand_br.y >= view.height() + cand_mod * 6.0) {
-                        return std::nullopt;
-                    }
-                    if (!RefineBrCorner(view, grid, cand_br, u_unit, v_unit, cand_mod)) {
-                        return std::nullopt;
-                    }
-                    return TryDecodeQuad(view, grid, p_tl, p_tr, p_bl, cand_br, avg_mod, grid_side);
-                };
-
-                auto hit = try_br(p_br_persp, br_mod_persp);
-                if (!hit && std::hypot(p_br_persp.x - p_br.x, p_br_persp.y - p_br.y) > avg_mod * 2.5) {
-                    hit = try_br(p_br, avg_mod);
+        // Try every plausible TL corner with orthogonal (TR, BL) neighbours of matching scale.
+        for (size_t i = 0; i < centers.size() && out.size() < max_results; ++i) {
+            if (used[i] || centers[i].votes < min_v) continue;
+            const auto& tl = centers[i];
+            std::vector<size_t> nbrs;
+            for (size_t j = 0; j < centers.size(); ++j) {
+                if (j == i || used[j] || centers[j].votes < min_v) continue;
+                const double ratio = centers[j].mod_px / std::max(0.5, tl.mod_px);
+                if (ratio < 0.60 || ratio > 1.65) continue;
+                const double d = std::hypot(centers[j].x - tl.x, centers[j].y - tl.y);
+                if (d >= tl.mod_px * 22.0 && d <= tl.mod_px * 180.0) {
+                    nbrs.push_back(j);
                 }
-                if (hit) {
-                    used[i] = used[tr_idx] = used[bl_idx] = true;
-                    out.push_back(std::move(*hit));
-                    matched = true;
+            }
+            // Prefer high-vote real finders over closer single-vote noise, breaking ties by distance.
+            std::sort(nbrs.begin(), nbrs.end(), [&](size_t a, size_t b) {
+                if (centers[a].votes != centers[b].votes) return centers[a].votes > centers[b].votes;
+                const double da = std::hypot(centers[a].x - tl.x, centers[a].y - tl.y);
+                const double db = std::hypot(centers[b].x - tl.x, centers[b].y - tl.y);
+                return da < db;
+            });
+            if (nbrs.size() > 24) {
+                nbrs.resize(24);
+            }
+            bool matched = false;
+            for (size_t a = 0; a < nbrs.size() && !matched; ++a) {
+                for (size_t b = a + 1; b < nbrs.size() && !matched; ++b) {
+                    if (used[nbrs[a]] || used[nbrs[b]]) continue;
+                    const auto& p1 = centers[nbrs[a]];
+                    const auto& p2 = centers[nbrs[b]];
+                    if (pass == 1 && tl.votes >= 3 && p1.votes >= 3 && p2.votes >= 3) continue;
+                    if (pass == 2 && ((tl.votes >= 2 && p1.votes >= 2 && p2.votes >= 2) ||
+                        (tl.votes >= 2 ? 1 : 0) + (p1.votes >= 2 ? 1 : 0) + (p2.votes >= 2 ? 1 : 0) < 2)) continue;
+                    if ((tl.votes + p1.votes + p2.votes) < 6) continue;
+                    const bool allow_wide = out.empty() || tl.votes >= 3 || p1.votes >= 3 || p2.votes >= 3;
+                    const double vx1 = p1.x - tl.x, vy1 = p1.y - tl.y;
+                    const double vx2 = p2.x - tl.x, vy2 = p2.y - tl.y;
+                    const double d1 = std::hypot(vx1, vy1);
+                    const double d2 = std::hypot(vx2, vy2);
+                    if (std::abs(d1 - d2) > std::max(d1, d2) * 0.28) continue;
+                    const double cos_ang = (vx1 * vx2 + vy1 * vy2) / (d1 * d2);
+                    if (std::abs(cos_ang) > 0.30) continue;
+
+                    // Cross product determines which neighbor is TR (clockwise from TL) vs BL
+                    const double cross = vx1 * vy2 - vy1 * vx2;
+                    const size_t tr_idx = cross > 0 ? nbrs[a] : nbrs[b];
+                    const size_t bl_idx = cross > 0 ? nbrs[b] : nbrs[a];
+                    const Point2f p_tl{tl.x, tl.y};
+                    const Point2f p_tr{centers[tr_idx].x, centers[tr_idx].y};
+                    const Point2f p_bl{centers[bl_idx].x, centers[bl_idx].y};
+                    Point2f p_br{p_tr.x + p_bl.x - p_tl.x, p_tr.y + p_bl.y - p_tl.y};
+                    if (focus) {
+                        const double qcx = 0.5 * (p_tr.x + p_bl.x);
+                        const double qcy = 0.5 * (p_tr.y + p_bl.y);
+                        if (qcx < (*focus)[0] || qcx > (*focus)[2] || qcy < (*focus)[1] || qcy > (*focus)[3]) {
+                            continue;
+                        }
+                    }
+                    const double raw_mod = (tl.mod_px + centers[tr_idx].mod_px + centers[bl_idx].mod_px) / 3.0;
+                    const double d_tr = std::max(1.0, std::hypot(p_tr.x - p_tl.x, p_tr.y - p_tl.y));
+                    const double d_bl = std::max(1.0, std::hypot(p_bl.x - p_tl.x, p_bl.y - p_tl.y));
+                    const Point2f u_unit{(p_tr.x - p_tl.x) / d_tr, (p_tr.y - p_tl.y) / d_tr};
+                    const Point2f v_unit{(p_bl.x - p_tl.x) / d_bl, (p_bl.y - p_tl.y) / d_bl};
+                    // Undo the 1/max(|cos θ|,|sin θ|) scanline oblique-stretch so both
+                    // RefineBrCorner and TryDecodeQuad see the true perpendicular module size.
+                    const double cos_rot = 0.5 * (std::max(std::abs(u_unit.x), std::abs(u_unit.y)) +
+                                                  std::max(std::abs(v_unit.x), std::abs(v_unit.y)));
+                    const double avg_mod = std::max(1.0, raw_mod * cos_rot);
+
+                    // Projective prediction of BR position & local module scale using the 3
+                    // measured corner depths (w = 1/mod_px): handles steep camera keystone.
+                    // Suppress sub-3% rounding noise across 7-module finders so flat grids don't drift.
+                    const double w_tl = 1.0 / std::max(1.0, tl.mod_px);
+                    const double raw_w_tr = 1.0 / std::max(1.0, centers[tr_idx].mod_px);
+                    const double raw_w_bl = 1.0 / std::max(1.0, centers[bl_idx].mod_px);
+                    const bool flat_scale = std::abs(raw_w_tr - w_tl) <= w_tl * 0.03 &&
+                                            std::abs(raw_w_bl - w_tl) <= w_tl * 0.03;
+                    const double w_tr = flat_scale ? w_tl : std::clamp(raw_w_tr, w_tl * 0.72, w_tl * 1.38);
+                    const double w_bl = flat_scale ? w_tl : std::clamp(raw_w_bl, w_tl * 0.72, w_tl * 1.38);
+                    const double w_br = std::clamp(w_tr + w_bl - w_tl, w_tl * 0.60, w_tl * 1.65);
+                    const Point2f p_br_persp{
+                        (w_tr * p_tr.x + w_bl * p_bl.x - w_tl * p_tl.x) / w_br,
+                        (w_tr * p_tr.y + w_bl * p_bl.y - w_tl * p_tl.y) / w_br,
+                    };
+                    const double br_mod_persp = std::max(1.0, (1.0 / w_br) * cos_rot);
+
+                    const auto try_br = [&](Point2f cand_br, double cand_mod) -> std::optional<DecodeResult> {
+                        if (cand_br.x < -cand_mod * 6.0 || cand_br.x >= view.width() + cand_mod * 6.0 ||
+                            cand_br.y < -cand_mod * 6.0 || cand_br.y >= view.height() + cand_mod * 6.0) {
+                            return std::nullopt;
+                        }
+                        if (!RefineBrCorner(view, grid, cand_br, u_unit, v_unit, cand_mod, allow_wide)) {
+                            return std::nullopt;
+                        }
+                        Point2f r_tl = p_tl, r_tr = p_tr, r_bl = p_bl;
+                        if (avg_mod < 2.35) {
+                            RefineCornerSubpixel(view, r_tl, u_unit, v_unit, avg_mod, false, 0.60);
+                            RefineCornerSubpixel(view, r_tr, u_unit, v_unit, avg_mod, false, 0.60);
+                            RefineCornerSubpixel(view, r_bl, u_unit, v_unit, avg_mod, false, 0.60);
+                        }
+                        return TryDecodeQuad(view, grid, r_tl, r_tr, r_bl, cand_br, avg_mod, grid_side, nullptr, quick);
+                    };
+
+                    // Bound work on false triples from adjacent tiles. A
+                    // difficult lane must not consume the rest of the frame.
+                    if (quick && ++corner_probes > 4) return out;
+                    auto hit = try_br(p_br_persp, br_mod_persp);
+                    if (!hit && std::hypot(p_br_persp.x - p_br.x, p_br_persp.y - p_br.y) > avg_mod * 1.2) {
+                        hit = try_br(p_br, avg_mod);
+                    }
+                    if (hit) {
+                        used[i] = used[tr_idx] = used[bl_idx] = true;
+                        out.push_back(std::move(*hit));
+                        matched = true;
+                    }
                 }
             }
         }
     }
     return out;
+}
+
+std::vector<DecodeResult> DecodeInBounds(const ZXing::ImageView& view, int x0, int y0, int x1, int y1, int row_step, size_t max_results, int grid_side = 0) {
+    x0 = std::clamp(x0, 0, view.width());
+    x1 = std::clamp(x1, x0, view.width());
+    y0 = std::clamp(y0, 0, view.height());
+    y1 = std::clamp(y1, y0, view.height());
+    if (x1 - x0 < 24 || y1 - y0 < 24) return {};
+    HybridBlockGrid grid;
+    grid.Build(view, x0, y0, x1, y1);
+    return DecodeInBoundsWithGrid(view, grid, x0, y0, x1, y1, row_step, max_results, grid_side);
 }
 
 }  // namespace AfGrid
@@ -1554,7 +2377,8 @@ std::vector<DecodeResult> DecodeMultiFull(
     size_t pixel_len,
     int32_t width,
     int32_t height,
-    int32_t row_stride)
+    int32_t row_stride,
+    bool allow_qr_fallback)
 {
     std::vector<DecodeResult> decoded;
     if (!ValidLuminanceGeometry(pixels, pixel_len, width, height, row_stride)) {
@@ -1565,7 +2389,7 @@ std::vector<DecodeResult> DecodeMultiFull(
     // skipping ZXing::ReadBarcodes avoids burning >1s trying QR on AF-Grid finders).
     const ZXing::ImageView view(pixels, width, height, ZXing::ImageFormat::Lum, row_stride);
     auto afgrid_hits = AfGrid::DecodeInBounds(view, 0, 0, width, height, 1, MaxTrackedCodes);
-    if (!afgrid_hits.empty()) {
+    if (!afgrid_hits.empty() || !allow_qr_fallback) {
         return afgrid_hits;
     }
     for (const auto& barcode : ZXing::ReadBarcodes(view, ReaderOptions())) {
@@ -1598,7 +2422,8 @@ std::vector<DecodeResult> DecodeMultiRegions(
     const int32_t* hints,
     size_t hint_count,
     float margin_fraction,
-    int grid_side)
+    int grid_side,
+    bool backlogged)
 {
     std::vector<DecodeResult> decoded;
     if (!ValidLuminanceGeometry(pixels, pixel_len, width, height, row_stride) ||
@@ -1620,12 +2445,25 @@ std::vector<DecodeResult> DecodeMultiRegions(
     // For a dense QR, 1% of its side is less than two modules.
     constexpr float pure_margin_fraction = 0.01F;
     // Compensate for routine motion without scanning as many neighboring
-    // pixels. Any miss still gets the caller's full margin and reader options.
+    // pixels. Under normal load a miss still gets the full margin.
     constexpr float tight_margin_fraction = 0.12F;
     decoded.reserve(hint_count);
     bool prefer_wide = false;
+    // Only shed retries on known dense AF-Grid frames. Discovery, QR
+    // and normal-load decoding retain their complete search paths.
+    const bool quick = backlogged && grid_side >= 125 && hint_count >= 9;
+    int retries_left = 4;
     bool prefer_afgrid = grid_side > 0;
     bool prefer_qr = false;
+    AfGrid::HybridBlockGrid shared_grid;
+    bool shared_grid_ready = false;
+    const auto ensure_shared_grid = [&]() -> const AfGrid::HybridBlockGrid& {
+        if (!shared_grid_ready) {
+            shared_grid.Build(full, 0, 0, width, height);
+            shared_grid_ready = true;
+        }
+        return shared_grid;
+    };
     // A pan moves all tiles together. Keep this estimate local to one image:
     // workers may process nonconsecutive frames or even a different layout.
     int32_t shift_x = 0;
@@ -1674,21 +2512,90 @@ std::vector<DecodeResult> DecodeMultiRegions(
             continue;
         }
         const auto try_afgrid = [&]() -> bool {
-            const Bbox& box = prefer_wide ? wide : tight;
-            auto ag = AfGrid::DecodeInBounds(full, box[0], box[1], box[2], box[3], 1, 1, grid_side);
-            if (ag.empty() && box != wide) {
-                ag = AfGrid::DecodeInBounds(full, wide[0], wide[1], wide[2], wide[3], 1, 1, grid_side);
-            }
-            if (ag.empty()) return false;
-            for (const auto& prior : decoded) {
-                if (ContainsCenter(prior.bbox, ag[0].bbox) && ContainsCenter(ag[0].bbox, prior.bbox) &&
-                    prior.payload == ag[0].payload) {
-                    return true;
+            const auto& g = ensure_shared_grid();
+            const Bbox& box = prefer_wide && !quick ? wide : tight;
+            const int step = (prefer_wide || grid_side == 0 || grid_side >= 125) ? 1 : 2;
+            const auto pick_novel = [&](std::vector<DecodeResult>& cands) -> bool {
+                if (cands.empty()) return false;
+                const double target_cx = 0.5 * (bbox[0] + bbox[2]);
+                const double target_cy = 0.5 * (bbox[1] + bbox[3]);
+                std::sort(cands.begin(), cands.end(), [&](const DecodeResult& a, const DecodeResult& b) {
+                    const double acx = 0.5 * (a.bbox[0] + a.bbox[2]) - target_cx;
+                    const double acy = 0.5 * (a.bbox[1] + a.bbox[3]) - target_cy;
+                    const double bcx = 0.5 * (b.bbox[0] + b.bbox[2]) - target_cx;
+                    const double bcy = 0.5 * (b.bbox[1] + b.bbox[3]) - target_cy;
+                    return (acx * acx + acy * acy) < (bcx * bcx + bcy * bcy);
+                });
+                for (auto& cand : cands) {
+                    bool dup = false;
+                    for (const auto& prior : decoded) {
+                        if (ContainsCenter(prior.bbox, cand.bbox) && ContainsCenter(cand.bbox, prior.bbox) &&
+                            prior.payload == cand.payload) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        decoded.push_back(std::move(cand));
+                        prefer_afgrid = true;
+                        const auto& hit = decoded.back().bbox;
+                        prefer_wide = !ContainsBbox(tight, hit);
+                        const int32_t dx = hit[0] - bbox[0];
+                        const int32_t dy = hit[1] - bbox[1];
+                        const int32_t tolerance = std::max(2, qr_side / 24);
+                        if (std::abs(static_cast<int64_t>(hit[2]) - bbox[2] - dx) <= tolerance &&
+                            std::abs(static_cast<int64_t>(hit[3]) - bbox[3] - dy) <= tolerance) {
+                            shift_x = dx;
+                            shift_y = dy;
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (grid_side == AfGrid::kDenseSide && !shift_x && !shift_y) {
+                if (const auto* pose = AfGrid::dense_cache.Find(bbox)) {
+                    auto hit = AfGrid::TryDecodeQuad(full, g, pose->tl, pose->tr, pose->bl, pose->br,
+                                                     pose->mod, grid_side, pose, quick);
+                    if (hit) {
+                        std::vector<DecodeResult> hits;
+                        hits.push_back(std::move(*hit));
+                        if (pick_novel(hits)) return true;
+                    }
                 }
             }
-            decoded.push_back(std::move(ag[0]));
-            prefer_afgrid = true;
-            return true;
+            const Bbox focus_box = {
+                std::clamp(bbox[0] + shift_x - qr_side / 5, 0, width),
+                std::clamp(bbox[1] + shift_y - qr_side / 5, 0, height),
+                std::clamp(bbox[2] + shift_x + qr_side / 5, 0, width),
+                std::clamp(bbox[3] + shift_y + qr_side / 5, 0, height),
+            };
+            // Tracked upright grids have all three finders near the top
+            // and bottom. Use one motion-compensated probe, then retry all
+            // rows in the wide window for roll, jitter or a stale shift.
+            const bool fast = grid_side >= 125 && box != wide;
+            // A 12% margin includes complete finders from adjacent tiles.
+            // Keep the first probe inside the inter-tile gap, avoiding bogus
+            // triples and expensive searches for their fourth corner.
+            Bbox probe = fast ? crop(0.035F) : box;
+            if ((shift_x || shift_y) && box != wide) {
+                for (int k = 0; k < 4; ++k) {
+                    const int delta = (k & 1) ? shift_y : shift_x;
+                    probe[k] = std::clamp(probe[k] + delta, wide[k & 1], wide[2 + (k & 1)]);
+                }
+            }
+            auto ag = AfGrid::DecodeInBoundsWithGrid(full, g, probe[0], probe[1], probe[2], probe[3],
+                                                      step, 1, grid_side, &focus_box, fast, quick);
+            if (pick_novel(ag)) return true;
+            // Limit retries across the whole frame under pressure. An 8%
+            // margin tolerates motion while excluding more adjacent finders.
+            if (box != wide && (!quick || retries_left-- > 0)) {
+                const Bbox retry = quick ? crop(std::min(margin_fraction, 0.08F)) : wide;
+                auto agw = AfGrid::DecodeInBoundsWithGrid(full, g, retry[0], retry[1], retry[2], retry[3],
+                                                          1, 1, grid_side, &focus_box, false, quick);
+                if (pick_novel(agw)) return true;
+            }
+            return false;
         };
         if (prefer_afgrid) {
             try_afgrid();
@@ -1721,13 +2628,13 @@ std::vector<DecodeResult> DecodeMultiRegions(
         // as QR (`prefer_qr`), skip AF-Grid entirely on the remaining tiles.
         bool found = prefer_wide
             ? read(wide, fast_options)
-                || read(wide, options)
-                || (tight != wide && read(tight, options))
                 || (!prefer_qr && !prefer_afgrid && try_afgrid())
-            : (tight != wide && read(tight, fast_options))
-                || (tight != wide && read(tight, options))
                 || read(wide, options)
-                || (!prefer_qr && !prefer_afgrid && try_afgrid());
+                || (tight != wide && read(tight, options))
+            : (tight != wide && read(tight, fast_options))
+                || (!prefer_qr && !prefer_afgrid && try_afgrid())
+                || (tight != wide && read(tight, options))
+                || read(wide, options);
         if (found && !prefer_afgrid) {
             prefer_qr = true;
         }

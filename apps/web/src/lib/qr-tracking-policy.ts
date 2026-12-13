@@ -1,6 +1,6 @@
 /** A fixed FAST ABI 2 workspace per worker. The native core owns cadence,
  * partial lock growth, nearest-slot assignment and shrink hysteresis. */
-export const MAX_TRACKED_CODES = 16
+export const MAX_TRACKED_CODES = 18
 const HEADER = 6
 const INPUT = HEADER + 4 * MAX_TRACKED_CODES
 const WORDS = INPUT + 4 * MAX_TRACKED_CODES

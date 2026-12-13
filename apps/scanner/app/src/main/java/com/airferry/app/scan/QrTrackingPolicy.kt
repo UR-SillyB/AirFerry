@@ -7,7 +7,7 @@ internal class QrTrackingPolicy(
 ) {
     private companion object {
         const val HEADER = 6
-        const val LIMIT = 16
+        const val LIMIT = 18
         const val INPUT = HEADER + LIMIT * 4
     }
     private val state = IntArray(INPUT + LIMIT * 4)

@@ -32,6 +32,7 @@ class SettingsActivity : ComponentActivity() {
     private fun SettingsScreen() {
         val prefs = remember { getSharedPreferences("airferry", MODE_PRIVATE) }
         var redundancy by remember { mutableFloatStateOf(prefs.getInt("default_redundancy", BuildConfig.PHONE_PARITY).toFloat()) }
+        var preferHighRes by remember { mutableStateOf(prefs.getBoolean("prefer_high_res_scan", false)) }
 
         // 折叠内屏/平板：内容列限宽居中，safeDrawing insets 避开系统栏/挖孔。
         Box(
@@ -69,6 +70,35 @@ class SettingsActivity : ComponentActivity() {
                         valueRange = 5f..50f,
                         steps = 8,
                         colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent)
+                    )
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = CardBg)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(20.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("超清扫码（2K / 4K）", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            "拍摄 12 码及以上、每码 2400 B 时建议开启。优先使用 1440p 或 4K，部分手机会降至 30 帧/秒。",
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Switch(
+                        checked = preferHighRes,
+                        onCheckedChange = { next ->
+                            preferHighRes = next
+                            prefs.edit().putBoolean("prefer_high_res_scan", next).apply()
+                        },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Accent, checkedTrackColor = Accent.copy(alpha = 0.4f))
                     )
                 }
             }

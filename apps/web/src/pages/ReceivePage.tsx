@@ -505,7 +505,7 @@ export function ReceivePage(): React.ReactElement {
   // keeping the 4-way decode pool fed instead of serializing the whole
   // pipeline through one extraction; `yFallbackRef` switches back to the
   // legacy main-thread extractor when the worker path is unsupported/failing.
-  const yWorkerRef = useRef<Worker | null>(null)
+  const yWorkersRef = useRef<Worker[]>([])
   const yFallbackRef = useRef<boolean>(false)
   const yFailStreakRef = useRef<number>(0)
   /** Slots with an extraction in flight. A slot's busy flag already bounds
@@ -669,8 +669,8 @@ export function ReceivePage(): React.ReactElement {
     qrBusyRef.current = []
     recvWorkerRef.current?.terminate()
     recvWorkerRef.current = null
-    yWorkerRef.current?.terminate()
-    yWorkerRef.current = null
+    for (const yw of yWorkersRef.current) yw.terminate()
+    yWorkersRef.current = []
     yInFlightSlotsRef.current = new Set()
     yFallbackRef.current = false
     yFailStreakRef.current = 0
@@ -734,7 +734,7 @@ export function ReceivePage(): React.ReactElement {
             facingMode: "environment",
             width: { ideal: 1920 },
             height: { ideal: 1080 },
-            frameRate: { ideal: 60, max: 60 },
+            frameRate: { ideal: 120 },
           },
           audio: false,
         },
@@ -802,7 +802,7 @@ export function ReceivePage(): React.ReactElement {
     streamRef.current = null
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 60, max: 60 } },
+        video: { frameRate: { ideal: 120 } },
         audio: false,
       })
       attachStream(stream)
@@ -988,8 +988,8 @@ export function ReceivePage(): React.ReactElement {
     adjustPool.current = null
     qrBusyRef.current = []
     recvWorkerRef.current?.terminate()
-    yWorkerRef.current?.terminate()
-    yWorkerRef.current = null
+    for (const yw of yWorkersRef.current) yw.terminate()
+    yWorkersRef.current = []
     yInFlightSlotsRef.current = new Set()
     yFallbackRef.current = false
     yFailStreakRef.current = 0
@@ -1023,90 +1023,90 @@ export function ReceivePage(): React.ReactElement {
       typeof createImageBitmap === "function" &&
       typeof OffscreenCanvas !== "undefined"
     if (ySupported) {
-      const yworker = createYPlaneWorker()
-      yWorkerRef.current = yworker
-      yworker.addEventListener("message", (e: MessageEvent) => {
-        const d = e.data
-        if (!d || (d.type !== "yplane" && d.type !== "yerror")) return
-        // Worker + job + slot ownership FIRST: queued replies from a
-        // terminated worker, malformed replies, or duplicate replies must not
-        // touch a newer session's flags/QR pool.
-        if (
-          yWorkerRef.current !== yworker ||
-          typeof d.jobId !== "number" ||
-          d.jobId !== jobIdRef.current ||
-          typeof d.qrSlot !== "number" ||
-          !yInFlightSlotsRef.current.has(d.qrSlot)
-        ) return
-        yInFlightSlotsRef.current.delete(d.qrSlot)
-        if (d.type === "yerror") {
-          qrBusyRef.current[d.qrSlot] = false
-          framesDroppedRef.current += 1
-          if (++yFailStreakRef.current >= 10) {
-            yFallbackRef.current = true
-            dbg("[yplane] extraction keeps failing — falling back to main-thread path")
+      const yPoolCount = Math.min(4, Math.max(1, Math.floor(QR_WORKER_POOL / 3)))
+      const isPoolBacklogged = () => {
+        const busy = qrBusyRef.current
+        let active = 0
+        for (let b = 0; b < busy.length; b++) if (busy[b]) active++
+        return active >= Math.max(2, qrWorkersRef.current.length - 1)
+      }
+      for (let yi = 0; yi < yPoolCount; yi++) {
+        const yworker = createYPlaneWorker()
+        yWorkersRef.current.push(yworker)
+        yworker.addEventListener("message", (e: MessageEvent) => {
+          const d = e.data
+          if (!d || (d.type !== "yplane" && d.type !== "yerror")) return
+          if (
+            !yWorkersRef.current.includes(yworker) ||
+            typeof d.jobId !== "number" ||
+            d.jobId !== jobIdRef.current ||
+            typeof d.qrSlot !== "number" ||
+            !yInFlightSlotsRef.current.has(d.qrSlot)
+          ) return
+          yInFlightSlotsRef.current.delete(d.qrSlot)
+          if (d.type === "yerror") {
+            qrBusyRef.current[d.qrSlot] = false
+            framesDroppedRef.current += 1
+            if (++yFailStreakRef.current >= 10) {
+              yFallbackRef.current = true
+              dbg("[yplane] extraction keeps failing — falling back to main-thread path")
+            }
+            return
           }
-          return
-        }
-        if (!scanningActiveRef.current || stageRef.current !== "scanning") {
-          qrBusyRef.current[d.qrSlot] = false
-          return
-        }
-        const qr = qrWorkersRef.current[d.qrSlot]
-        if (!qr) {
-          qrBusyRef.current[d.qrSlot] = false
-          return
-        }
-        yFailStreakRef.current = 0
-        const shared = sharedHintsRef.current
-        const needsHints = shared && (workerHintVersionRef.current[d.qrSlot] ?? 0) !== shared.version
-        if (needsHints) workerHintVersionRef.current[d.qrSlot] = shared.version
-        qr.postMessage(
-          {
-            type: "decode",
-            width: d.width,
-            height: d.height,
-            format: "Y",
-            yPlane: d.yPlane,
-            jobId: jobIdRef.current,
-            isCropped: d.isCropped === true,
-            sharedHints: needsHints ? shared.hints : undefined,
-          },
-          [d.yPlane.buffer]
-        )
-      })
-      // Fatal worker-level error: switch to the main-thread extractor rather
-      // than killing reception. Frames in flight will never get their replies,
-      // so release THEIR reserved decode slots here — otherwise the pool
-      // permanently loses those workers (their busy flags would never clear).
-      yworker.addEventListener("error", (ev: ErrorEvent) => {
-        // An old worker can still have an error event queued after terminate;
-        // never let it switch a newly-created session into fallback mode.
-        if (yWorkerRef.current !== yworker) return
-        if (!initSettled) {
-          // Load failure during init: surface the real reason immediately
-          // instead of silently degrading every later session.
-          failInit(`Y 平面提取 worker 加载失败：${ev.message || "未知错误"}`)
-          return
-        }
-        dbg(`[yplane] WORKER ERROR: ${ev.message || ""} — falling back to main-thread extraction`)
-        yFallbackRef.current = true
-        for (const slot of yInFlightSlotsRef.current) {
-          qrBusyRef.current[slot] = false
-        }
-        yInFlightSlotsRef.current = new Set()
-      })
-      // A reply whose structured-clone deserialization failed never arrives —
-      // without this, its decode slot stays busy forever (mirrors the qr
-      // workers' messageerror handling).
-      yworker.addEventListener("messageerror", (ev) => {
-        if (yWorkerRef.current !== yworker) return
-        dbg(`[yplane] MESSAGE ERROR: ${String(ev.data || "")}`)
-        for (const slot of yInFlightSlotsRef.current) {
-          qrBusyRef.current[slot] = false
-        }
-        yInFlightSlotsRef.current = new Set()
-      })
+          if (!scanningActiveRef.current || stageRef.current !== "scanning") {
+            qrBusyRef.current[d.qrSlot] = false
+            return
+          }
+          const qr = qrWorkersRef.current[d.qrSlot]
+          if (!qr) {
+            qrBusyRef.current[d.qrSlot] = false
+            return
+          }
+          yFailStreakRef.current = 0
+          const shared = sharedHintsRef.current
+          const needsHints = shared && (workerHintVersionRef.current[d.qrSlot] ?? 0) !== shared.version
+          if (needsHints) workerHintVersionRef.current[d.qrSlot] = shared.version
+          qr.postMessage(
+            {
+              type: "decode",
+              width: d.width,
+              height: d.height,
+              format: "Y",
+              yPlane: d.yPlane,
+              jobId: jobIdRef.current,
+              isCropped: d.isCropped === true,
+              backlogged: isPoolBacklogged(),
+              sharedHints: needsHints ? shared.hints : undefined,
+            },
+            [d.yPlane.buffer]
+          )
+        })
+        yworker.addEventListener("error", (ev: ErrorEvent) => {
+          if (!yWorkersRef.current.includes(yworker)) return
+          if (!initSettled) {
+            failInit(`Y 平面提取 worker 加载失败：${ev.message || "未知错误"}`)
+            return
+          }
+          yWorkersRef.current = yWorkersRef.current.filter((w) => w !== yworker)
+          yworker.terminate()
+          if (yWorkersRef.current.length === 0) {
+            dbg(`[yplane] WORKER ERROR: ${ev.message || ""} — falling back to main-thread extraction`)
+            yFallbackRef.current = true
+            for (const slot of yInFlightSlotsRef.current) {
+              qrBusyRef.current[slot] = false
+            }
+            yInFlightSlotsRef.current = new Set()
+          }
+        })
+        yworker.addEventListener("messageerror", (ev) => {
+          if (!yWorkersRef.current.includes(yworker)) return
+          dbg(`[yplane] MESSAGE ERROR: ${String(ev.data || "")}`)
+          for (const slot of yInFlightSlotsRef.current) {
+            qrBusyRef.current[slot] = false
+          }
+          yInFlightSlotsRef.current = new Set()
+        })
+      }
     } else {
       dbg("[yplane] OffscreenCanvas/ImageBitmap unavailable — main-thread extraction")
     }
@@ -1335,7 +1335,7 @@ export function ReceivePage(): React.ReactElement {
       qr.postMessage({ type: "init" })
     }
 
-    for (let k = 0; k < Math.min(2, QR_WORKER_POOL); k++) {
+    for (let k = 0; k < Math.min(4, QR_WORKER_POOL); k++) {
       spawnQrWorker(k)
     }
     adjustPool.current = (now) => {
@@ -1655,6 +1655,7 @@ export function ReceivePage(): React.ReactElement {
           `(pool=${qrWorkers.length}, backend=fast Y)`
       )
     }
+    const poolBacklogged = qrBusyRef.current.filter(Boolean).length >= Math.max(2, qrWorkers.length - 1)
     qrBusyRef.current[freeIdx] = true
     const reuse = decoderBuffers.current[freeIdx]
     decoderBuffers.current[freeIdx] = undefined
@@ -1706,6 +1707,7 @@ export function ReceivePage(): React.ReactElement {
               width: w,
               height: h,
               jobId,
+              backlogged: poolBacklogged,
               sharedHints: needsHints ? shared.hints : undefined,
             },
             [frame]
@@ -1728,7 +1730,8 @@ export function ReceivePage(): React.ReactElement {
     // capture loop). Multiple frames may be in flight (one per reserved qr
     // slot), so extraction and the 4-way decode stay pipelined. Legacy
     // main-thread path remains the fallback.
-    const yWorker = yWorkerRef.current
+    const yWorkers = yWorkersRef.current
+    const yWorker = yWorkers.length > 0 ? yWorkers[freeIdx % yWorkers.length] : null
     if (yWorker && !yFallbackRef.current) {
       yInFlightSlotsRef.current.add(freeIdx)
       createImageBitmap(video)
@@ -1737,13 +1740,10 @@ export function ReceivePage(): React.ReactElement {
             !scanningActiveRef.current ||
             stageRef.current !== "scanning" ||
             jobIdRef.current !== jobId ||
-            yWorkerRef.current !== yWorker
+            !yWorkersRef.current.includes(yWorker)
           ) {
-            // Session moved on while the snapshot was being taken. Drop this
-            // attempt's ownership token ONLY if the live worker still belongs
-            // to the same session (a newer one already reset the set).
             bitmap.close()
-            if (yWorkerRef.current === yWorker) {
+            if (yWorkersRef.current.includes(yWorker)) {
               yInFlightSlotsRef.current.delete(freeIdx)
             }
             busyArr[freeIdx] = false
@@ -1785,7 +1785,7 @@ export function ReceivePage(): React.ReactElement {
           )
         })
         .catch(() => {
-          const ownsCurrentAttempt = yWorkerRef.current === yWorker && jobIdRef.current === jobId
+          const ownsCurrentAttempt = yWorkersRef.current.includes(yWorker) && jobIdRef.current === jobId
           if (ownsCurrentAttempt) {
             yInFlightSlotsRef.current.delete(freeIdx)
             framesDroppedRef.current += 1
@@ -1818,6 +1818,7 @@ export function ReceivePage(): React.ReactElement {
         format: "Y",
         yPlane,
         jobId: jobIdRef.current,
+        backlogged: poolBacklogged,
       },
       [yPlane.buffer]
     )

@@ -59,7 +59,7 @@ public sealed class VideoCapture : IFrameSource
     /// Open <paramref name="deviceIndex"/> with the given caps. Returns false
     /// (does not throw) on failure so the UI can prompt "device in use?".
     /// </summary>
-    public VideoCapture(int deviceIndex, int width = 1920, int height = 1080, int fps = 60)
+    public VideoCapture(int deviceIndex, int width = 1920, int height = 1080, int fps = 120)
     {
         _cap = new OpenCvSharp.VideoCapture(deviceIndex, VideoCaptureAPIs.DSHOW);
         _lastGoodTick = Stopwatch.GetTimestamp();
@@ -73,7 +73,14 @@ public sealed class VideoCapture : IFrameSource
             _cap.FrameHeight = height;
             _cap.Fps = fps;
             double actualFps = _cap.Get(VideoCaptureProperties.Fps);
-            if (fps >= 50 && actualFps > 0 && actualFps < 20)
+            if (fps >= 90 && (actualFps <= 0 || actualFps < 80))
+            {
+                // Negotiate 60fps MJPG first on capture cards/cameras capped at 60fps.
+                _ = _cap.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G'));
+                _cap.Fps = 60;
+                actualFps = _cap.Get(VideoCaptureProperties.Fps);
+            }
+            if (actualFps > 0 && actualFps < 20)
             {
                 // Some USB 2.0 cameras drop back to 5fps YUY2 when 60fps is unsupported;
                 // negotiating 30fps MJPG preserves crisp 1080p frames.

@@ -39,8 +39,8 @@ import {
 import { createChunkStager, type ChunkEncoding } from "@/lib/chunk-stager"
 import { QR_QUEUE_CAPACITY, type QrFrameBatch } from "@/lib/qr-playback"
 import {
-  MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB, WEB_CHUNK_BYTES, validPlaybackStart,
-  sendLimitBytes, type PlaybackStart
+  MAX_MULTI_QR, MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB, WEB_CHUNK_BYTES, validPlaybackStart,
+  sendLimitBytes, type CodeMode, type PlaybackStart
 } from "@/types"
 
 export const KIND_FILE = 1
@@ -429,7 +429,7 @@ function startPlayback(
   a: NonNullable<typeof active>,
   symbolSize: number,
   redundancyPct: number,
-  codeMode: "qr" | "afgrid" = "qr",
+  codeMode: CodeMode = "qr",
   cachedManifestHex?: string
 ): void {
   if (!a.prepared || a.playback) return
@@ -458,7 +458,7 @@ function startPlayback(
   }
 
   try {
-    session.set_code_mode(codeMode === "afgrid" ? 1 : 0)
+    session.set_code_mode(codeMode === "qr" ? 0 : symbolSize === 2400 ? 2 : 1)
     session.set_start_chunk(a.params.firstChunk)
     const stager = createChunkStager({
       session,
@@ -490,7 +490,7 @@ function pullQrFrames(
   const playback = a.playback
   if (!playback || !Number.isInteger(batches) || batches < 1 ||
       playback.pending + batches > QR_QUEUE_CAPACITY ||
-      !Number.isInteger(count) || count < 1 || count > 16) return
+      !Number.isInteger(count) || count < 1 || count > MAX_MULTI_QR) return
   const { session, stager } = playback
   playback.pending += batches
   playback.pulls = playback.pulls.then(async () => {

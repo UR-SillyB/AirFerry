@@ -1,6 +1,8 @@
 /** Shared types for the sender app. */
 import profiles from "../../../core/qr-protocol/profiles.json" with { type: "json" }
 
+export const MAX_MULTI_QR = 18
+
 export type Page = "select" | "settings" | "play" | "stats"
 export type CompressPhase = "reading" | "done" | "error"
 
@@ -36,16 +38,15 @@ export interface TransferConfig {
   brightness: number
   autoOptimize: boolean
   /**
-   * Number of optical codes rendered per screen frame (1..=16).
+   * Number of optical codes rendered per screen frame (1..=18).
    * 6 (3×2) is the default; 1, 4 (2×2), 8 (4×2), 9 (3×3),
-   * 12 (4×3), or 16 (4×4) are also available.
+   * 12 (4×3), 15 (5×3), 16 (6×3 / 4×4), or 18 (6×3) are also available.
    */
   multiQr: number
   /**
    * Optical code format on the sender:
    * - "qr": standard ISO QR code for compatibility
-   * - "afgrid": default AF-Grid v1 (+16.6% capacity at same module size,
-   *   RS(255,239) ECC). Receivers auto-detect both with zero toggle.
+   * - "afgrid": automatic density selection for AFgrid.
    */
   codeMode: CodeMode
   /**
@@ -84,7 +85,7 @@ export const SCENARIO_PRESETS = (Object.keys(labels) as ScenarioPreset[]).map(id
   const { codeMode, multiQr, symbolSize, fps, redundancyPct } = patch
   return {
     id, label: labels[id], patch,
-    blurb: `${codeMode === "afgrid" ? "AFGrid" : "QR"} · ${multiQr} 码 · ${symbolSize} B · ${fps} FPS · ${redundancyPct}% 冗余`,
+    blurb: `${codeMode === "afgrid" ? "AFgrid" : "QR"} · ${multiQr} 码 · ${symbolSize} B · ${fps} FPS · ${redundancyPct}% 冗余`,
   }
 })
 
@@ -201,10 +202,10 @@ export const SPEED_PRESETS: SpeedPresetDef[] = [
   },
   {
     id: "afgrid125",
-    label: "AFGrid 满载（1680B，默认）",
+    label: "AFgrid 满载（1680B，默认）",
     symbolSize: 1680,
     fps: 60,
-    blurb: "AF-Grid 125×125 满载（RS(255,239) 抗噪，同 V27 密度 +16.6% 速率）",
+    blurb: "AFgrid 125×125 满载（RS(255,239) 抗噪，同 V27 密度 +16.6% 速率）",
   },
   {
     id: "turbo",
@@ -284,14 +285,14 @@ export function normalizeConfig(config: TransferConfig): TransferConfig {
     ? Math.min(1.5, Math.max(1, config.brightness))
     : DEFAULT_CONFIG.brightness
   const quietZone = integer(config.quietZone, DEFAULT_CONFIG.quietZone, 0, 8)
-  const codeMode: CodeMode = config.codeMode === "afgrid" ? "afgrid" : "qr"
+  const codeMode: CodeMode = ["afgrid", "afgrid3"].includes(config.codeMode) ? "afgrid" : "qr"
   return {
     redundancyPct,
     fps,
     symbolSize,
     brightness,
     autoOptimize: config.autoOptimize === true,
-    multiQr: integer(config.multiQr, DEFAULT_CONFIG.multiQr, 1, 16),
+    multiQr: integer(config.multiQr, DEFAULT_CONFIG.multiQr, 1, MAX_MULTI_QR),
     codeMode,
     quietZone,
     ditherJitter: config.ditherJitter === true,

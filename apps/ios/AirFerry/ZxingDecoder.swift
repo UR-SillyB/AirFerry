@@ -8,7 +8,7 @@ struct DecodedQrTile {
 /// Multi-code Y-luma decoder backed by FAST ZXing-C++ + AF-Grid (`core/zxing-decoder`).
 /// Not thread-safe; invoked serially on the camera capture queue.
 final class ZxingDecoder {
-    private static let maxTrackedCodes = 16
+    private static let maxTrackedCodes = 18
     private static let headerWords = 6
     private static let inputOffset = headerWords + 4 * maxTrackedCodes
     private static let trackingWords = headerWords + 8 * maxTrackedCodes

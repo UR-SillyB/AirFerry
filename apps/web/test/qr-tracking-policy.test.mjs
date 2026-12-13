@@ -40,7 +40,7 @@ test("complementary discoveries grow only around a shared anchor", needsBuild, a
   t.observe([box(300, 0), box(405, 0)], true)
   assert.equal(t.count, 3)
   t.rebase(Array(20 * 4).fill(10))
-  assert.equal(t.count, 16)
+  assert.equal(t.count, 18)
 })
 
 test("full-frame probes cool down on healthy hits, then quickly reacquire a hidden lane", needsBuild, async () => {

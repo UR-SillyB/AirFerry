@@ -13,8 +13,8 @@
 
 use af2::{Af2Sender, SenderConfig, SenderError};
 
-/// Upper bound on simultaneously rendered optical code tiles (1..=16).
-pub const MAX_UI_QR_COUNT: usize = 16;
+/// Upper bound on simultaneously rendered optical code tiles (1..=18).
+pub const MAX_UI_QR_COUNT: usize = 18;
 const MAX_QR_SIDE_MODULES: usize = 177;
 /// Scratch capacity for one packed batch: count word + per-tile side+matrix.
 pub const QR_BATCH_MAX_BYTES: usize =

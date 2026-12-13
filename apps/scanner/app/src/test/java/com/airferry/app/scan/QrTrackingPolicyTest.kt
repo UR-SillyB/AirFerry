@@ -8,13 +8,13 @@ class QrTrackingPolicyTest {
     @Test fun stateIsBoundedAndPublishedHintsRemainImmutableAcrossParallelWorkers() {
         val ops = mutableListOf<Int>()
         val tracker = QrTrackingPolicy { state, op, n ->
-            assertEquals(134, state.size)
+            assertEquals(150, state.size)
             ops.add(op)
             if (op == 0) {
                 if (state[0] == 0) 1 else 0
             } else {
                 state[0] = n
-                state.copyInto(state, 6, 70, 70 + 4 * n)
+                state.copyInto(state, 6, 78, 78 + 4 * n)
                 n
             }
         }
@@ -23,7 +23,7 @@ class QrTrackingPolicyTest {
         tracker.observe(listOf(one), full = true)
         val inflight = tracker.plan()
         tracker.observe(List(20) { one.copy(bbox = intArrayOf(20, 21, 22, 23)) }, full = false)
-        assertEquals(64, tracker.plan()?.size)
+        assertEquals(72, tracker.plan()?.size)
         assertArrayEquals(one.bbox, inflight)
         assertEquals(listOf(0, 2, 0, 1, 0), ops)
     }

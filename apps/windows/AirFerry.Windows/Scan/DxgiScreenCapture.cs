@@ -54,7 +54,7 @@ public sealed class DxgiScreenCapture : IFrameSource
                 // Older DLL or non-DXGI environment: fall through to GDI cleanly.
             }
         }
-        return new ScreenCapture(region, fps: 60);
+        return new ScreenCapture(region, fps: 120);
     }
 
     public Mat? ReadGray()

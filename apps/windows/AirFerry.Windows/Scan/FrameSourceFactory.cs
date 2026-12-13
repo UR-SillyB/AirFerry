@@ -13,7 +13,7 @@ internal static class FrameSourceFactory
     {
         DeviceSource device => new VideoCapture(device.Index),
         ScreenRegionSource region => DxgiScreenCapture.CreateOrFallback(region),
-        WindowSource window => new ScreenCapture(window, fps: 60),
+        WindowSource window => new ScreenCapture(window, fps: 120),
         _ => throw new NotSupportedException($"未支持的视频源类型: {source.GetType().Name}"),
     };
 }

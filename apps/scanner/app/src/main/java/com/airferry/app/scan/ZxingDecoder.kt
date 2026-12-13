@@ -88,7 +88,7 @@ object ZxingDecoder {
      */
     external fun decodeMultiYTracked(
         yPlane: ByteArray, width: Int, height: Int, rowStride: Int,
-        hints: IntArray?, hintCount: Int, marginFrac: Float,
+        hints: IntArray?, hintCount: Int, marginFrac: Float, backlogged: Boolean,
     ): ByteArray?
 
     /** One decoded multi-QR code: payload + its full-frame bbox. */
@@ -112,7 +112,7 @@ internal object PackedCodes {
     fun parse(buf: ByteArray?): List<ZxingDecoder.MultiResult> {
         if (buf == null || buf.size < 4) return emptyList()
         val count = intLE(buf, 0)
-        if (count !in 1..16) return emptyList()
+        if (count !in 1..18) return emptyList()
         val out = ArrayList<ZxingDecoder.MultiResult>(count)
         var pos = 4
         repeat(count) {

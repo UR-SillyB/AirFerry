@@ -23,6 +23,31 @@ class ScanTuningTest {
         assertEquals(CameraMode(1920, 1080, RateRange(60, 60)),
             ScanTuning.cameraModes(listOf(RateRange(60, 60)), emptyMap()).first())
         assertNull(ScanTuning.bestRange(listOf(RateRange(30, 60)), 30))
+
+        val hrLimits = mapOf(
+            (3840 to 2160) to 33_333_334L,
+            (2560 to 1440) to 16_666_667L,
+            (1920 to 1080) to 16_666_667L
+        )
+        val hrModes = ScanTuning.cameraModes(
+            listOf(RateRange(15, 30), RateRange(60, 60)),
+            hrLimits,
+            manualShort = true,
+            preferHighRes = true
+        )
+        assertEquals(CameraMode(2560, 1440, RateRange(60, 60)), hrModes.first())
+        assertTrue(hrModes.contains(CameraMode(3840, 2160, RateRange(15, 30))))
+    }
+
+    @Test fun denseScanPrefersMorePixelsEvenWhenOnlyHdCanRunAt60() {
+        val rates = listOf(RateRange(60, 60), RateRange(30, 30))
+        val times = mapOf((1280 to 720) to 16_666_667L, (1920 to 1080) to 33_333_334L,
+            (2560 to 1440) to 33_333_334L)
+        val dense = ScanTuning.cameraModes(rates, times, manualShort = true, preferHighRes = true)
+        assertEquals(CameraMode(2560, 1440, RateRange(30, 30)), dense.first())
+        assertEquals(1920, dense.first { it.width <= 1920 }.width)
+        assertFalse(dense.any { it.width == 3840 })
+        assertEquals(1280, ScanTuning.cameraModes(rates, times, manualShort = true).first().width)
     }
 
     @Test fun forecastAndRealHeatEscalateFastButRecoverWithHysteresis() {

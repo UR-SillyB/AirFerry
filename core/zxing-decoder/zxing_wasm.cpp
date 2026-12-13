@@ -21,11 +21,69 @@
 #include <cstdlib>
 #include <cstring>
 
+namespace {
+int wasm_last_grid_side = 0;
+int wasm_empty_streak = 0;
+
+uint8_t* PackWasmResults(
+    const std::vector<AirFerryZxing::DecodeResult>& results,
+    size_t* out_len)
+{
+    const std::vector<uint8_t> packed = AirFerryZxing::PackMultiResults(results);
+    if (packed.empty()) {
+        return nullptr;
+    }
+    auto* buffer = static_cast<uint8_t*>(std::malloc(packed.size()));
+    if (buffer == nullptr) {
+        return nullptr;
+    }
+    std::memcpy(buffer, packed.data(), packed.size());
+    *out_len = packed.size();
+    return buffer;
+}
+}  // namespace
+
 extern "C" {
 
 // Decode all QR codes in a full-frame Y (luminance) plane and return a malloc'd
 // buffer in PackMultiResults wire layout, or nullptr when nothing was decoded.
 // `out_len` receives the buffer size. Free with airferry_wasm_free().
+__attribute__((used)) uint8_t* airferry_wasm_decode_multi_y_ex(
+    const uint8_t* pixels,
+    size_t pixel_len,
+    int32_t width,
+    int32_t height,
+    int32_t row_stride,
+    int32_t allow_qr_fallback,
+    size_t* out_len)
+{
+    if (out_len == nullptr) {
+        return nullptr;
+    }
+    *out_len = 0;
+    try {
+        // When locked on AF-Grid under load, avoid a slow ZXing QR fallback on a
+        // single blurry frame; two consecutive empty full scans clear the hint so a
+        // sender mode switch still recovers cleanly.
+        const bool skip_qr =
+            allow_qr_fallback == 0 && wasm_last_grid_side > 0 && wasm_empty_streak < 2;
+        const auto results = AirFerryZxing::DecodeMultiFull(
+            pixels, pixel_len, width, height, row_stride, !skip_qr);
+        if (!results.empty()) {
+            wasm_last_grid_side = results.front().grid_side;
+            wasm_empty_streak = 0;
+        } else if (skip_qr) {
+            ++wasm_empty_streak;
+        } else {
+            wasm_last_grid_side = 0;
+            wasm_empty_streak = 0;
+        }
+        return PackWasmResults(results, out_len);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 __attribute__((used)) uint8_t* airferry_wasm_decode_multi_y(
     const uint8_t* pixels,
     size_t pixel_len,
@@ -34,27 +92,8 @@ __attribute__((used)) uint8_t* airferry_wasm_decode_multi_y(
     int32_t row_stride,
     size_t* out_len)
 {
-    if (out_len == nullptr) {
-        return nullptr;
-    }
-    *out_len = 0;
-    try {
-        const auto results =
-            AirFerryZxing::DecodeMultiFull(pixels, pixel_len, width, height, row_stride);
-        const std::vector<uint8_t> packed = AirFerryZxing::PackMultiResults(results);
-        if (packed.empty()) {
-            return nullptr;
-        }
-        auto* buffer = static_cast<uint8_t*>(std::malloc(packed.size()));
-        if (buffer == nullptr) {
-            return nullptr;
-        }
-        std::memcpy(buffer, packed.data(), packed.size());
-        *out_len = packed.size();
-        return buffer;
-    } catch (...) {
-        return nullptr;
-    }
+    return airferry_wasm_decode_multi_y_ex(
+        pixels, pixel_len, width, height, row_stride, 1, out_len);
 }
 
 // Tracked-region hot path (the web mirror of Android/Windows
@@ -64,6 +103,41 @@ __attribute__((used)) uint8_t* airferry_wasm_decode_multi_y(
 // full-frame pixel coords; `margin_fraction` expands each window (0.35 like
 // the native tracker). Same packed wire layout as above — returned bboxes are
 // in FULL-frame coords, ready to feed the tracker's nearest-slot update.
+__attribute__((used)) uint8_t* airferry_wasm_decode_regions_y_ex(
+    const uint8_t* pixels,
+    size_t pixel_len,
+    int32_t width,
+    int32_t height,
+    int32_t row_stride,
+    const int32_t* hints,
+    size_t hint_count,
+    float margin_fraction,
+    int32_t backlogged,
+    size_t* out_len)
+{
+    if (out_len == nullptr) {
+        return nullptr;
+    }
+    *out_len = 0;
+    try {
+        const auto results = AirFerryZxing::DecodeMultiRegions(
+            pixels, pixel_len, width, height, row_stride,
+            hints, hint_count, margin_fraction,
+            hint_count >= 6 ? wasm_last_grid_side : 0,
+            backlogged != 0);
+        if (!results.empty()) {
+            wasm_last_grid_side = results.front().grid_side;
+            wasm_empty_streak = 0;
+        } else if (++wasm_empty_streak >= 3) {
+            wasm_last_grid_side = 0;
+            wasm_empty_streak = 0;
+        }
+        return PackWasmResults(results, out_len);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 __attribute__((used)) uint8_t* airferry_wasm_decode_regions_y(
     const uint8_t* pixels,
     size_t pixel_len,
@@ -75,28 +149,9 @@ __attribute__((used)) uint8_t* airferry_wasm_decode_regions_y(
     float margin_fraction,
     size_t* out_len)
 {
-    if (out_len == nullptr) {
-        return nullptr;
-    }
-    *out_len = 0;
-    try {
-        const auto results = AirFerryZxing::DecodeMultiRegions(
-            pixels, pixel_len, width, height, row_stride,
-            hints, hint_count, margin_fraction);
-        const std::vector<uint8_t> packed = AirFerryZxing::PackMultiResults(results);
-        if (packed.empty()) {
-            return nullptr;
-        }
-        auto* buffer = static_cast<uint8_t*>(std::malloc(packed.size()));
-        if (buffer == nullptr) {
-            return nullptr;
-        }
-        std::memcpy(buffer, packed.data(), packed.size());
-        *out_len = packed.size();
-        return buffer;
-    } catch (...) {
-        return nullptr;
-    }
+    return airferry_wasm_decode_regions_y_ex(
+        pixels, pixel_len, width, height, row_stride,
+        hints, hint_count, margin_fraction, 0, out_len);
 }
 
 __attribute__((used)) void airferry_wasm_free(void* ptr)

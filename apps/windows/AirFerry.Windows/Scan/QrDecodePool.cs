@@ -14,10 +14,10 @@ namespace AirFerry.Windows.Scan;
 /// </summary>
 public sealed class QrDecodePool : IDisposable
 {
-    public int WorkerCount { get; } = Math.Clamp(Environment.ProcessorCount - 3, 2, 6);
+    public int WorkerCount { get; } = Math.Clamp(Environment.ProcessorCount - 2, 2, 12);
 
-    private const int MaxTrackedCodes = 16;
-    private const int IngestBatch = 4;
+    private const int MaxTrackedCodes = 18;
+    private const int IngestBatch = 8;
     private const int HeaderWords = 6;
     private const int InputOffset = HeaderWords + 4 * MaxTrackedCodes;
     private readonly int[] _tracker = new int[InputOffset + 4 * MaxTrackedCodes];
@@ -78,7 +78,7 @@ public sealed class QrDecodePool : IDisposable
     public QrDecodePool(Func<byte[], int[]?, bool> onDecoded)
     {
         _onDecoded = onDecoded;
-        _queue = new BlockingCollection<GrayFrame>(WorkerCount + 2);
+        _queue = new BlockingCollection<GrayFrame>(Math.Max(WorkerCount * 2, 12));
     }
 
     public void Start()
@@ -269,17 +269,20 @@ public sealed class QrDecodePool : IDisposable
                 boxes = _tracker[HeaderWords..(HeaderWords + 4 * _tracker[0])];
             }
         }
+        bool backlogged = _queue.Count >= WorkerCount;
         if (boxes is not null)
         {
             var hits = ZxingDecoder.DecodeMulti(
                 frame.Pixels, frame.Length, frame.Width, frame.Height, frame.RowStride,
-                boxes, boxes.Length / 4, TrackMargin);
+                boxes, boxes.Length / 4, TrackMargin,
+                backlogged: backlogged, allowQrFallback: !backlogged);
             Observe(hits, frame.Width, frame.Height, full: false);
             if (hits.Count > 0) return hits;
         }
         var all = ZxingDecoder.DecodeMulti(
             frame.Pixels, frame.Length, frame.Width, frame.Height, frame.RowStride,
-            hints: null, hintCount: 0, marginFraction: TrackMargin);
+            hints: null, hintCount: 0, marginFraction: TrackMargin,
+            backlogged: backlogged, allowQrFallback: !backlogged);
         Observe(all, frame.Width, frame.Height, full: true);
         return all;
     }

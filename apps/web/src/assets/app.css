@@ -711,7 +711,7 @@ code {
   box-shadow: none;
   object-fit: contain;
 }
-.qr-canvas-wrap.qr-fullscreen--active .qr-canvas--wide {
+.qr-canvas-wrap.qr-fullscreen--active .qr-canvas.qr-canvas--wide {
   width: 100vw;
   height: 100vh;
 }
@@ -723,6 +723,11 @@ code {
   z-index: 10000;
   display: flex;
   gap: 8px;
+  transition: opacity 0.2s ease;
+}
+.qr-fullscreen-actions--hidden {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .qr-actions { display: flex; justify-content: center; gap: 10px; margin-top: 4px; }

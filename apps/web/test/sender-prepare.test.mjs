@@ -287,3 +287,35 @@ test("real helper transfers RAW opening chunks back for playback, including a ro
     assert.equal(own().filter(m => m.type === "qrFrame").length, 12)
   }
 })
+
+for (const [count, symbolSize, side] of [[6, 2400, 149], [12, 2400, 151], [18, 2400, 151], [18, 1680, 125]]) {
+  test(`AFgrid auto-selects ${side} modules for ${count} tiles at ${symbolSize} B`, {
+    skip: !existsSync(senderWasm) && "requires the sender WASM build",
+  }, async (t) => {
+    const wasm = await import("../wasm-pkg/transfer_engine.js")
+    wasm.initSync(readFileSync(senderWasm))
+    const channel = new MessageChannel()
+    t.after(() => { channel.port1.close(); channel.port2.close() })
+    const prepare = prepareWorker(wasm, channel)
+    const file = new File([randomBytes(512 * 1024)], "max18.bin")
+    const job = await prepare({ files: [{ file, path: file.name }] })
+    job.send({ type: "startPlayback", symbolSize, codeMode: "afgrid", redundancyPct: 5 })
+    job.send({ type: "qrPull", count, batches: playback.QR_PRIME_BATCHES })
+    const own = () => job.messages.filter(m => m.jobId === job.done.jobId)
+    for (let i = 0; i < 1000; i++) {
+      if (own().some(m => m.phase === "playbackError") ||
+          own().filter(m => m.type === "qrFrame").length >= playback.QR_PRIME_BATCHES) break
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    const failure = own().find(m => m.phase === "playbackError")
+    assert.equal(failure, undefined, failure?.message)
+    const frames = own().filter(m => m.type === "qrFrame")
+    assert.equal(frames.length, playback.QR_PRIME_BATCHES)
+    for (const frame of frames) {
+      assert.equal(frame.count, count)
+      const dv = new DataView(frame.matrix.buffer, frame.matrix.byteOffset, frame.matrix.byteLength)
+      assert.equal(dv.getUint32(0, true), count)
+      assert.equal(dv.getUint32(4, true), side)
+    }
+  })
+}

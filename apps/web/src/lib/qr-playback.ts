@@ -1,3 +1,11 @@
+/** Separate neighbouring finders on dense AF-Grid screens without shrinking
+ * sparse grids or overriding an explicit quiet zone. */
+export function playbackMargin(mode: "afgrid" | "qr", count: number, side: number, override: number): number {
+  if (override > 0) return Math.min(8, Math.max(1, override))
+  if (count === 1 || (mode !== "qr" && count >= 12 && side >= 145)) return 4
+  return 2
+}
+
 /** Keep the requested cadence across quantized rAF timestamps. A slightly
  * early tick consumes one interval. Long gaps never trigger a catch-up burst. */
 export function nextPlaybackTick(previous: number, ts: number, interval: number): number | null {

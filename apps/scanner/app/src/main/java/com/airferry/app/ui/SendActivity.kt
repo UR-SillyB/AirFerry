@@ -649,7 +649,7 @@ class SendActivity : ComponentActivity() {
             Spacer(Modifier.height(16.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((mode, label) in listOf(BuildConfig.PHONE_MODE to "AFGrid", BuildConfig.QR_MODE to "标准二维码")) {
+                for ((mode, label) in listOf(BuildConfig.PHONE_MODE to "AFgrid", BuildConfig.QR_MODE to "标准二维码")) {
                     FilterChip(selected = ui.carrier == mode, label = { Text(label) }, onClick = {
                         ui.carrier = mode
                         getSharedPreferences("airferry", MODE_PRIVATE).edit().putInt("sender_carrier", mode).apply()

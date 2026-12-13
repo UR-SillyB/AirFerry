@@ -1,9 +1,9 @@
-//! High-Speed Optical Grid (`AF-Grid` v2 / `AFG2`) encoder.
+//! High-Speed Optical Grid (AFgrid v2 and dense v3) encoder.
 //!
 //! Designed as an optional drop-in replacement for standard QR on the sender
 //! while keeping the exact same `side × side` binary module matrix interface
 //! and carrying standard AF2 wire frames (`AF\x02...`). Receivers auto-detect
-//! both Standard QR and AF-Grid (v1 and v2) with zero manual toggle.
+//! Standard QR and AF-Grid (v1, v2 and v3) with zero manual toggle.
 //!
 //! ## v2 upgrades over v1
 //! - **Center `5×5` alignment pattern** for `N >= 105` so lens barrel / curved-
@@ -238,13 +238,18 @@ pub fn min_side_for_with_parity(payload_len: usize, rs_parity: usize) -> Option<
     None
 }
 
-fn build_codewords(data: &[u8], n: usize, rs_parity: usize) -> Vec<u8> {
+fn build_header(
+    data: &[u8],
+    n: usize,
+    rs_parity: usize,
+    mask: Option<u8>,
+) -> [u8; AF_GRID_HEADER_TOTAL] {
     let mut hdr_raw = [0u8; AF_GRID_HEADER_RAW_LEN];
     hdr_raw[0..2].copy_from_slice(&AF_GRID_MAGIC);
-    hdr_raw[2] = AF_GRID_VERSION;
+    hdr_raw[2] = if mask.is_some() { 3 } else { AF_GRID_VERSION };
     hdr_raw[3] = n as u8;
     hdr_raw[4] = rs_parity as u8;
-    hdr_raw[5] = payload_tag8(data); // 8-bit frame change tag in v2
+    hdr_raw[5] = mask.unwrap_or_else(|| payload_tag8(data));
     hdr_raw[6..8].copy_from_slice(&(data.len() as u16).to_be_bytes());
     let hcrc = crc16_ccitt(&hdr_raw[0..8]);
     hdr_raw[8..10].copy_from_slice(&hcrc.to_be_bytes());
@@ -254,6 +259,11 @@ fn build_codewords(data: &[u8], n: usize, rs_parity: usize) -> Vec<u8> {
     hdr_full[..AF_GRID_HEADER_RAW_LEN].copy_from_slice(&hdr_raw);
     hdr_full[AF_GRID_HEADER_RAW_LEN..].copy_from_slice(&hdr_parity[..AF_GRID_HEADER_PARITY]);
 
+    hdr_full
+}
+
+fn build_codewords(data: &[u8], n: usize, rs_parity: usize) -> Vec<u8> {
+    let hdr_full = build_header(data, n, rs_parity, None);
     let max_data = 255 - rs_parity;
     let num_blocks = data.len().div_ceil(max_data).max(1);
     let base = data.len() / num_blocks;
@@ -300,17 +310,16 @@ fn draw_finder_br_hollow(out: &mut [u8], n: usize, r0: usize, c0: usize) {
     }
 }
 
-fn draw_center_alignment(out: &mut [u8], n: usize) {
-    let mid = n / 2;
+fn draw_alignment(out: &mut [u8], n: usize, row: usize, col: usize) {
     for dr in 0..5 {
         for dc in 0..5 {
             let dark = dr == 0 || dr == 4 || dc == 0 || dc == 4 || (dr == 2 && dc == 2);
-            out[(mid - 2 + dr) * n + (mid - 2 + dc)] = u8::from(dark);
+            out[(row - 2 + dr) * n + (col - 2 + dc)] = u8::from(dark);
         }
     }
 }
 
-fn render_grid(data: &[u8], out: &mut [u8], n: usize, rs_parity: usize) {
+fn render_grid(data: &[u8], out: &mut [u8], n: usize, rs_parity: usize, v3: bool) {
     out[..n * n].fill(0);
 
     // 4 corner 7×7 fiducials (their 1-module separators at index 7 / n-8 remain 0)
@@ -327,8 +336,14 @@ fn render_grid(data: &[u8], out: &mut [u8], n: usize, rs_parity: usize) {
         out[i * n + (n - 7)] = u8::from(((i + (n - 7)) & 1) == 0);
     }
 
-    if has_center_alignment(n) {
-        draw_center_alignment(out, n);
+    if v3 {
+        for row in V3_NODES {
+            for col in V3_NODES {
+                draw_alignment(out, n, row, col);
+            }
+        }
+    } else if has_center_alignment(n) {
+        draw_alignment(out, n, n / 2, n / 2);
     }
 
     // Write codewords into non-function modules with checkerboard mask
@@ -338,7 +353,7 @@ fn render_grid(data: &[u8], out: &mut [u8], n: usize, rs_parity: usize) {
     for r in 0..n {
         let row_off = r * n;
         for c in 0..n {
-            if is_function_module(n, r, c) {
+            if is_function_module(n, r, c) || (v3 && v3_axis(r) && v3_axis(c)) {
                 continue;
             }
             let bit = if bit_idx < total_bits {
@@ -351,6 +366,84 @@ fn render_grid(data: &[u8], out: &mut [u8], n: usize, rs_parity: usize) {
             out[row_off + c] = bit ^ mask;
         }
     }
+}
+
+// Experimental carrier for dense 2400 B screens. The two header copies
+// always use v2's checkerboard so the decoder can discover the mask first.
+const V3_SIDE: usize = 151;
+const V3_NODES: [usize; 5] = [11, 43, 75, 107, 139];
+
+fn v3_axis(x: usize) -> bool {
+    (9..=13).contains(&(x % 32))
+}
+
+fn mask_delta(id: u8, r: usize, c: usize) -> u8 {
+    (match id {
+        1 => r / 2 + c / 3,
+        2 => r / 3 + c / 2,
+        3 => (r + c) / 3,
+        _ => 0,
+    } & 1) as u8
+}
+
+// Sample one 2×2 window in sixteen. Penalize solid blocks and fine
+// checkerboards (low contrast after blur) without four full renders.
+fn best_mask(grid: &[u8]) -> u8 {
+    let n = V3_SIDE;
+    let mut costs = [0u32; 4];
+    for r in (9..n - 9).step_by(4) {
+        for c in (9..n - 9).step_by(4) {
+            if (v3_axis(r) || v3_axis(r + 1)) && (v3_axis(c) || v3_axis(c + 1)) {
+                continue;
+            }
+            for (id, cost) in costs.iter_mut().enumerate() {
+                let bit = |y: usize, x: usize| grid[y * n + x] ^ mask_delta(id as u8, y, x);
+                let a = bit(r, c);
+                let b = bit(r, c + 1);
+                if a == bit(r + 1, c + 1) && b == bit(r + 1, c) {
+                    *cost += if a == b { 2 } else { 3 };
+                }
+            }
+        }
+    }
+    (0..4).min_by_key(|&i| costs[i]).unwrap_or(0) as u8
+}
+
+/// Encode a dense optical v3 tile. AF2 bytes are unchanged. The fixed
+/// 151-module matrix reserves 25 alignment targets including the centre.
+pub fn encode_v3_into(data: &[u8], out: &mut [u8]) -> Result<usize> {
+    let n = V3_SIDE;
+    let capacity = usable_bytes_for_side(n) - (25 - 1) * 25 / 8;
+    if data.is_empty() || data.len() > capacity {
+        return Err(Error::BufferTooShort { need: data.len().max(1), have: data.len().min(capacity) });
+    }
+    let need = encoded_bytes_for_payload(data.len());
+    if need > capacity {
+        return Err(Error::BufferTooShort { need, have: capacity });
+    }
+    if out.len() < n * n {
+        return Err(Error::BufferTooShort { need: n * n, have: out.len() });
+    }
+    render_grid(data, out, n, AF_GRID_RS_PARITY, true);
+    let mask = best_mask(out);
+    let header = build_header(data, n, AF_GRID_RS_PARITY, Some(mask));
+    let mut bit = 0;
+    for r in 0..n {
+        for c in 0..n {
+            if is_function_module(n, r, c) || (v3_axis(r) && v3_axis(c)) {
+                continue;
+            }
+            let cell = &mut out[r * n + c];
+            if bit < AF_GRID_HEADER_TOTAL * AF_GRID_HEADER_COPIES * 8 {
+                let byte = header[(bit / 8) % AF_GRID_HEADER_TOTAL];
+                *cell = ((byte >> (7 - bit % 8)) & 1) ^ u8::from((r + c) & 1 == 0);
+            } else {
+                *cell ^= mask_delta(mask, r, c);
+            }
+            bit += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// Encode `data` as an `AF-Grid` binary module matrix (`0`/`1`) directly into
@@ -371,7 +464,7 @@ pub fn encode_with_parity_into(data: &[u8], out: &mut [u8], rs_parity: usize) ->
             have: out.len(),
         });
     }
-    render_grid(data, out, n, rs_parity);
+    render_grid(data, out, n, rs_parity, false);
     Ok(n)
 }
 
@@ -393,13 +486,34 @@ pub fn encode_append_packed_with_parity(
     let start = out.len();
     out.resize(start + 4 + n * n, 0);
     out[start..start + 4].copy_from_slice(&(n as u32).to_le_bytes());
-    render_grid(data, &mut out[start + 4..], n, rs_parity);
+    render_grid(data, &mut out[start + 4..], n, rs_parity, false);
     Ok(n)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_grid_capacity_and_protected_nodes() {
+        let n = V3_SIDE;
+        let mut grid = vec![0; n * n];
+        let data = vec![0x42; 2414];
+        assert_eq!(encode_v3_into(&data, &mut grid).unwrap(), n);
+        for y in V3_NODES {
+            for x in V3_NODES {
+                for r in y - 2..=y + 2 {
+                    for c in x - 2..=x + 2 {
+                        assert_eq!(grid[r * n + c], u8::from(r.abs_diff(y).max(c.abs_diff(x)) != 1));
+                    }
+                }
+            }
+        }
+        let before = grid.clone();
+        assert!(encode_v3_into(&[0; 2465], &mut grid).is_err());
+        assert!(encode_v3_into(&data, &mut grid[..n * n - 1]).is_err());
+        assert_eq!(grid, before);
+    }
 
     #[test]
     fn capacity_beats_standard_qr_at_same_grid_size() {

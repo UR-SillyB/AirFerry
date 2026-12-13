@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createQrPlayback, nextPlaybackTick, QR_PRIME_BATCHES, QR_QUEUE_CAPACITY, writeMatrix } from "../src/lib/qr-playback.ts"
+import { playbackMargin, createQrPlayback, nextPlaybackTick, QR_PRIME_BATCHES, QR_QUEUE_CAPACITY, writeMatrix } from "../src/lib/qr-playback.ts"
 
 test("60 fps remains even on quantized 60/120 Hz displays and resumes without a burst", () => {
   for (const hz of [60, 120]) {
@@ -121,4 +121,12 @@ test("one 64 ms encoding gap is covered at 60, 120 and 240 Hz", () => {
       stream.dispose()
     }
   }
+})
+
+test("dense AF-Grid uses wider automatic quiet zones without changing QR or six-tile playback", () => {
+  assert.equal(playbackMargin("afgrid", 12, 149, 0), 4)
+  assert.equal(playbackMargin("afgrid", 18, 149, 3), 3)
+  assert.equal(playbackMargin("afgrid", 6, 125, 0), 2)
+  assert.equal(playbackMargin("qr", 12, 161, 0), 2)
+  assert.equal(playbackMargin("qr", 1, 125, 0), 4)
 })

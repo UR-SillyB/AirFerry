@@ -62,7 +62,9 @@ class QrDecodePool(
         return p95 to target
     }
 
-    private val queue = ArrayBlockingQueue<YFrame>(workerCount + 2)
+    private val queueCapacity = workerCount + 2
+    private val queue = ArrayBlockingQueue<YFrame>(queueCapacity)
+    private val pressure = DecodePressure(queueCapacity)
     private val freeList = ArrayDeque<ByteArray>()
     private val freeLock = Any()
     private val ingestLock = ReentrantLock(true) // fair: keep ingest roughly in arrival order
@@ -153,7 +155,9 @@ class QrDecodePool(
         capturedFrames.incrementAndGet()
         // Drop-newest before copying a full camera plane under sustained load.
         // offer() below remains authoritative if a producer races this check.
-        if (queue.remainingCapacity() == 0) {
+        val freeSlots = queue.remainingCapacity()
+        pressure.sample(freeSlots)
+        if (freeSlots == 0) {
             droppedFrames.incrementAndGet()
             return
         }
@@ -287,6 +291,7 @@ class QrDecodePool(
     private val searches = Semaphore(2)
 
     private fun decodeMultiTracked(frame: YFrame): List<ZxingDecoder.MultiResult> {
+        val backlogged = pressure.active()
         val plan = tracking.plan()
         var permit = plan == null && searches.tryAcquire()
         try {
@@ -294,10 +299,12 @@ class QrDecodePool(
             if (boxes != null) {
                 val hits = ZxingDecoder.parseMulti(ZxingDecoder.decodeMultiYTracked(
                     frame.y, frame.width, frame.height, frame.rowStride,
-                    boxes, boxes.size / 4, TRACK_MARGIN,
+                    boxes, boxes.size / 4, TRACK_MARGIN, backlogged,
                 ))
                 tracking.observe(hits, full = false)
-                if (hits.isNotEmpty()) return hits
+                // Observe misses so the tracker can schedule reacquisition. Avoid
+                // scanning a crowded frame twice while camera frames pile up.
+                if (hits.isNotEmpty() || (backlogged && boxes.size / 4 >= 12)) return hits
             }
             if (!permit) permit = searches.tryAcquire()
             if (!permit) return emptyList()

@@ -321,6 +321,7 @@ impl SenderBuilderWasm {
 pub struct SenderSessionWasm {
     inner: Af2Sender,
     code_mode: CodeMode,
+    dense_grid: bool,
     qr_scratch: Vec<u8>,
     frames_emitted: u64,
     bytes_emitted: u64,
@@ -334,6 +335,7 @@ impl SenderSessionWasm {
         Self {
             inner,
             code_mode: CodeMode::Qr,
+            dense_grid: false,
             qr_scratch: vec![0; QR_SCRATCH_BYTES],
             frames_emitted: 0,
             bytes_emitted: 0,
@@ -342,8 +344,14 @@ impl SenderSessionWasm {
     }
 
     /// Select optical code mode: `0` = Standard QR (default), `1` = High-Speed AF-Grid.
+    /// Mode 2 selects automatic AFgrid density for 2400 B sessions.
     pub fn set_code_mode(&mut self, mode: u8) {
-        self.code_mode = CodeMode::from_host(mode);
+        self.dense_grid = mode == 2;
+        self.code_mode = if self.dense_grid {
+            CodeMode::AfGrid
+        } else {
+            CodeMode::from_host(mode)
+        };
     }
 
     pub fn transfer_id_hex(&self) -> String {
@@ -438,8 +446,13 @@ impl SenderSessionWasm {
             if pos + 4 > self.qr_scratch.len() {
                 return Err(JsValue::from_str("internal QR scratch buffer overflow"));
             }
-            let size = self.code_mode.encode_into(&frame_bytes, &mut self.qr_scratch[pos + 4..])
-                .map_err(|e| JsValue::from_str(&format!("optical encode failed: {e:?}")))?;
+            let target = &mut self.qr_scratch[pos + 4..];
+            let size = if self.dense_grid && n >= 12 {
+                qr_protocol::af_grid::encode_v3_into(&frame_bytes, target)
+            } else {
+                self.code_mode.encode_into(&frame_bytes, target)
+            }
+            .map_err(|e| JsValue::from_str(&format!("optical encode failed: {e:?}")))?;
             self.qr_scratch[pos..pos + 4].copy_from_slice(&(size as u32).to_le_bytes());
             pos += 4 + size * size;
             produced += 1;

@@ -69,14 +69,14 @@ test("describeCameraError only advises HTTPS on a genuinely insecure origin", ()
 // Adaptive QR worker pool
 // ---------------------------------------------------------------------------
 
-test("computeQrPoolSize: Math.min(4, Math.max(1, cores - 1)) policy", () => {
-  // The shipped formula is Math.min(4, Math.max(1, (hc || 4) - 1)): single-
-  // core devices keep 1 slot, the 4-code sender mode caps the pool at 4.
+test("computeQrPoolSize: Math.min(12, Math.max(1, cores - 1)) policy", () => {
   assert.equal(computeQrPoolSize(1), 1)
   assert.equal(computeQrPoolSize(2), 1)
   assert.equal(computeQrPoolSize(4), 3)
-  assert.equal(computeQrPoolSize(8), 4)
-  assert.equal(computeQrPoolSize(16), 4)
+  assert.equal(computeQrPoolSize(8), 7)
+  assert.equal(computeQrPoolSize(12), 11)
+  assert.equal(computeQrPoolSize(16), 12)
+  assert.equal(computeQrPoolSize(32), 12)
   // Unknown/invalid core counts fall back to the historical default of 4.
   assert.equal(computeQrPoolSize(undefined), 3)
   assert.equal(computeQrPoolSize(0), 3)

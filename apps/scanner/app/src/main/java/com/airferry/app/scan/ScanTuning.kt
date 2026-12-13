@@ -54,27 +54,40 @@ internal object ScanTuning {
         ranges: List<RateRange>,
         minDurationNs: Map<Pair<Int, Int>, Long>,
         manualShort: Boolean = false,
+        preferHighRes: Boolean = false,
     ): List<CameraMode> = buildList {
         // Some sensors report only 30 Hz AE ranges but can actually run
         // 720p YUV at 60 with manual exposure. Prefer it only when the
         // reported timings show a real advantage over 1080p.
         val hd = 1280 to 720
         val fullHd = 1920 to 1080
+        val qhd = 2560 to 1440
+        val uhd = 3840 to 2160
         val limit = 1_010_000_000L / 60
-        val preferHd = manualShort && (minDurationNs[fullHd] ?: 0L) > limit &&
+        val preferHd = !preferHighRes && manualShort && (minDurationNs[fullHd] ?: 0L) > limit &&
             (minDurationNs[hd] ?: 0L) in 1..limit
-        val sizes = if (preferHd) listOf(hd, fullHd) else listOf(fullHd, hd)
-        for (fps in listOf(60, 45, 30, 24)) {
-            val options = ranges.filter { it.high == fps && it.low in 1..fps }
-                .distinct().sortedByDescending { it.low }
-            for ((w, h) in sizes) {
-                // Unknown timings are common on vendor HALs. Let CameraX
-                // negotiate them, keeping an unconstrained fallback below.
-                val ns = minDurationNs[w to h] ?: if (minDurationNs.isEmpty()) 0L else continue
-                if (ns in 0..(1_010_000_000L / fps)) {
-                    for (range in options) add(CameraMode(w, h, range))
+        fun addModes(sizes: List<Pair<Int, Int>>) {
+            for (fps in listOf(60, 45, 30, 24)) {
+                val options = ranges.filter { it.high == fps && it.low in 1..fps }
+                    .distinct().sortedByDescending { it.low }
+                for (size in sizes) {
+                    val ns = minDurationNs[size] ?: if (minDurationNs.isEmpty()) 0L else continue
+                    if (ns in 0..(1_010_000_000L / fps)) {
+                        for (range in options) add(CameraMode(size.first, size.second, range))
+                    }
                 }
             }
+        }
+        // Dense grids need enough pixels per module before extra frames help.
+        // Try the entire high-resolution tier before any 720p/1080p mode.
+        if (preferHighRes) {
+            addModes(listOf(qhd, uhd))
+            if (qhd in minDurationNs || minDurationNs.isEmpty()) add(CameraMode(2560, 1440, null))
+            if (uhd in minDurationNs) add(CameraMode(3840, 2160, null))
+            addModes(listOf(fullHd))
+            addModes(listOf(hd))
+        } else {
+            addModes(if (preferHd) listOf(hd, fullHd) else listOf(fullHd, hd))
         }
         // Keep the original 1080p preference if HAL metadata is incomplete.
         // A bare ImageAnalysis builder may otherwise select only 640×480.
@@ -96,7 +109,7 @@ internal object ScanTuning {
         when {
             heat == HeatLevel.CRITICAL -> "温度过高，已暂停相机。降温后会自动继续。"
             heat == HeatLevel.HOT -> "设备过热，已柔和降档帧率以保稳。建议发送端同步降至 30 fps。"
-            dropPct >= 15 -> "解码队列已满，请降低发送帧率或每帧码数。"
+            dropPct >= 15 -> "解码跟不上采集，已跳过部分画面。若持续出现，请减少同屏码数。"
             fps > 0 && target > 0 && fps < target * 0.7 -> "采集帧率偏低，请调高发送屏亮度或接近对准。"
             decoded > 25 && novel * 12 < decoded -> "多数码已收过，可引导发送端从首个缺块补播。"
             fps >= 20 && (decoded < 4 || tracked == 0) -> "请点击画面对焦、减少反光，并让所有码完整入镜。"

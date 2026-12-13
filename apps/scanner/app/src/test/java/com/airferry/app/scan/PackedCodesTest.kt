@@ -32,7 +32,7 @@ class PackedCodesTest {
                 box.copyInto(expected, i * 4)
             }
             val tracker = QrTrackingPolicy { state, op, n ->
-                if (op != 0) state.copyInto(state, 6, 70, 70 + 4 * n)
+                if (op != 0) state.copyInto(state, 6, 78, 78 + 4 * n)
                 n
             }
             tracker.observe(PackedCodes.parse(b.array()), full = true)

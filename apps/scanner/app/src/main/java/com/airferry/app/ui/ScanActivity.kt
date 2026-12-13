@@ -622,13 +622,15 @@ class ScanActivity : ComponentActivity() {
                     c2?.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
                         ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
                 }.getOrDefault(false)
-                val normalPlans = ScanTuning.cameraModes(availableRates, durations, manualShort)
-                canTryHd = (1280 to 720) in durations || durations.isEmpty()
-                val fastProbe = android.os.Build.DEVICE == "lhasa" && heat < HeatLevel.HOT &&
+                val preferHighRes = getSharedPreferences("airferry", MODE_PRIVATE)
+                    .getBoolean("prefer_high_res_scan", false)
+                val normalPlans = ScanTuning.cameraModes(availableRates, durations, manualShort, preferHighRes)
+                canTryHd = !preferHighRes && ((1280 to 720) in durations || durations.isEmpty())
+                val fastProbe = !preferHighRes && android.os.Build.DEVICE == "lhasa" && heat < HeatLevel.HOT &&
                     availableRates.none { it.high == 60 } && !rateProbe.testingHd
                 val plans = if (fastProbe) {
                     listOf(CameraMode(1920, 1080, RateRange(60, 60))) + normalPlans
-                } else if (rateProbe.testingHd && canTryHd) {
+                } else if (!preferHighRes && rateProbe.testingHd && canTryHd) {
                     val hd = normalPlans.firstOrNull { it.width == 1280 } ?: CameraMode(1280, 720, null)
                     // On rejection fall back to the previously working configuration.
                     listOf(hd) + normalPlans.filterNot { it.width == 1280 }
@@ -666,7 +668,8 @@ class ScanActivity : ComponentActivity() {
                                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
                                 .setResolutionStrategy(ResolutionStrategy(
                                     Size(mode.width, mode.height),
-                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                    if (mode.width > 1920) ResolutionStrategy.FALLBACK_RULE_NONE
+                                    else ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                                 )).build())
                         }
                         // Start at the advertised high rate for cameras that choose
@@ -808,6 +811,7 @@ class ScanActivity : ComponentActivity() {
                     val targetIso = 400.coerceIn(isoRange.lower, isoRange.upper)
                     manual = true
                     targetFps = ScanTuning.manualFps(heat, targetNs)
+                    if (rate != null && (boundMode?.width ?: 0) > 1920) targetFps = minOf(targetFps, rate.high)
                     builder
                         .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                         .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, targetNs)

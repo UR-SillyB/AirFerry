@@ -67,6 +67,15 @@ interface FastZxingModule {
     stride: number,
     outLen: number
   ): number
+  _airferry_wasm_decode_multi_y_ex?(
+    p: number,
+    len: number,
+    w: number,
+    h: number,
+    stride: number,
+    allowQrFallback: number,
+    outLen: number
+  ): number
   // Additive export (feature-detected — absent in older cached builds).
   _airferry_wasm_decode_regions_y?(
     p: number,
@@ -77,6 +86,18 @@ interface FastZxingModule {
     hints: number,
     hintCount: number,
     margin: number,
+    outLen: number
+  ): number
+  _airferry_wasm_decode_regions_y_ex?(
+    p: number,
+    len: number,
+    w: number,
+    h: number,
+    stride: number,
+    hints: number,
+    hintCount: number,
+    margin: number,
+    backlogged: number,
     outLen: number
   ): number
   _airferry_wasm_free(p: number): void
@@ -352,7 +373,7 @@ function currentTrackedSnapshot(): number[] | undefined {
 
 /** Decode directly from the worker-owned FAST allocation. */
 function decodeScratch(
-  ptr: number, length: number, w: number, h: number, rowStride: number, isCropped = false
+  ptr: number, length: number, w: number, h: number, rowStride: number, isCropped = false, backlogged = false
 ): { payloads: Uint8Array[]; needFullFrame?: boolean; fullScan?: boolean } {
   if (!fastMod) return { payloads: [] }
   fastMod.HEAPU32[lenPtr >> 2] = 0
@@ -361,9 +382,10 @@ function decodeScratch(
   const tracked = tracker.boxes
   const lockedCount = tracker.count
   const dueFullLock = tracker.fullScan()
+  const decodeRegionsEx = fastMod._airferry_wasm_decode_regions_y_ex
   const decodeRegions = fastMod._airferry_wasm_decode_regions_y
 
-  if ((!dueFullLock || isCropped) && tracked && lockedCount > 0 && decodeRegions) {
+  if ((!dueFullLock || isCropped) && tracked && lockedCount > 0 && (decodeRegionsEx || decodeRegions)) {
     const n = Math.min(lockedCount, MAX_TRACKED_CODES)
     if (
       !dueFullLock &&
@@ -372,17 +394,30 @@ function decodeScratch(
     ) {
       return { payloads: [] }
     }
-    const outPtr = decodeRegions(
-      ptr,
-      length,
-      w,
-      h,
-      rowStride,
-      tracker.hintsPtr,
-      n,
-      TRACK_MARGIN,
-      lenPtr
-    )
+    const outPtr = decodeRegionsEx
+      ? decodeRegionsEx(
+          ptr,
+          length,
+          w,
+          h,
+          rowStride,
+          tracker.hintsPtr,
+          n,
+          TRACK_MARGIN,
+          backlogged ? 1 : 0,
+          lenPtr
+        )
+      : decodeRegions!(
+          ptr,
+          length,
+          w,
+          h,
+          rowStride,
+          tracker.hintsPtr,
+          n,
+          TRACK_MARGIN,
+          lenPtr
+        )
     const results = takePacked(outPtr)
     tracker.observe(results, false)
     if (results.length > 0) {
@@ -404,14 +439,25 @@ function decodeScratch(
 
   prevRoiSamples = null
   unchangedSkips = 0
-  const outPtr = fastMod._airferry_wasm_decode_multi_y(
-    ptr,
-    length,
-    w,
-    h,
-    rowStride,
-    lenPtr
-  )
+  const decodeFullEx = fastMod._airferry_wasm_decode_multi_y_ex
+  const outPtr = decodeFullEx
+    ? decodeFullEx(
+        ptr,
+        length,
+        w,
+        h,
+        rowStride,
+        backlogged ? 0 : 1,
+        lenPtr
+      )
+    : fastMod._airferry_wasm_decode_multi_y(
+        ptr,
+        length,
+        w,
+        h,
+        rowStride,
+        lenPtr
+      )
   const results = takePacked(outPtr)
   tracker.observe(results, true)
   return { payloads: results.map((r) => r.payload), fullScan: true }
@@ -491,7 +537,7 @@ self.addEventListener("message", async (e: MessageEvent) => {
         applySharedHints(data.sharedHints, data.sharedHintsForce === true)
         const bytes = plane.stride * (height - 1) + width
         const { payloads, needFullFrame, fullScan } = decodeScratch(
-          srcPtr + plane.offset, bytes, width, height, plane.stride, false
+          srcPtr + plane.offset, bytes, width, height, plane.stride, false, data.backlogged === true
         )
         const tracked = currentTrackedSnapshot()
         self.postMessage({ type: "decoded", payloads, jobId, direct: true, tracked, needFullFrame, fullScan, isCropped: false },
@@ -514,7 +560,7 @@ self.addEventListener("message", async (e: MessageEvent) => {
       // Feed the raw Y (luminance) plane — no RGBA conversion.
       fastMod.HEAPU8.set(yPlane, srcPtr)
       const { payloads, needFullFrame, fullScan } = decodeScratch(
-        srcPtr, yPlane.length, width, height, rowStride, data.isCropped === true
+        srcPtr, yPlane.length, width, height, rowStride, data.isCropped === true, data.backlogged === true
       )
       const tracked = currentTrackedSnapshot()
       // WASM has already consumed the Y plane and parsePacked owns one

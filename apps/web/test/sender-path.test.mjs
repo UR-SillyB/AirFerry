@@ -93,6 +93,7 @@ test("native-only sizes require explicit selection and valid zero-based replay i
 test("AFGrid phone profile is safe by default and QR remains selectable", () => {
   assert.equal(DEFAULT_CONFIG.symbolSize, 1680)
   assert.equal(DEFAULT_CONFIG.codeMode, "afgrid")
+  assert.equal(normalizeConfig({ ...DEFAULT_CONFIG, codeMode: "afgrid3" }).codeMode, "afgrid")
   assert.equal(DEFAULT_CONFIG.redundancyPct, 5)
   assert.equal(DEFAULT_CONFIG.multiQr, 6)
   for (const { patch } of SCENARIO_PRESETS) {

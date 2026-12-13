@@ -85,15 +85,15 @@ export function describeCameraError(e: unknown, isSecureContext?: boolean): stri
 /**
  * QR decode pool size from the device's logical core count. Each worker owns
  * a ZXing WASM instance; more workers than cores only adds memory +
- * scheduling overhead. 2-core devices get 2 slots (the old fixed 4 wedged
- * them), high-core devices cap at 4 (the 4-code sender mode).
+ * scheduling overhead. 2-core devices keep 1 slot, while high-core hosts
+ * scale up to 12 for 6–18 tile multi-code decoding.
  */
 export function computeQrPoolSize(hardwareConcurrency?: number): number {
   const cores =
     typeof hardwareConcurrency === "number" && Number.isFinite(hardwareConcurrency) && hardwareConcurrency >= 1
       ? hardwareConcurrency
       : 4
-  return Math.min(4, Math.max(1, cores - 1))
+  return Math.min(12, Math.max(1, cores - 1))
 }
 
 /**

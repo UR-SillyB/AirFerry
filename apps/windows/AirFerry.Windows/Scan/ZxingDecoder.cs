@@ -13,8 +13,9 @@ internal static class ZxingDecoder
 {
     internal readonly record struct MultiResult(byte[] Payload, int[] Bbox);
 
-    private const int MaxResults = 16;
+    private const int MaxResults = 18;
     private const int MaxPackedBytes = 16 * 1024 * 1024;
+    private static volatile bool _hasDecodeEx = true;
 
     internal static uint AbiVersion() => NativeZxingBridge.AbiVersion();
 
@@ -26,7 +27,9 @@ internal static class ZxingDecoder
         int rowStride,
         int[]? hints,
         int hintCount,
-        float marginFraction)
+        float marginFraction,
+        bool backlogged = false,
+        bool allowQrFallback = true)
     {
         if (validLength <= 0 || validLength > pixels.Length ||
             width <= 0 || height <= 0 || rowStride < width ||
@@ -36,17 +39,58 @@ internal static class ZxingDecoder
             return [];
         }
 
-        int ok = NativeZxingBridge.DecodeMultiY(
-            pixels,
-            (nuint)validLength,
-            width,
-            height,
-            rowStride,
-            hints,
-            (nuint)hintCount,
-            marginFraction,
-            out IntPtr nativeBuffer,
-            out nuint nativeLength);
+        int ok;
+        IntPtr nativeBuffer;
+        nuint nativeLength;
+        if (_hasDecodeEx)
+        {
+            try
+            {
+                ok = NativeZxingBridge.DecodeMultiYEx(
+                    pixels,
+                    (nuint)validLength,
+                    width,
+                    height,
+                    rowStride,
+                    hints,
+                    (nuint)hintCount,
+                    marginFraction,
+                    backlogged ? 1 : 0,
+                    allowQrFallback ? 1 : 0,
+                    out nativeBuffer,
+                    out nativeLength);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // Older prebuilt airferry_zxing.dll: fall back permanently for this process.
+                _hasDecodeEx = false;
+                ok = NativeZxingBridge.DecodeMultiY(
+                    pixels,
+                    (nuint)validLength,
+                    width,
+                    height,
+                    rowStride,
+                    hints,
+                    (nuint)hintCount,
+                    marginFraction,
+                    out nativeBuffer,
+                    out nativeLength);
+            }
+        }
+        else
+        {
+            ok = NativeZxingBridge.DecodeMultiY(
+                pixels,
+                (nuint)validLength,
+                width,
+                height,
+                rowStride,
+                hints,
+                (nuint)hintCount,
+                marginFraction,
+                out nativeBuffer,
+                out nativeLength);
+        }
         if (ok == 0 || nativeBuffer == IntPtr.Zero || nativeLength == 0)
         {
             return [];

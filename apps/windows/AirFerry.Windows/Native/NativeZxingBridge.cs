@@ -34,6 +34,22 @@ internal static class NativeZxingBridge
         out nuint outLen);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
+        EntryPoint = "airferry_zxing_decode_multi_y_ex")]
+    internal static extern int DecodeMultiYEx(
+        byte[] pixels,
+        nuint pixelLen,
+        int width,
+        int height,
+        int rowStride,
+        int[]? hints,
+        nuint hintCount,
+        float marginFraction,
+        int backlogged,
+        int allowQrFallback,
+        out IntPtr outBuffer,
+        out nuint outLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl,
         EntryPoint = "airferry_zxing_buffer_free")]
     internal static extern void BufferFree(IntPtr buffer);
 

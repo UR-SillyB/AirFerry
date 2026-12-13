@@ -272,7 +272,7 @@ class SenderSessionManager(private val resolver: ContentResolver) {
         } catch (error: UnsatisfiedLinkError) {
             if (codeMode != 0) {
                 NativeBridge.senderDestroy(h)
-                throw IllegalStateException("当前原生库不支持 AFGrid，请选择标准二维码或更新应用", error)
+                throw IllegalStateException("当前原生库不支持 AFgrid，请选择标准二维码或更新应用", error)
             }
         }
         lock.withLock {

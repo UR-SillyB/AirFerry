@@ -51,7 +51,7 @@ export function PlayPage({
     <div className="page">
       <h2>正在播放</h2>
       <p className="page-desc">
-        {config.codeMode === "afgrid" ? "AFGrid" : "标准二维码"} · 每屏 {config.multiQr} 码
+        {config.codeMode === "qr" ? "标准二维码" : "AFgrid"} · 每屏 {config.multiQr} 码
         {config.multiQr === 6 ? " · 6码建议横屏扫码效果更好" : ""}
       </p>
 
@@ -68,6 +68,7 @@ export function PlayPage({
         brightness={config.brightness}
         autoOptimize={config.autoOptimize}
         multiQr={config.multiQr}
+        codeMode={config.codeMode}
         quietZone={config.quietZone}
         ditherJitter={config.ditherJitter}
         onStop={onStop}

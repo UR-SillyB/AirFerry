@@ -5,8 +5,7 @@
  * any stream already playing).
  */
 import { ChevronLeftIcon } from "@/components/icons"
-import type { CodeMode, TransferConfig } from "@/types"
-import { SCENARIO_PRESETS, SPEED_PRESETS, presetForSymbolSize } from "@/types"
+import { MAX_MULTI_QR, SCENARIO_PRESETS, SPEED_PRESETS, presetForSymbolSize, type CodeMode, type TransferConfig } from "@/types"
 
 interface Props {
   config: TransferConfig
@@ -14,7 +13,7 @@ interface Props {
   onBack: () => void
 }
 
-const MULTI_QR_PRESETS = [1, 4, 6, 8, 9, 12, 16]
+const MULTI_QR_PRESETS = [1, 4, 6, 8, 9, 12, 15, 16, 18]
 
 export function SettingsPage({ config, onChange, onBack }: Props) {
   const active = SCENARIO_PRESETS.find(({ patch }) =>
@@ -61,8 +60,13 @@ export function SettingsPage({ config, onChange, onBack }: Props) {
           }}
         >
           <option value="qr">标准二维码</option>
-          <option value="afgrid">AFGrid（默认）</option>
+          <option value="afgrid">AFgrid（默认）</option>
         </select>
+        {config.codeMode === "afgrid" && (
+          <p className="hint">{config.multiQr >= 12 && config.symbolSize === 2400
+            ? "已启用高密度模式，使用 25 个内部校正点。请使用支持高密度模式的接收端。"
+            : "当前为普通密度。选择每屏至少 12 码和 2400 B 即可自动启用高密度模式。"}</p>
+        )}
       </div>
 
       <div className="field">
@@ -129,7 +133,7 @@ export function SettingsPage({ config, onChange, onBack }: Props) {
             value={isPresetCount ? config.multiQr : "custom"}
             onChange={(e) => {
               if (e.target.value === "custom") return
-              const v = Math.min(16, Math.max(1, Number(e.target.value)))
+              const v = Math.min(MAX_MULTI_QR, Math.max(1, Number(e.target.value)))
               onChange({ multiQr: v })
             }}
           >
@@ -139,19 +143,21 @@ export function SettingsPage({ config, onChange, onBack }: Props) {
             <option value={8}>8 码（4×2）</option>
             <option value={9}>9 码（3×3）</option>
             <option value={12}>12 码（4×3）</option>
-            <option value={16}>16 码（4×4）</option>
+            <option value={15}>15 码（5×3 · 宽屏推荐）</option>
+            <option value={16}>16 码（宽屏 6×3 / 4×4）</option>
+            <option value={18}>18 码（6×3 · 满屏极限）</option>
             {!isPresetCount && <option value="custom">自定义（{config.multiQr} 码）</option>}
           </select>
           <input
             type="number"
             min={1}
-            max={16}
+            max={MAX_MULTI_QR}
             value={config.multiQr}
             aria-label="自定义同屏码数"
             style={{ width: "72px" }}
             onChange={(e) => {
               const n = Math.round(Number(e.target.value))
-              if (Number.isFinite(n) && n >= 1 && n <= 16) {
+              if (Number.isFinite(n) && n >= 1 && n <= MAX_MULTI_QR) {
                 onChange({ multiQr: n })
               }
             }}
@@ -159,6 +165,12 @@ export function SettingsPage({ config, onChange, onBack }: Props) {
         </div>
         {config.multiQr === 6 && (
           <p className="hint">6码建议横屏扫码效果更好</p>
+        )}
+        {config.multiQr === 15 && (
+          <p className="hint">15码（5×3）全屏可铺满 16:9 / 16:10 屏幕，建议横屏扫码</p>
+        )}
+        {config.multiQr >= 16 && (
+          <p className="hint">{config.multiQr}码建议开启全屏播放并横屏扫码（需两端均升级至最新解码内核）</p>
         )}
       </div>
 

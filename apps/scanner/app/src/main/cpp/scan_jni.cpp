@@ -193,7 +193,7 @@ Java_com_airferry_app_scan_ZxingDecoder_decodeMultiY(
 JNIEXPORT jbyteArray JNICALL
 Java_com_airferry_app_scan_ZxingDecoder_decodeMultiYTracked(
     JNIEnv* env, jobject, jbyteArray y_plane, jint width, jint height,
-    jint row_stride, jintArray hints, jint hint_count, jfloat margin_fraction)
+    jint row_stride, jintArray hints, jint hint_count, jfloat margin_fraction, jboolean backlogged)
 {
     try {
         if (hints == nullptr || hint_count <= 0 ||
@@ -213,7 +213,7 @@ Java_com_airferry_app_scan_ZxingDecoder_decodeMultiYTracked(
                     width, height, row_stride,
                     reinterpret_cast<const int32_t*>(hint_values),
                     static_cast<size_t>(hint_count), margin_fraction,
-                    hint_count >= 6 ? last_grid_side : 0);
+                    hint_count >= 6 ? last_grid_side : 0, backlogged == JNI_TRUE);
                 last_grid_side = results.empty() ? 0 : results.front().grid_side;
             }
         } catch (...) {
