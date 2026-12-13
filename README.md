@@ -10,10 +10,10 @@
 
 ## 实测速率展示
 
-6 码 **AF-Grid** + Android 原生 CameraX 实测（1920×1080 采集 0% 丢帧、解码 5.8 码/帧、P95 45 ms、350 符号/秒，实测有效速率 **553.7 KB/s**）：
+**AF-Grid（12 码 · 1928 B · 60 FPS）** + Android 原生 CameraX 实测**峰值速率 1.2 MB/s**（1920×1080 采集 0% 丢帧、解码 12.3 码/帧、721 符号/秒）：
 
 <p align="center">
-  <img src="docs/images/android-6code-speed.jpg" width="320" alt="AirFerry 6码 AF-Grid 实测速率展示（350 符号/秒，553.7 KB/s）" />
+  <img src="docs/images/android-12code-peak.jpg" width="320" alt="AirFerry 12码 1928B AF-Grid 峰值速率展示（721 符号/秒，峰值 1.2 MB/s）" />
 </p>
 
 ---
