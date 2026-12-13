@@ -45,9 +45,9 @@ public class ResumeBackingTests
     public void TryEnsureCreatesPairOnceAndReusesIt()
     {
         string dir = TempRoot();
+        var backing = new ResumeBacking();
         try
         {
-            var backing = new ResumeBacking();
             Assert.True(backing.TryEnsure(dir, Tid, ChunkRawSize, RootFrame,
                 out ChunkSpillStore spill1, out Af2LedgerStore ledger1));
             Assert.True(backing.TryEnsure(dir, Tid, ChunkRawSize, RootFrame,
@@ -64,6 +64,7 @@ public class ResumeBackingTests
         }
         finally
         {
+            backing.DetachAll().Release();
             Directory.Delete(dir, recursive: true);
         }
     }
@@ -72,9 +73,9 @@ public class ResumeBackingTests
     public void StopLatchRefusesCreationAndTouchesNoDiskState()
     {
         string dir = TempRoot();
+        var backing = new ResumeBacking();
         try
         {
-            var backing = new ResumeBacking();
             backing.BeginStop();
             Assert.True(backing.Stopping);
             Assert.False(backing.TryEnsure(dir, Tid, ChunkRawSize, RootFrame,
@@ -92,6 +93,7 @@ public class ResumeBackingTests
         }
         finally
         {
+            backing.DetachAll().Release();
             Directory.Delete(dir, recursive: true);
         }
     }

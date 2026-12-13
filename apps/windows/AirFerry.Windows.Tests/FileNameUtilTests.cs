@@ -278,10 +278,13 @@ public class FileNameUtilTests
             // still reads as free.
             Assert.False((bool)probe.Invoke(null, [Path.Combine(sandbox, "absent.txt")])!);
 
-            // 5000 chars per component exceeds NAME_MAX (255) on Unix and
-            // PATH_MAX everywhere; the path need not exist — the length check
-            // happens before name resolution.
-            string overLong = Path.Combine(Path.GetTempPath(), new string('a', 5000), "x.txt");
+            // Exceed both Unix PATH_MAX (4096) and Win32 extended-length
+            // limit (32767) while keeping each component <= 255 chars so every
+            // platform raises PathTooLongException in File.GetAttributes.
+            string deep = string.Join(
+                Path.DirectorySeparatorChar,
+                Enumerable.Repeat(new string('a', 200), 200));
+            string overLong = Path.Combine(Path.GetTempPath(), deep, "x.txt");
             TargetInvocationException wrapped = Assert.Throws<TargetInvocationException>(
                 () => probe.Invoke(null, [overLong]));
             Assert.IsType<PathTooLongException>(wrapped.InnerException);
