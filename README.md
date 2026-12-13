@@ -10,9 +10,9 @@
 
 > 🤖 **AI 代理/新开发者**：先读 [AGENTS.md](AGENTS.md)（构建命令、代码导航、核心协议与工程不变量）。跨端线格式的位级权威定义见 [docs/SPEC.md](docs/SPEC.md)。
 
-- **发送端**：浏览器扩展（Chrome / Edge / Firefox，支持 MV2 与 MV3）· **网页端**（[在线版](#网页端-web-发送接收)）
-- **接收端**：Android 原生 App · Windows 桌面应用（WPF）· **网页接收端**（[在线版](#网页端-web-发送接收)）
-- **核心库**：Rust，同时编译为 **WebAssembly**（浏览器插件）、**Android Native Library**（JNI）、**Windows DLL**（C ABI，P/Invoke），保证三端编解码逻辑完全一致
+- **发送端**：浏览器扩展（Chrome / Edge / Firefox，支持 MV2 与 MV3）· **网页端**（[在线版](#网页端-web-发送接收)）· **Python 文件转视频包**（[使用与构建](docs/build-python.md)，尚未发布 PyPI）
+- **接收端**：Android 原生 App · iOS 原生 App（标准二维码）· Windows 桌面应用（WPF）· **网页接收端**（[在线版](#网页端-web-发送接收)）
+- **核心库**：Rust，提供 **WebAssembly**（浏览器插件）、**Android Native Library**（JNI）、**iOS Static Library**（C ABI）、**Windows DLL**（C ABI，P/Invoke）和 **Python 扩展**（PyO3），复用同一套编解码逻辑
 
 ## 数据流
 
@@ -32,8 +32,8 @@
 - ✅ 多文件与多 Entry 结构化传输（统一 Manifest 索引与 Entry 清单）
 - ✅ 文件与文字混发（统一选择列表；文件/文件夹支持全页拖放；文字可直接展示与复制）
 - ✅ 文本类文件（txt/md）收端可复制 / 分享 / 存盘
-- ✅ 4 码并行模式（同帧 tile 4 个不同符号，吞吐 ~4×，默认开启）
-- ✅ 速度预设多档可调（符号大小 T = 512 / 896 / 1008 / 1400 / 1432（Web 默认）/ 1904 / 2400）
+- ✅ 多码并行模式（默认 6 码 3×2，支持 1–16 码自定义）
+- ✅ 高速光学承载：默认 AFGrid（1680 B）与标准二维码（560–2400 B）均可自动识别
 - ✅ 多浏览器支持（Chrome / Edge / Firefox，MV2 + MV3）
 - ✅ 多接收端：网页、Android App 与 Windows 应用复用同一 Rust 协议核心；Windows 支持摄像头 + USB/HDMI/SDI 采集卡 + 屏幕区域/独立窗口捕获（同机或虚拟机/远程桌面场景免摄像头），网页接收端支持屏幕/标签页捕获
 - ✅ Windows 持续接收模式：完成后不跳转结果页、不停扫，文件直写指定文件夹；按内容 SHA-256 去重，跳过前复验落盘字节
@@ -49,7 +49,11 @@
 | **发送端单文件版** | 下载 `airferry-sender-web-standalone-v<VER>.html` 双击 | `file://` 双击即用、无需服务器（`npm run build:standalone` 构建；站点亦提供 `/sender-standalone.html`） |
 | **接收端单文件版** | 下载 `airferry-receiver-web-standalone-v<VER>.html` 双击 | **Chromium `file://` 双击即用**——Chromium 把 file:// 视为安全上下文，`getUserMedia` 摄像头与 classic Blob Worker 均可用（站点亦提供 `/receiver-standalone.html`；Firefox/Safari 的摄像头仍需 HTTPS/localhost） |
 
-> ⚠️ **网页接收端**必须运行在 **HTTPS / localhost** 下才能访问摄像头（浏览器硬性安全限制）；GitHub Pages 天然是 HTTPS，直接可用。因浏览器摄像头管道 + JS/WASM 解码限制，**网页端速度低于原生端**，追求满速、稳定的大文件恢复请优先用 Android / Windows 原生接收端（见下方下载）。
+> 网页接收端有两种发布形态：
+> - **在线版 / 多文件 zip**：部署在 **HTTPS / localhost**（GitHub Pages 天然是 HTTPS，直接可用），适合手机/局域网；
+> - **单文件版**（`airferry-receiver-web-standalone-v1.2.9.html`，约 6.4 MB）：**Chrome / Edge 双击即可在 `file://` 下运行**，无需服务器；已内联接收/QR Worker 与全部 WASM。Firefox/Safari 的 `file://` 摄像头行为尚未验证。
+>
+> 因浏览器摄像头管道 + JS/WASM 解码限制，**网页端速度低于原生端**，追求满速、稳定的大文件恢复请优先用 Android / Windows 原生接收端（见下方下载）。
 
 ### 大文件与断点续传
 
@@ -78,10 +82,26 @@ Android 应用（最多 16 GiB）或 Windows 应用（最多 128 GiB）。网页
 | `airferry-sender-web-standalone-v2.0.0.html` | 网页发送端单文件版（约 2 MB，双击即用，无需服务器） |
 | `airferry-receiver-web-v2.0.0.zip` | **网页接收端**：需部署到 HTTPS / localhost 后使用摄像头（官方在线版见[网页端](#网页端web-发送--接收)） |
 | `airferry-receiver-web-standalone-v2.0.0.html` | **网页接收端单文件版**（约 3 MB，Chromium `file://` 双击即用；Firefox/Safari 摄像头仍需 HTTPS/localhost） |
-| `airferry-receiver-android-arm64-v2.0.0.apk` | **Android 扫码端**：arm64-v8a，Android 10+，对准屏幕二维码即可接收 |
+| `airferry-receiver-android-arm64-v2.0.0.apk` | **Android 端**：arm64-v8a，Android 10+，支持扫码接收与原生发送 |
 | `airferry-receiver-windows-x64-v2.0.0.zip` | **Windows 扫码端**：x64，Windows 10+，视频源支持摄像头 + USB/HDMI/SDI 采集卡 + 屏幕区域/窗口捕获 |
 
-> 发送端/APK/web 由 `./scripts/build-all.sh release` 产出；版本号取自根 `Cargo.toml`（`[workspace.package].version`），由 `node scripts/version.mjs check` 门禁统一各端。Windows zip 默认由 GitHub Actions `windows` workflow（`workflow_dispatch`）上传到同一 Release。Chrome `.crx` 需本机有 Chrome 才能签名，否则仅产出 `.zip`。web 发送端/接收端由 GitHub Actions `pages` workflow 自动构建并部署到 GitHub Pages（推送 `main` 即触发）。
+> 发送端/APK/web 由 `./scripts/build-all.sh release` 产出；版本号取自根 `Cargo.toml`（`[workspace.package].version`），由 `node scripts/version.mjs check` 门禁统一各端。Windows zip 默认由 GitHub Actions `windows` workflow（`workflow_dispatch`）上传到同一 Release。web 发送端/接收端由 GitHub Actions `pages` workflow 自动构建并部署到 GitHub Pages（推送 `main` 即触发）。
+
+### Python 文件转视频
+
+Python 包版本随根 `Cargo.toml` 同步为 `2.0.0`，从完整仓库安装或通过 GitHub Actions wheel 构建：
+
+```bash
+python -m pip install ./apps/python
+```
+
+```python
+from airferry import file_to_video
+
+file_to_video("report.pdf", "report.mp4")
+```
+
+也可使用 `airferry report.pdf report.mp4 --qr-count 6`。安装完成后，压缩和视频编码使用 Rust 核心与本机 FFmpeg，无运行期组件下载、遥测或在线服务。完整接口见[Python 构建指南](docs/build-python.md)。
 
 ### Android 接收端
 
@@ -93,11 +113,11 @@ Android 应用（最多 16 GiB）或 Windows 应用（最多 128 GiB）。网页
 
 ### Chrome / Edge 扩展
 
-1. 下载对应 `.crx` 文件（MV3 为现代版本，MV2 供旧版浏览器兼容）
-2. 打开 `chrome://extensions`，右上角开启「开发者模式」
-3. 将 `.crx` 文件拖入浏览器窗口即可安装；也可下载 `.zip` 解压后点击「加载已解压的扩展程序」并选择解压目录
+1. 优先下载对应 `.crx`（MV3 为现代标量版，MV2 供旧版浏览器兼容）；若浏览器策略阻止商店外 CRX 安装，则下载同名 `.zip` 并解压
+2. 使用 zip 时打开 `chrome://extensions`，右上角开启「开发者模式」
+3. 点击「加载已解压的扩展程序」，选择解压目录
 
-> 注：新版 Chrome 可能因商店外安装拦截 `.crx`，此时用 `.zip` +「加载已解压的扩展程序」最稳定。
+> v1.2.9 CRX 复用了原固定私钥，MV2/MV3 扩展 ID 均保持为 `lgafjpalpcbiellnlbfdabdlbfooojjm`；zip 作为浏览器阻止商店外 CRX 安装时的回退。
 
 ### Firefox 扩展
 
@@ -124,6 +144,7 @@ AirFerry/
 │   ├── web/               # Vite + React + TS + WASM 前端（浏览器扩展 + 网页发送/接收 + 单文件版）
 │   ├── scanner/           # Kotlin + CameraX + ZXing-C++ 接收端（Android App）
 │   ├── windows/           # C# WPF + OpenCvSharp + ZXing-C++（Windows App）
+│   ├── ios/               # SwiftUI + AVFoundation + Vision（iOS 接收端，AF2 标准二维码）
 │   └── python/            # 离线 MP4 发送端（Python 接口 + Rust 核心：文件 → 二维码视频）
 ├── scripts/
 │   ├── build-all.sh           # 一键构建 + 打包（含 crx/xpi 签名，windows 子命令）
@@ -149,6 +170,8 @@ AirFerry/
 | 浏览器扩展 | `npm run build:ext` | 构建全部 4 个扩展目标（在 `apps/web` 下；总目标 `npm run build:all` 还包含网页发送/接收端与两个单文件版） |
 | Android App | `./gradlew assembleDebug` | 需要 Android NDK |
 | Windows App | `./scripts/build-windows.ps1` | 须 Windows + .NET 8 SDK + CMake/VS C++（详见 [docs/build-windows.md](docs/build-windows.md)） |
+| Python 发送端 | `python -m pip install ./apps/python` | CPython 3.10+；文件转 MP4，详见 [docs/build-python.md](docs/build-python.md) |
+| iOS App | `cd apps/ios && xcodegen generate` | macOS + Xcode + XcodeGen，详见 [docs/build-ios.md](docs/build-ios.md) |
 | 发布产物门禁 | `node scripts/verify-dist.mjs` | 构建完成后执行（内容级校验 dist/ 全部产物） |
 
 ## 技术架构
@@ -164,6 +187,8 @@ RaptorQ 喷泉码（RFC 6330）+ 三算法选优压缩 + 最小版本 EC-L 二�
 - [构建指南 - 浏览器扩展与网页端](docs/build-web-targets.md)
 - [构建指南 - Android](docs/build-android.md)
 - [构建指南 - Windows](docs/build-windows.md)
+- [构建指南 - Python](docs/build-python.md)
+- [构建指南 - iOS](docs/build-ios.md)
 - [开发环境搭建](docs/dev-setup.md)
 - [变更记录](CHANGELOG.md)
 
@@ -179,3 +204,7 @@ RaptorQ 喷泉码（RFC 6330）+ 三算法选优压缩 + 最小版本 EC-L 二�
 ## 许可证
 
 MIT
+
+### iOS 原生接收端
+
+SwiftUI iPhone/iPad 接收端（iOS 16+），后置摄像头扫描标准二维码（已升级至 AF2 协议），复用 Rust C ABI 恢复、完成 BLAKE3 终检并按 Manifest 路径保存单文件/文本/多文件包。当前内存组装上限为 64 MiB，不支持 AFGrid 与跨重启断点恢复。构建、签名和验证步骤见 [iOS 构建指南](docs/build-ios.md)。

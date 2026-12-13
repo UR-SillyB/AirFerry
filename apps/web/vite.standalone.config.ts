@@ -39,6 +39,12 @@ export default defineConfig({
       { find: "@/icons", replacement: path.resolve(__dirname, "src/components/icons.tsx") },
       { find: "@/", replacement: path.resolve(__dirname, "src/") + "/" },
       { find: "@airferry-wasm/", replacement: path.resolve(__dirname, "wasm-pkg/") + "/" },
+      // lzma-wasm lives in web's node_modules; the compress worker is compiled
+      // from sender source, so resolve it here instead of sender/node_modules.
+      {
+        find: "lzma-wasm",
+        replacement: path.resolve(__dirname, "node_modules/lzma-wasm"),
+      },
     ],
   },
   worker: {

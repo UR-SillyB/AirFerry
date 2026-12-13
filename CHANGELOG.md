@@ -6,11 +6,18 @@
 
 ## v2.0.0
 
-本版升级为 **AF2 Wire Protocol（`magic: AF, wire_version: 2`）** 并完成跨端架构瘦身。**AF2 与 v1.x（`ET / wire_version: 1`）按魔数互斥不兼容**，两端需同为 v2.0.0+（遇到旧版对端将给出明确“对端版本过旧”提示）。
+本版升级为 **AF2 Wire Protocol（`magic: AF, wire_version: 2`）** 并新增高速光学承载 **AF-Grid（默认）** 与跨端架构瘦身。
 
-### 协议与核心（AF2）
+### ⚠️ 不兼容上一版本（v1.x）说明
+
+- **线协议互斥不兼容**：AF2（`magic: AF, wire_version: 2`）与 v1.x（`ET / wire_version: 1`）按魔数严格互斥，**无法跨版本互通**；发送端与接收端必须同时升级至 v2.0.0+（遇到旧版 v1 二维码时接收端将明确提示“对端版本过旧 / 请升级至 AF2”）。
+- **默认光学编码切换为 AF-Grid**：Web/Android 发送端默认使用 **AF-Grid**（1680 B 满载、6 码 3×2、5% 冗余），仅支持标准二维码的旧版接收端及部分仅用系统解码器的接收端（如 iOS 端需在发送端切换为「标准二维码」）无法识别 AF-Grid 码；Web/Android/Windows v2.0.0 接收端可自动同时识别 AF-Grid 与标准二维码。
+- **跨端 FFI 与包结构变更**：C ABI / JNI / WASM 均切换为 AF2 Schema 2 单一快照接口（`airferry_receiver_snapshot_json` / `receiverSnapshotJson`），移除旧版 16 项分散 getter；Web 与扩展合并至 `apps/web`（取代原 `apps/sender`）；断点缓存与本地账本结构重构，升级后 v1.x 遗留断点需重新传输。
+
+### 协议与核心（AF2 + AF-Grid）
 
 - **三层内容寻址身份**：`Content ID`（256-bit BLAKE3 内容与规范路径指纹）、`Transfer ID`（128-bit，按 `chunk_raw_size` 切块身份）、`Object ID`（128-bit，前置绑定 `encoded_hash` 与 OTI，结构性杜绝混流）。
+- **AF-Grid 高速光学承载**：新增 4 角定位符 + 交织 Reed-Solomon 纠错 + 弯曲畸变对齐靶的 AF-Grid 承载（同模块密度下相比标准 QR 提升约 16.6%–19.8% 载荷容量），支持 1–16 码自定义网格；默认配置为 **AF-Grid 1680 B · 6 码（3×2）· 60 FPS · 5% 冗余**（6 码播放时发送端提示建议横屏扫码）。
 - **单协议 Rust 权威核心**：帧编解码、Manifest/Entry 规范路径与落盘清洗、OTI-only RFC 6330 分区推导、逐块 RAW/Zstd/XZ 严格变小压缩、自动 Playlist（Bootstrap → 逐 Chunk → 跨 Epoch 永不重复 Repair ESI）与单一 Schema 2 快照 FFI 全部收敛至 `core/af2` + `core/transfer-engine`。
 - **热路径优化与安全加固**：`af2`/`blake3` 及 wasm32 纯 Rust 压缩库提升至 `opt-level = 3`；消除接收端每帧双解析与每块双次 BLAKE3；发送端帧构造零中间拷贝、`qr_render::encode_into` 直写 scratch；统一 `MAX_SOURCE_BLOCKS = 255` 与 FFI 句柄注册表容毒。
 
@@ -19,19 +26,21 @@
 - **Web / 浏览器扩展 / 双单文件版**：
   - 合并前端至单一 `apps/web` 包（Vite 构建 4 扩展目标 + Web 发送/接收端 + 发送/接收双单文件版）。
   - FAST ZXing 标量化（移除 `-msimd128` 兼容加固 Chromium）并导出 `HEAPU8/HEAPU32`；单文件接收端（`airferry-receiver-web-standalone-v2.0.0.html`）与单文件发送端均支持 Chromium `file://` 双击即用。
-  - 接收端新增初始化 worker fail-fast 与排查提示、摄像头错误细分与终态单次权限请求、OPFS `FileSystemSyncAccessHandle` O(1) 账本追加、`VideoFrame` Y 平面快路径、自适应 QR worker 池、Screen Wake Lock 与本地 200 条事件诊断抽屉。
+  - 发送端支持场景预设（手机扫码默认 6 码 5% 冗余、手持稳定、遮挡补偿、远程桌面、采集卡极速、标准二维码）与 1–16 码自定义，精简界面冗余说明文案；接收端新增初始化 worker fail-fast 与排查提示、摄像头错误细分、OPFS 账本追加、`VideoFrame` Y 平面快路径、自适应 QR worker 池与本地 200 条事件诊断抽屉。
 - **Android 端（扫码 + 原生发送）**：
-  - 新增原生发送端（`SendActivity` + JNI sender），支持无锁异步 staging、双缓冲 Bitmap、**1/2/4 多码发送**与热降频保护；折叠屏/平板双栏自适应适配。
+  - 新增原生发送端（`SendActivity` + JNI sender），支持无锁异步 staging、双缓冲 Bitmap、AF-Grid/标准二维码切换、**1/2/4 多码发送**与热降频保护；折叠屏/平板双栏自适应适配。
   - 接收端断点 spill/ledger 迁出 `cacheDir` 至 `filesDir/af2-transfers` 防系统裁剪；`libtransfer_engine.so` 与 `libairferry_zxing.so` 显式保障 16 KiB 页对齐。
 - **Windows 端**：
-  - 引入 `ResumeBacking` 根治停止/重置与 chunk 排空竞态；UI 进度刷新脱离 `IngestLock`、连续模式去重 SHA-256 与 DirectShow 设备枚举移出 UI 线程；断点与待恢复目录迁至 `%LOCALAPPDATA%\AirFerry`。
+  - 引入 DXGI Desktop Duplication 屏幕捕获与 `ResumeBacking` 根治停止/重置与 chunk 排空竞态；UI 进度刷新脱离 `IngestLock`、连续模式去重 SHA-256 与 DirectShow 设备枚举移出 UI 线程；断点与待恢复目录迁至 `%LOCALAPPDATA%\AirFerry`。
+- **iOS 接收端（`apps/ios`）**：
+  - 同步升级至 AF2 C ABI（`airferry_receiver_snapshot_json` + `verify_final_stream`），支持单文件、文字与多文件包安全落盘（当前使用系统 Vision 扫描标准二维码，内存上限 64 MiB，暂不支持 AFGrid）。
 - **Python 离线 MP4 发送端（`apps/python`）**：
-  - 基于 AF2 `Af2Sender` + 自动 playlist + per-chunk 压缩将本地文件编码为 H.264 二维码 MP4 视频，支持 `auto`/`none`/`zstd`/`xz`、1/4 码与四平台 wheel CI。
+  - 基于 AF2 `Af2Sender` + 自动 playlist + per-chunk 压缩将本地文件编码为 H.264 二维码 MP4 视频，支持 `auto`/`none`/`zstd`/`xz`、AF-Grid / 标准二维码、1/4/6/8 码与四平台 wheel CI。
 
 ### 版本
 
-- Rust / web / Windows / Python：`2.0.0`
-- Android：`versionName 2.0.0`，`versionCode 25`
+- Rust / web / Windows / Python / iOS：`2.0.0`
+- Android：`versionName 2.0.0`，`versionCode 27`
 
 ---
 
