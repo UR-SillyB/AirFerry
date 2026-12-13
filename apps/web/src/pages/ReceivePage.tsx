@@ -80,6 +80,8 @@ interface ProgressInfo {
   /** Avg decoded QR codes per processed frame — helps diagnose why 4-code
    *  throughput isn't 4× (missed codes vs low fps). */
   avgCodesPerFrame: number
+  captureFps: number
+  decodeWorkers: number
   transferElapsedMs: number
   complete: boolean
   fileName: string
@@ -243,6 +245,8 @@ function initialProgress(): ProgressInfo {
     decodePerSec: 0,
     recentWireBps: 0,
     avgCodesPerFrame: 0,
+    captureFps: 0,
+    decodeWorkers: 0,
     transferElapsedMs: 0,
     complete: false,
     fileName: "",
@@ -1023,7 +1027,7 @@ export function ReceivePage(): React.ReactElement {
       typeof createImageBitmap === "function" &&
       typeof OffscreenCanvas !== "undefined"
     if (ySupported) {
-      const yPoolCount = Math.min(4, Math.max(1, Math.floor(QR_WORKER_POOL / 3)))
+      const yPoolCount = Math.min(4, Math.max(1, Math.ceil(QR_WORKER_POOL / 2)))
       const isPoolBacklogged = () => {
         const busy = qrBusyRef.current
         let active = 0
@@ -1335,7 +1339,7 @@ export function ReceivePage(): React.ReactElement {
       qr.postMessage({ type: "init" })
     }
 
-    for (let k = 0; k < Math.min(4, QR_WORKER_POOL); k++) {
+    for (let k = 0; k < Math.min(8, QR_WORKER_POOL); k++) {
       spawnQrWorker(k)
     }
     adjustPool.current = (now) => {
@@ -1676,6 +1680,8 @@ export function ReceivePage(): React.ReactElement {
           ...p,
           framesSeen: framesDecodedRef.current,
           framesDropped: framesDroppedRef.current,
+          captureFps: captureFpsRef.current,
+          decodeWorkers: qrWorkersRef.current.length,
         }
         if (!p.complete && !p.totalSymbols && scanElapsed >= 3500) {
           next.hint = receiveHint(
@@ -1695,8 +1701,10 @@ export function ReceivePage(): React.ReactElement {
       try {
         frame = new VideoFrame(video)
         const visible = frame.visibleRect
+        const fmt = frame.format
         if (visible?.width === w && visible.height === h &&
-            (frame.format === "I420" || frame.format === "NV12" || frame.format === "I420A")) {
+            (fmt === "I420" || fmt === "NV12" || fmt === "I420A" ||
+             fmt === "RGBA" || fmt === "RGBX" || fmt === "BGRA" || fmt === "BGRX")) {
           const shared = sharedHintsRef.current
           const needsHints = shared && (workerHintVersionRef.current[freeIdx] ?? 0) !== shared.version
           if (needsHints) workerHintVersionRef.current[freeIdx] = shared.version
@@ -1756,7 +1764,7 @@ export function ReceivePage(): React.ReactElement {
           // Periodically send an uncropped full frame so full-frame re-locks
           // always see the entire screen; otherwise crop RGBA readback to the
           // locked union bbox + 45% margin.
-          if (shared && shared.hints.length >= 4 && cropSeq % 20 !== 0) {
+          if (shared && shared.hints.length >= 4 && cropSeq % 40 !== 0) {
             const hArr = shared.hints
             let minX = bitmap.width
             let minY = bitmap.height
@@ -2399,6 +2407,9 @@ function ScanProgress({
             {progress.avgCodesPerFrame > 0
               ? `${progress.avgCodesPerFrame.toFixed(1)} 码/帧`
               : "—"}
+            {progress.captureFps > 0 && ` · 采集 ${progress.captureFps} fps`}
+            {progress.decodeWorkers > 0 && ` · ${progress.decodeWorkers} 线程`}
+            {progress.framesDropped > 0 && ` · 丢 ${progress.framesDropped}`}
           </span>
         </div>
         <div className="progress-row">

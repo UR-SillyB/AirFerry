@@ -127,6 +127,8 @@ let srcPtr = 0
 let srcCap = 0
 /** `size_t out_len` write-back word. */
 let lenPtr = 0
+/** Grow-only scratch buffer for packed 4-byte RGBA/BGRA VideoFrame copies. */
+let rgbaScratch: Uint8Array | null = null
 let tracker: TileTracker
 
 function ensureScratch(planeLen: number): boolean {
@@ -508,24 +510,62 @@ self.addEventListener("message", async (e: MessageEvent) => {
     if (data.frame) {
       const frame = data.frame as VideoFrame
       let plane: PlaneLayout
+      let planeOffset = 0
+      let planeStride = width
+      let planeBytes = width * height
       try {
         const rect = frame.visibleRect
-        if (!fastMod || !rect || rect.width !== width || rect.height !== height ||
-            (frame.format !== "I420" && frame.format !== "NV12" && frame.format !== "I420A")) {
-          throw new Error("unsupported Y plane")
+        const fmt = frame.format
+        const isYuv = fmt === "I420" || fmt === "NV12" || fmt === "I420A"
+        const isRgba = fmt === "RGBA" || fmt === "RGBX" || fmt === "BGRA" || fmt === "BGRX"
+        if (!fastMod || !rect || rect.width !== width || rect.height !== height || (!isYuv && !isRgba)) {
+          throw new Error("unsupported VideoFrame format")
         }
         const options = { rect }
         const size = frame.allocationSize(options)
-        if (!size || !ensureScratch(size)) throw new Error("no input buffer")
-        // No other frame can use this worker before its reply. No FAST calls
-        // run while copyTo holds the heap view, so memory cannot grow here.
-        const target = fastMod.HEAPU8.subarray(srcPtr, srcPtr + size)
-        const layout = await frame.copyTo(target, options)
-        plane = layout[0]
-        if (!plane || !Number.isSafeInteger(plane.offset) || plane.offset < 0 ||
-            !Number.isSafeInteger(plane.stride) || plane.stride < width ||
-            plane.offset + plane.stride * (height - 1) + width > target.byteLength) {
-          throw new Error("invalid Y layout")
+        if (!size || !ensureScratch(isYuv ? size : width * height)) throw new Error("no input buffer")
+        if (isYuv) {
+          // No other frame can use this worker before its reply. No FAST calls
+          // run while copyTo holds the heap view, so memory cannot grow here.
+          const target = fastMod.HEAPU8.subarray(srcPtr, srcPtr + size)
+          const layout = await frame.copyTo(target, options)
+          plane = layout[0]
+          if (!plane || !Number.isSafeInteger(plane.offset) || plane.offset < 0 ||
+              !Number.isSafeInteger(plane.stride) || plane.stride < width ||
+              plane.offset + plane.stride * (height - 1) + width > target.byteLength) {
+            throw new Error("invalid Y layout")
+          }
+          planeOffset = plane.offset
+          planeStride = plane.stride
+          planeBytes = plane.stride * (height - 1) + width
+        } else {
+          if (!rgbaScratch || rgbaScratch.byteLength < size) {
+            rgbaScratch = new Uint8Array(size)
+          }
+          const copyView = rgbaScratch.subarray(0, size)
+          const layout = await frame.copyTo(copyView, options)
+          plane = layout[0]
+          const rowBytes = width * 4
+          if (!plane || !Number.isSafeInteger(plane.offset) || plane.offset < 0 ||
+              !Number.isSafeInteger(plane.stride) || plane.stride < rowBytes ||
+              plane.offset + plane.stride * (height - 1) + rowBytes > size) {
+            throw new Error("invalid RGBA layout")
+          }
+          const rOff = fmt === "BGRA" || fmt === "BGRX" ? 2 : 0
+          const bOff = fmt === "BGRA" || fmt === "BGRX" ? 0 : 2
+          const dst = fastMod.HEAPU8
+          for (let ry = 0; ry < height; ry++) {
+            let sIdx = plane.offset + ry * plane.stride
+            let dIdx = srcPtr + ry * width
+            for (let rx = 0; rx < width; rx++) {
+              dst[dIdx++] =
+                (copyView[sIdx + rOff] * 77 + copyView[sIdx + 1] * 150 + copyView[sIdx + bOff] * 29 + 128) >> 8
+              sIdx += 4
+            }
+          }
+          planeOffset = 0
+          planeStride = width
+          planeBytes = width * height
         }
       } catch {
         post({ type: "decoded", payloads: [], jobId, copyFailed: true })
@@ -535,9 +575,8 @@ self.addEventListener("message", async (e: MessageEvent) => {
       }
       try {
         applySharedHints(data.sharedHints, data.sharedHintsForce === true)
-        const bytes = plane.stride * (height - 1) + width
         const { payloads, needFullFrame, fullScan } = decodeScratch(
-          srcPtr + plane.offset, bytes, width, height, plane.stride, false, data.backlogged === true
+          srcPtr + planeOffset, planeBytes, width, height, planeStride, false, data.backlogged === true
         )
         const tracked = currentTrackedSnapshot()
         self.postMessage({ type: "decoded", payloads, jobId, direct: true, tracked, needFullFrame, fullScan, isCropped: false },

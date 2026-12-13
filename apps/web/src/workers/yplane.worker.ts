@@ -63,7 +63,7 @@ self.addEventListener("message", (e: MessageEvent) => {
       crop.h > 0 &&
       crop.x + crop.w <= w &&
       crop.y + crop.h <= h &&
-      crop.w * crop.h < w * h * 0.8
+      crop.w * crop.h < w * h * 0.96
     ) {
       isCropped = true
       // ROI-cropped RGBA readback + luma conversion: preserves full-frame stride
