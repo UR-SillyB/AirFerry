@@ -5,7 +5,7 @@ import org.junit.Test
 
 class SensorCadenceTest {
     @Test fun manualExposureStartsAt60AndRespectsHeatAndShutter() {
-        assertTrue(ScanTuning.SHORT_EXPOSURE_DEFAULT)
+        assertEquals(ExposureMode.ADAPTIVE, ScanTuning.DEFAULT_EXPOSURE)
         assertEquals(60, ScanTuning.manualFps(HeatLevel.NORMAL, 2_500_000L))
         assertEquals(60, ScanTuning.manualFps(HeatLevel.WARM, 2_500_000L))
         assertEquals(30, ScanTuning.manualFps(HeatLevel.HOT, 2_500_000L))

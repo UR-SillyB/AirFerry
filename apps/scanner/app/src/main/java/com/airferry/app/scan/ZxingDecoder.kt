@@ -11,6 +11,7 @@ package com.airferry.app.scan
  * side of the JNI boundary.
  */
 object ZxingDecoder {
+    external fun lastWasGrid(): Boolean
     external fun track(state: IntArray, operation: Int, count: Int): Int
 
     init {

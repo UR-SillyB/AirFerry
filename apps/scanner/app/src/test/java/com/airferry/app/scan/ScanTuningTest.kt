@@ -74,6 +74,10 @@ class ScanTuningTest {
         assertTrue(ScanTuning.advice(HeatLevel.NORMAL, 60, 60, 0, 140, 2, 4).contains("缺块"))
         assertTrue(ScanTuning.advice(HeatLevel.NORMAL, 30, 60, 0, 80, 78, 4).contains("采集"))
         assertTrue(ScanTuning.advice(HeatLevel.NORMAL, 60, 60, 30, 112, 111, 4).contains("解码"))
+        assertEquals(30, ScanTuning.manualFps(HeatLevel.NORMAL, ScanTuning.SHORT_EXPOSURE_NS, 33_333_334L))
+        assertEquals(60, ScanTuning.manualFps(HeatLevel.NORMAL, ScanTuning.SHORT_EXPOSURE_NS, 16_666_667L))
+        assertEquals(60, ScanTuning.manualFps(HeatLevel.NORMAL, ScanTuning.SHORT_EXPOSURE_NS, 0L))
+        assertEquals("", ScanTuning.advice(HeatLevel.NORMAL, 30, 30, 0, 80, 78, 4))
     }
 
     @Test fun senderCadenceDoesNotSkipOrBurstAfterAStall() {

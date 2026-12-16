@@ -1,6 +1,6 @@
 {
   "name": "@airferry/web",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "AirFerry web & browser extension frontend — streams QR codes.",
   "type": "module",
   "license": "MIT",

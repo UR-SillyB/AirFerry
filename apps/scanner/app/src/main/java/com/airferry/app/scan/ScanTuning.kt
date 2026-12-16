@@ -38,13 +38,22 @@ internal data class CameraMode(val width: Int, val height: Int, val range: RateR
 /** The stream's minimum frame time is a second constraint in addition to
  * advertised AE ranges. Never force a high-speed recording-only mode. */
 internal object ScanTuning {
-    const val SHORT_EXPOSURE_DEFAULT = true
+    val DEFAULT_EXPOSURE = ExposureMode.ADAPTIVE
+    // 1/400 s (2.5 ms) at ISO 400 sharply reduces rolling-shutter cross-frame smear
+    // on bright 60 Hz monitors without overexposing white modules.
+    const val SHORT_EXPOSURE_NS = 2_500_000L
+    const val SHORT_EXPOSURE_ISO = 400
 
     // An AE range describes automatic exposure. With AE disabled, request the
-    // frame duration directly. The device still enforces its stream limits.
-    fun manualFps(heat: HeatLevel, exposureNs: Long): Int {
+    // frame duration directly, capped by the stream's reported minimum duration
+    // so 30 Hz 1080p sensors do not report a bogus 60 fps target.
+    fun manualFps(heat: HeatLevel, exposureNs: Long, minDurationNs: Long = 0L): Int {
         val target = if (heat >= HeatLevel.HOT) 30 else 60
-        return minOf(target, (1_000_000_000L / exposureNs.coerceAtLeast(1)).toInt().coerceAtLeast(1))
+        val byExp = (1_000_000_000L / exposureNs.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+        val byStream = if (minDurationNs > 0L) {
+            ((1_000_000_000L + minDurationNs / 2) / minDurationNs).toInt().coerceAtLeast(1)
+        } else target
+        return minOf(target, byExp, byStream)
     }
 
     fun bestRange(ranges: List<RateRange>, fps: Int): RateRange? =
@@ -105,12 +114,13 @@ internal object ScanTuning {
             .coerceIn(minOf(2, max), max)
     }
 
-    fun advice(heat: HeatLevel, fps: Int, target: Int, dropPct: Int, decoded: Long, novel: Long, tracked: Int): String =
+    fun advice(heat: HeatLevel, fps: Int, target: Int, dropPct: Int, decoded: Long, novel: Long, tracked: Int, white: Int? = null): String =
         when {
             heat == HeatLevel.CRITICAL -> "温度过高，已暂停相机。降温后会自动继续。"
             heat == HeatLevel.HOT -> "设备过热，已柔和降档帧率以保稳。建议发送端同步降至 30 fps。"
             dropPct >= 15 -> "解码跟不上采集，已跳过部分画面。若持续出现，请减少同屏码数。"
-            fps > 0 && target > 0 && fps < target * 0.7 -> "采集帧率偏低，请调高发送屏亮度或接近对准。"
+            decoded < 4 && white != null && white < 90 -> "画面偏暗，请调高发送屏亮度或切回自动曝光。"
+            fps > 0 && target > 0 && fps < target * 0.7 -> "采集帧率偏低，可将发送端调至 $fps fps。"
             decoded > 25 && novel * 12 < decoded -> "多数码已收过，可引导发送端从首个缺块补播。"
             fps >= 20 && (decoded < 4 || tracked == 0) -> "请点击画面对焦、减少反光，并让所有码完整入镜。"
             heat == HeatLevel.WARM -> "温度略升，正在温和调节线程与刷新节流。"

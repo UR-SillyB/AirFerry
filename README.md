@@ -23,8 +23,8 @@
 
 | 用途 | 在线地址 | 离线单文件版 |
 |------|----------|--------------|
-| **发送端** | <https://UR-SillyB.github.io/AirFerry/> | 下载 `airferry-sender-web-standalone-v2.0.0.html` 双击打开 |
-| **接收端** | <https://UR-SillyB.github.io/AirFerry/receiver/> | 下载 `airferry-receiver-web-standalone-v2.0.0.html` 双击打开（Chrome / Edge 支持本地直接调用摄像头） |
+| **发送端** | <https://UR-SillyB.github.io/AirFerry/> | 下载 `airferry-sender-web-standalone-v2.0.1.html` 双击打开 |
+| **接收端** | <https://UR-SillyB.github.io/AirFerry/receiver/> | 下载 `airferry-receiver-web-standalone-v2.0.1.html` 双击打开（Chrome / Edge 支持本地直接调用摄像头） |
 
 > 网页端受浏览器摄像头采集与解码能力限制，速度低于原生客户端。传输大文件或追求更高帧率稳定性，建议使用 **Android / Windows 原生接收端**。
 
@@ -61,11 +61,11 @@
 前往 [GitHub Releases](https://github.com/UR-SillyB/AirFerry/releases) 获取最新版本安装包。
 
 ### 1. Android 端
-下载 `airferry-receiver-android-arm64-v2.0.0.apk` 安装即可（Android 10+），同时支持扫码接收与发送文件。
+下载 `airferry-receiver-android-arm64-v2.0.1.apk` 安装即可（Android 10+），同时支持扫码接收与发送文件。
 
 ### 2. Windows 接收端
 1. 安装 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)。
-2. 下载并解压 `airferry-receiver-windows-x64-v2.0.0.zip`，运行 `AirFerry.exe`。
+2. 下载并解压 `airferry-receiver-windows-x64-v2.0.1.zip`，运行 `AirFerry.exe`。
 3. 可选择摄像头、采集卡或「屏幕捕获」（支持框选屏幕区域、单击窗口或右键快速选定整屏）；开启「持续接收」后可连续保存多份文件到指定目录并自动去重。
 
 ### 3. 浏览器扩展（Chrome / Edge / Firefox）

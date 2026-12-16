@@ -32,8 +32,8 @@ android {
         applicationId = "com.airferry.app"
         minSdk = 29          // Android 10+
         targetSdk = 34
-        versionCode = 27
-        versionName = "2.0.0"
+        versionCode = 28
+        versionName = "2.0.1"
 
         for (name in listOf("phone", "stable", "qr", "remote", "recovery")) {
             val profile = senderProfiles[name] as Map<*, *>

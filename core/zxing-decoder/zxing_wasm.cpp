@@ -123,7 +123,7 @@ __attribute__((used)) uint8_t* airferry_wasm_decode_regions_y_ex(
         const auto results = AirFerryZxing::DecodeMultiRegions(
             pixels, pixel_len, width, height, row_stride,
             hints, hint_count, margin_fraction,
-            hint_count >= 6 ? wasm_last_grid_side : 0,
+            wasm_last_grid_side,
             backlogged != 0);
         if (!results.empty()) {
             wasm_last_grid_side = results.front().grid_side;

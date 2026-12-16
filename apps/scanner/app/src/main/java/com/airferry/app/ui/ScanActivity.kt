@@ -30,6 +30,8 @@ import com.airferry.app.scan.HeatLevel
 import com.airferry.app.scan.RateRange
 import com.airferry.app.scan.ScanTuning
 import com.airferry.app.scan.SensorCadence
+import com.airferry.app.scan.ScreenExposure
+import com.airferry.app.scan.ExposureMode
 import com.airferry.app.scan.ThermalMonitor
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -143,9 +145,14 @@ class ScanActivity : ComponentActivity() {
     private var boundMode: CameraMode? = null
     private var removeCameraObserver: (() -> Unit)? = null
     private var availableRates = emptyList<RateRange>()
+    private var streamMinDurations: Map<Pair<Int, Int>, Long> = emptyMap()
     private var targetFps = 0
     @Volatile private var heat = HeatLevel.NORMAL
-    private val shortExposureEnabled = mutableStateOf(ScanTuning.SHORT_EXPOSURE_DEFAULT)
+    private var exposureMode by mutableStateOf(ScanTuning.DEFAULT_EXPOSURE)
+    private var shortActive by mutableStateOf(false)
+    private var manualAvailable = false
+    private var screenExposure = ScreenExposure()
+    private var manualSensor = false
     private var sensorCadence: SensorCadence? = null
     private var rateProbe = CameraRateProbe()
     private var canTryHd = false
@@ -369,10 +376,14 @@ class ScanActivity : ComponentActivity() {
                         startActivity(Intent(this@ScanActivity, SettingsActivity::class.java))
                     }
                     ActionButton(
-                        if (shortExposureEnabled.value) Icons.Default.ShutterSpeed else Icons.Default.AutoMode,
-                        if (shortExposureEnabled.value) "短曝光" else "自动曝光"
+                        if (shortActive) Icons.Default.ShutterSpeed else Icons.Default.AutoMode,
+                        when (exposureMode) {
+                            ExposureMode.ADAPTIVE -> if (shortActive) "智能·短" else "智能·自动"
+                            ExposureMode.SHORT -> "短曝光"
+                            ExposureMode.AUTO -> "自动曝光"
+                        }
                     ) {
-                        toggleShortExposure()
+                        cycleExposure()
                     }
                     ActionButton(
                         Icons.Default.ZoomIn,
@@ -401,6 +412,10 @@ class ScanActivity : ComponentActivity() {
 
     @Composable
     private fun ScanInfoCard(state: UiState) {
+        if (state.totalSymbols == 0 && !state.complete && state.captureInfo.isNotEmpty()) {
+            Text(state.captureInfo, color = TextSecondary, fontSize = 13.sp,
+                textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+        }
         if (state.totalSymbols > 0) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -618,22 +633,27 @@ class ScanActivity : ComponentActivity() {
                         }.getOrDefault(0L)
                     }.orEmpty()
                 }.getOrDefault(emptyMap())
-                val manualShort = shortExposureEnabled.value && heat < HeatLevel.HOT && runCatching {
+                streamMinDurations = durations
+                manualAvailable = runCatching {
                     c2?.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-                        ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
+                        ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true &&
+                        c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                            ?.contains(ScanTuning.SHORT_EXPOSURE_NS) == true &&
+                        c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) != null
                 }.getOrDefault(false)
+                val manualShort = exposureMode == ExposureMode.SHORT && heat < HeatLevel.HOT && manualAvailable
                 val preferHighRes = getSharedPreferences("airferry", MODE_PRIVATE)
                     .getBoolean("prefer_high_res_scan", false)
                 val normalPlans = ScanTuning.cameraModes(availableRates, durations, manualShort, preferHighRes)
-                canTryHd = !preferHighRes && ((1280 to 720) in durations || durations.isEmpty())
-                val fastProbe = !preferHighRes && android.os.Build.DEVICE == "lhasa" && heat < HeatLevel.HOT &&
-                    availableRates.none { it.high == 60 } && !rateProbe.testingHd
-                val plans = if (fastProbe) {
-                    listOf(CameraMode(1920, 1080, RateRange(60, 60))) + normalPlans
-                } else if (!preferHighRes && rateProbe.testingHd && canTryHd) {
-                    val hd = normalPlans.firstOrNull { it.width == 1280 } ?: CameraMode(1280, 720, null)
-                    // On rejection fall back to the previously working configuration.
-                    listOf(hd) + normalPlans.filterNot { it.width == 1280 }
+                canTryHd = false
+                // Match v1.2.9 (1.0) 60fps binding: try fixed [60, 60] at 1080p first,
+                // then [30, 60], before falling back to HAL-advertised modes.
+                val legacy60 = listOf(
+                    CameraMode(1920, 1080, RateRange(60, 60)),
+                    CameraMode(1920, 1080, RateRange(30, 60)),
+                )
+                val plans = if (!preferHighRes && heat < HeatLevel.HOT) {
+                    legacy60 + normalPlans.filterNot { it in legacy60 }
                 } else normalPlans
                 fun bind(index: Int) {
                     if (generation != cameraGeneration || !ownership.isCurrent(cameraToken) ||
@@ -648,33 +668,49 @@ class ScanActivity : ComponentActivity() {
                         // Negotiate the preview and analysis streams together. Setting
                         // only the repeating Camera2 request can leave Preview at 30 Hz.
                         val cadence = SensorCadence()
+                        val exposure = ScreenExposure().apply {
+                            isoLimit = runCatching {
+                                c2?.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                                    ?.upper?.coerceIn(100, 1600)
+                            }.getOrNull() ?: 1600
+                        }
+                        val useLegacy1080 = !preferHighRes && mode.width == 1920
                         val preview = Preview.Builder().apply {
-                            // Do not let a high-resolution preview hold back the
-                            // independent YUV stream. Keep the last fallback plain.
-                            if (mode.width > 0) setResolutionSelector(ResolutionSelector.Builder()
-                                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-                                .setResolutionStrategy(ResolutionStrategy(
-                                    Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
-                                )).build())
-                            mode.range?.takeIf { it.high > 30 && it in availableRates }?.let { setTargetFrameRate(Range(it.low, it.high)) }
+                            // Keep v1.2.9's plain Preview on standard 1080p so CameraX negotiates
+                            // 60fps cleanly without forcing an incompatible preview size/rate.
+                            if (!useLegacy1080 && mode.width > 0) {
+                                setResolutionSelector(ResolutionSelector.Builder()
+                                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                                    .setResolutionStrategy(ResolutionStrategy(
+                                        Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                    )).build())
+                                mode.range?.takeIf { it.high > 30 && it in availableRates }?.let { setTargetFrameRate(Range(it.low, it.high)) }
+                            }
                         }.build().also {
                             it.setSurfaceProvider(previewView.surfaceProvider)
                         }
                         val builder = ImageAnalysis.Builder()
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                        if (mode.width > 0) {
+                        if (useLegacy1080) {
                             builder.setResolutionSelector(ResolutionSelector.Builder()
                                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
                                 .setResolutionStrategy(ResolutionStrategy(
-                                    Size(mode.width, mode.height),
-                                    if (mode.width > 1920) ResolutionStrategy.FALLBACK_RULE_NONE
-                                    else ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                    Size(1920, 1080),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                                 )).build())
+                        } else {
+                            builder.setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                            if (mode.width > 0) {
+                                builder.setResolutionSelector(ResolutionSelector.Builder()
+                                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                                    .setResolutionStrategy(ResolutionStrategy(
+                                        Size(mode.width, mode.height),
+                                        if (mode.width > 1920) ResolutionStrategy.FALLBACK_RULE_NONE
+                                        else ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                    )).build())
+                            }
                         }
-                        // Start at the advertised high rate for cameras that choose
-                        // the sensor mode when the capture session is configured.
-                        // Never pin a 30 Hz AE range over the manual shutter.
+                        // Pin the sensor frame-rate via Camera2Interop (matching v1.2.9).
                         mode.range?.takeIf { it.high > 30 && heat < HeatLevel.HOT }?.let {
                             Camera2Interop.Extender(builder).setCaptureRequestOption(
                                 CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.low, it.high))
@@ -686,20 +722,20 @@ class ScanActivity : ComponentActivity() {
                                     request: CaptureRequest,
                                     result: TotalCaptureResult
                                 ) {
+                                    exposure.sensorIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                                    exposure.shutterNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
                                     result.get(CaptureResult.SENSOR_TIMESTAMP)?.let(cadence::record)
                                 }
                             })
-                            .setCaptureRequestOption(
-                                CaptureRequest.CONTROL_AF_MODE,
-                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                            )
                         val analysis = builder.build().also {
-                            it.setAnalyzer(cameraExecutor, QrStreamAnalyzer(pool))
+                            it.setAnalyzer(cameraExecutor, QrStreamAnalyzer(pool, exposure))
                         }
                         val cam = cameraProvider.bindToLifecycle(this, selector, preview, analysis)
                         boundCamera = cam
                         boundMode = mode
                         sensorCadence = cadence
+                        screenExposure = exposure
+                        shortActive = exposureMode == ExposureMode.SHORT
                         runCatching { cam.cameraControl.setZoomRatio(zoomRatio.value) }
                         previewView.setOnTouchListener { v, ev ->
                             if (ev.action == android.view.MotionEvent.ACTION_UP) {
@@ -726,7 +762,7 @@ class ScanActivity : ComponentActivity() {
                         }
                         removeCameraObserver = { states.removeObserver(observer) }
                         states.observe(this, observer)
-                        applyExposureMode(cam, shortExposureEnabled.value)
+                        applyExposureMode(cam, shortActive)
                     } catch (e: Exception) {
                         Log.w(TAG, "Camera mode $mode rejected", e)
                         bind(index + 1)
@@ -741,15 +777,21 @@ class ScanActivity : ComponentActivity() {
     }
 
     @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
-    private fun toggleShortExposure() {
-        val next = !shortExposureEnabled.value
-        shortExposureEnabled.value = next
-        boundCamera?.let { applyExposureMode(it, next) }
-        Toast.makeText(
-            this,
-            if (next) "已开启短曝光防果冻（若出现屏幕条纹请切回自动）" else "已切回自动曝光",
-            Toast.LENGTH_SHORT
-        ).show()
+    private fun cycleExposure() {
+        exposureMode = when (exposureMode) {
+            ExposureMode.ADAPTIVE -> if (manualAvailable) ExposureMode.SHORT else ExposureMode.AUTO
+            ExposureMode.SHORT -> ExposureMode.AUTO
+            ExposureMode.AUTO -> ExposureMode.ADAPTIVE
+        }
+        screenExposure.reset()
+        shortActive = exposureMode == ExposureMode.SHORT
+        boundCamera?.let { applyExposureMode(it, shortActive) }
+        val message = when (exposureMode) {
+            ExposureMode.ADAPTIVE -> "智能曝光，按码型和识别率自动调整"
+            ExposureMode.SHORT -> "短曝光，自动调节 ISO"
+            ExposureMode.AUTO -> "自动曝光，不切换快门模式"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
     private fun cycleZoom() {
@@ -777,7 +819,26 @@ class ScanActivity : ComponentActivity() {
             } else null
             val rate = cap ?: normal
             targetFps = rate?.high ?: 0
-            var manual = false
+            manualSensor = false
+            if (!shortExp) {
+                // Keep AE active. Try -1 EV only after a bright, long-exposure stall.
+                if (screenExposure.reduceAe) {
+                    val state = camera.cameraInfo.exposureState
+                    val step = state.exposureCompensationStep.toFloat()
+                    if (state.isExposureCompensationSupported && step > 0f) {
+                        val index = -kotlin.math.round(1f / step).toInt().coerceAtLeast(1)
+                        builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                            state.exposureCompensationRange.clamp(index))
+                    }
+                }
+                if (cap != null) {
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cap.low, cap.high)
+                    )
+                }
+                c2Control.captureRequestOptions = builder.build()
+                return
+            }
             // Leave unadvertised ISP modes and fallback configuration alone.
             if (normal != null) {
                 if (c2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
@@ -791,7 +852,7 @@ class ScanActivity : ComponentActivity() {
                     ?.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) == true)
                     builder.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
             }
-            if (shortExp) {
+            run {
                 val expRange = c2Info.getCameraCharacteristic(
                     CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE
                 )
@@ -805,12 +866,13 @@ class ScanActivity : ComponentActivity() {
                     CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
                 ) == true
                 if (manualOk && expRange != null && isoRange != null) {
-                    // 1/400 s (2.5 ms) sharply reduces rolling-shutter cross-frame smear on 60 Hz displays.
+                    // 1/400 s (2.5 ms) at ISO 400 reduces rolling-shutter cross-frame smear on 60 Hz displays.
                     // Explicitly set SENSOR_FRAME_DURATION because AE_TARGET_FPS_RANGE is ignored when AE is OFF.
-                    val targetNs = 2_500_000L.coerceIn(expRange.lower, expRange.upper)
-                    val targetIso = 400.coerceIn(isoRange.lower, isoRange.upper)
-                    manual = true
-                    targetFps = ScanTuning.manualFps(heat, targetNs)
+                    val targetNs = ScanTuning.SHORT_EXPOSURE_NS.coerceIn(expRange.lower, expRange.upper)
+                    val targetIso = screenExposure.iso.coerceIn(isoRange.lower, isoRange.upper)
+                    val minDur = boundMode?.let { streamMinDurations[it.width to it.height] } ?: 0L
+                    manualSensor = true
+                    targetFps = ScanTuning.manualFps(heat, targetNs, minDur)
                     if (rate != null && (boundMode?.width ?: 0) > 1920) targetFps = minOf(targetFps, rate.high)
                     builder
                         .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
@@ -826,12 +888,8 @@ class ScanActivity : ComponentActivity() {
                         .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         .setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, comp)
                 }
-            } else {
-                builder
-                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
             }
-            if (rate != null && (!manual || rate.high >= 60 || heat >= HeatLevel.HOT)) builder.setCaptureRequestOption(
+            if (rate != null && (!manualSensor || rate.high >= 60 || heat >= HeatLevel.HOT)) builder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(rate.low, rate.high)
             )
             c2Control.captureRequestOptions = builder.build()
@@ -2045,7 +2103,11 @@ class ScanActivity : ComponentActivity() {
                 updateUi { it.copy(advice = "") }
                 startCamera()
             } else if (before != level) {
-                boundCamera?.let { applyExposureMode(it, shortExposureEnabled.value) }
+                if (level >= HeatLevel.HOT && exposureMode == ExposureMode.ADAPTIVE) {
+                    screenExposure.reset()
+                    shortActive = false
+                }
+                boundCamera?.let { applyExposureMode(it, shortActive) }
             }
         }
     }
@@ -2078,13 +2140,18 @@ class ScanActivity : ComponentActivity() {
             val codes = (decoded - lastDecoded).coerceAtLeast(0)
             val codesPerFrame = "%.1f".format(codes.toDouble() / count.coerceAtLeast(1))
             val sensor = sensorCadence?.sample()
+            val white = screenExposure.sample()
             val advice = ScanTuning.advice(heat, fps, targetFps, dropPct, decoded - lastDecoded,
-                (novel - lastNovel).coerceAtLeast(0), pool.snapshotMultiCount())
+                (novel - lastNovel).coerceAtLeast(0), pool.snapshotMultiCount(), white)
             if (!ingestStopped.get() && !uiState.value.complete && foreground) {
                 val stalled = decoded == lastDecoded
+                val exposureMs = screenExposure.shutterNs / 1_000_000.0
+                Log.d(TAG, "mode=$exposureMode grid=${if (stalled) null else pool.lastWasGrid} " +
+                    "shutterMs=$exposureMs ISO=${screenExposure.sensorIso} white=$white " +
+                    "sensor=$sensor fps=$fps droppedPct=$dropPct codes=$codes p95Ms=$p95 elapsedMs=$elapsed")
                 updateUi {
                     it.copy(
-                        captureInfo = if (w > 0) "$w×$h · 队列丢帧 $dropPct%" else "",
+                        captureInfo = if (w > 0) "$w×$h · 相机/分析 ${sensor ?: "–"}/$fps fps · 丢帧 $dropPct%" else "",
                         decodeInfo = if (p95 > 0) "$codesPerFrame 码/帧 · P95 $p95 ms · $workers 线程" else "",
                         advice = advice,
                         recentWireBps = if (stalled) 0 else it.recentWireBps,
@@ -2094,6 +2161,17 @@ class ScanActivity : ComponentActivity() {
             }
             if (boundCamera != null && foreground && !ingestStopped.get() &&
                 !uiState.value.complete && heat < HeatLevel.CRITICAL) {
+                if (white != null && count >= 12 && heat < HeatLevel.HOT) {
+                    val changed = when (exposureMode) {
+                        ExposureMode.ADAPTIVE -> screenExposure.adapt(
+                            white, pool.lastWasGrid, pool.snapshotMultiCount(), codes, count, elapsed,
+                            manualAvailable && (!shortActive || manualSensor)
+                        ).also { shortActive = screenExposure.adaptiveShort }
+                        ExposureMode.SHORT -> manualSensor && screenExposure.adjust(white, true, codes)
+                        ExposureMode.AUTO -> screenExposure.adjust(white, false, codes)
+                    }
+                    if (changed) boundCamera?.let { applyExposureMode(it, shortActive) }
+                }
                 val change = rateProbe.sample(w, targetFps, fps, dropPct,
                     codes * 1000.0 / elapsed, heat, canTryHd)
                 val view = previewView

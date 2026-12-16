@@ -115,6 +115,7 @@ const versionCodes = [
   { version: "1.2.10", code: 24 },
   // Codes 25 (2.0.0) and 26 (2.0.1) were used by earlier test builds.
   { version: "2.0.0", code: 27 },
+  { version: "2.0.1", code: 28 },
 ]
 
 function check() {

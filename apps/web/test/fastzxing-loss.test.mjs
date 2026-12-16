@@ -9,7 +9,10 @@ import { writeMatrix } from "../src/lib/qr-playback.ts"
 const core = new URL("../wasm-pkg/transfer_engine_bg.wasm", import.meta.url)
 const fast = new URL("../src/fastzxing/airferry_zxing.wasm", import.meta.url)
 
-for (const symbolSize of [1400, 1432, 1680]) test(`four ${symbolSize === 1680 ? "AFGrid" : "QR"} tiles (T=${symbolSize}) recover through FAST with a blocked lane and dropped screens`, {
+for (const [symbolSize, afgrid, side] of [
+  [1400, false, 125], [1432, false, 125], [1680, true, 125],
+  [2400, false, 161], [2400, true, 149],
+]) test(`four ${afgrid ? "AFGrid" : "QR"} tiles (T=${symbolSize}) recover through FAST with a blocked lane and dropped screens`, {
   skip: !(existsSync(core) && existsSync(fast)) && "requires both WASM builds"
 }, async () => {
   const { initSync, SenderBuilderWasm, ReceiverSessionWasm } = await import("../wasm-pkg/transfer_engine.js")
@@ -27,10 +30,8 @@ for (const symbolSize of [1400, 1432, 1680]) test(`four ${symbolSize === 1680 ? 
   })
   builder.add_entry(1, "loss.bin", data)
   const tx = builder.build(symbolSize, 1 << 20, 5)
-  const afgrid = symbolSize === 1680
-  if (afgrid) tx.set_code_mode(1)
+  if (afgrid) tx.set_code_mode(symbolSize === 2400 ? 2 : 1)
   const rx = new ReceiverSessionWasm()
-  const side = 125
   const scale = 3
   const tile = (side + 4) * scale
   const width = tile * 2
@@ -136,6 +137,7 @@ for (const symbolSize of [1400, 1432, 1680]) test(`four ${symbolSize === 1680 ? 
     const raw = rx.assemble_chunk(0)
     assert.deepEqual(raw, data)
     assert.ok(rx.verify_final_stream(raw))
+    if (side !== 125) return
     // Restart the identical transfer with the other V27 payload size.
     const alternate = new SenderBuilderWasm()
     alternate.add_entry(1, "loss.bin", data)

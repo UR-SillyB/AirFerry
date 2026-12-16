@@ -60,7 +60,7 @@ AIRFERRY_ZXING_EXPORT int airferry_zxing_decode_multi_y_ex(
             : AirFerryZxing::DecodeMultiRegions(
                 pixels, pixel_len, width, height, row_stride,
                 hints, hint_count, margin_fraction,
-                hint_count >= 6 ? last_grid_side : 0,
+                last_grid_side,
                 backlogged != 0);
         if (!decoded.empty()) {
             last_grid_side = decoded.front().grid_side;

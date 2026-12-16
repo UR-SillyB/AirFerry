@@ -77,6 +77,8 @@ class QrDecodePool(
     /** Count of decoded *symbols* (QR codes), not frames. A multi-QR frame that
      *  yields N codes increments this by N, so the UI's "解码速率" reads as
      *  symbols/sec and scales correctly with the on-screen code count. */
+    @Volatile var lastWasGrid = false
+        private set
     private val decodedFrames = AtomicLong(0)
     /** Consecutive ROI misses, used to throttle full-frame fallback decodes. */
     private val roiMiss = AtomicLong(0)
@@ -246,6 +248,7 @@ class QrDecodePool(
                     //     a whole-frame scan.
                     val results = decodeMultiTracked(frame)
                     if (results.isNotEmpty()) {
+                        lastWasGrid = ZxingDecoder.lastWasGrid()
                         decodedFrames.addAndGet(results.size.toLong())
                         for (r in results) {
                             pending.add(PendingSym(r.payload, r.bbox))
@@ -304,7 +307,7 @@ class QrDecodePool(
                 tracking.observe(hits, full = false)
                 // Observe misses so the tracker can schedule reacquisition. Avoid
                 // scanning a crowded frame twice while camera frames pile up.
-                if (hits.isNotEmpty() || (backlogged && boxes.size / 4 >= 12)) return hits
+                if (hits.isNotEmpty() || (backlogged && boxes.size / 4 >= 4)) return hits
             }
             if (!permit) permit = searches.tryAcquire()
             if (!permit) return emptyList()

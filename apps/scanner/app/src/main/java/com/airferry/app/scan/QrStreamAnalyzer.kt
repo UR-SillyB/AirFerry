@@ -13,9 +13,12 @@ import androidx.camera.core.ImageProxy
  * replaces the previous design that decoded synchronously on the single analysis
  * thread — which couldn't keep up at high fps and dropped most frames.
  */
-class QrStreamAnalyzer(
-    private val pool: QrDecodePool
+internal class QrStreamAnalyzer(
+    private val pool: QrDecodePool,
+    private val exposure: ScreenExposure
 ) : ImageAnalysis.Analyzer {
+
+    private var frame = 0
 
     override fun analyze(image: ImageProxy) {
         try {
@@ -38,6 +41,7 @@ class QrStreamAnalyzer(
             // camera bind (a portrait phone is almost always 90°), so writing it
             // every frame is cheap and race-free (last-write-wins, all equal).
             pool.setAnalysisRotation(image.imageInfo.rotationDegrees)
+            if (frame++ % 8 == 0) exposure.record(plane.buffer, image.width, image.height, plane.rowStride)
             pool.submit(plane.buffer, image.width, image.height, plane.rowStride)
         } catch (e: Exception) {
             // Narrowed from Throwable: an OutOfMemoryError from a large frame

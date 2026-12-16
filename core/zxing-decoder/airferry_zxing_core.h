@@ -55,7 +55,8 @@ std::vector<DecodeResult> DecodeMultiFull(
     int32_t width,
     int32_t height,
     int32_t row_stride,
-    bool allow_qr_fallback = true);
+    bool allow_qr_fallback = true,
+    bool known_qr = false);
 
 std::vector<DecodeResult> DecodeMultiRegions(
     const uint8_t* pixels,
@@ -67,7 +68,8 @@ std::vector<DecodeResult> DecodeMultiRegions(
     size_t hint_count,
     float margin_fraction,
     int grid_side = 0,
-    bool backlogged = false);
+    bool backlogged = false,
+    bool known_qr = false);
 
 // Wire layout shared by JNI and the Windows C ABI:
 // [u32 count LE][u32 payload_len LE][payload][4*s32 bbox LE]...

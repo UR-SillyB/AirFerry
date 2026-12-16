@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "af2"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "airferry-python"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "af2",
  "blake3",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "qr-protocol"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "crc32fast",
  "fast_qr",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "raptorq-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "raptorq",
  "serde",
@@ -724,7 +724,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "transfer-engine"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "af2",
  "jni",

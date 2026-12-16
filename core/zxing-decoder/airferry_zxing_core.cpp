@@ -544,7 +544,7 @@ struct HybridBlockGrid {
         bw = (ex - ox + kBlock - 1) >> kShift;
         bh = (ey - oy + kBlock - 1) >> kShift;
         std::vector<uint8_t> raw(static_cast<size_t>(bw) * bh, 128);
-        std::vector<uint8_t> contrast(static_cast<size_t>(bw) * bh, 0);
+        std::vector<uint8_t> high_contrast(static_cast<size_t>(bw) * bh, 0);
 
         for (int by = 0; by < bh; ++by) {
             const int py0 = oy + (by << kShift);
@@ -553,7 +553,7 @@ struct HybridBlockGrid {
                 const int px0 = ox + (bx << kShift);
                 const int px1 = std::min(ex, px0 + kBlock);
                 uint8_t lo = 255, hi = 0;
-                int sum = 0, cnt = 0;
+                int sum = 0, sum_sq = 0, cnt = 0;
                 // Sample every 2nd pixel inside each 16x16 block (~64 samples/block, <0.25 ms for 1080p)
                 for (int y = py0; y < py1; y += 2) {
                     const uint8_t* row = view.data() + static_cast<size_t>(y) * view.rowStride();
@@ -562,19 +562,25 @@ struct HybridBlockGrid {
                         if (v < lo) lo = v;
                         if (v > hi) hi = v;
                         sum += v;
+                        sum_sq += static_cast<int>(v) * static_cast<int>(v);
                         ++cnt;
                     }
                 }
                 const size_t idx = static_cast<size_t>(by) * bw + bx;
                 const uint8_t diff = static_cast<uint8_t>(hi - lo);
-                contrast[idx] = diff;
-                if (diff >= 24) {
+                const int mean = cnt > 0 ? sum / cnt : 128;
+                const int var = cnt > 0 ? std::max(0, sum_sq / cnt - mean * mean) : 0;
+                // Require both dynamic range and variance (stddev >= 12) so noisy
+                // flat quiet zones under dark short exposure are not misclassified
+                // as high-contrast module blocks.
+                const bool is_hc = diff >= 20 && var >= 144;
+                high_contrast[idx] = is_hc ? 1 : 0;
+                if (is_hc) {
                     // Blend midpoint & mean so heavily black or white blocks stay centered
                     const int mid = (static_cast<int>(lo) + static_cast<int>(hi)) / 2;
-                    const int avg = cnt > 0 ? sum / cnt : mid;
-                    raw[idx] = static_cast<uint8_t>((mid * 2 + avg) / 3);
+                    raw[idx] = static_cast<uint8_t>((mid * 2 + mean) / 3);
                 } else {
-                    raw[idx] = static_cast<uint8_t>(cnt > 0 ? sum / cnt : 128);
+                    raw[idx] = static_cast<uint8_t>(mean);
                 }
             }
         }
@@ -593,7 +599,7 @@ struct HybridBlockGrid {
                         const size_t nidx = static_cast<size_t>(ny) * bw + nx;
                         all_sum += raw[nidx];
                         ++all_n;
-                        if (contrast[nidx] >= 24) {
+                        if (high_contrast[nidx]) {
                             hc[hc_n++] = raw[nidx];
                         }
                     }
@@ -619,7 +625,7 @@ struct HybridBlockGrid {
         for (int by = 1; by + 1 < bh; ++by) {
             for (int bx = 1; bx + 1 < bw; ++bx) {
                 const size_t i = static_cast<size_t>(by) * bw + bx;
-                if (contrast[i] < 24) continue;
+                if (!high_contrast[i]) continue;
                 const int a = local[i - bw - 1], b = local[i - bw + 1];
                 const int c = local[i + bw - 1], d = local[i + bw + 1];
                 const int mid = (a + b + c + d - std::min({a, b, c, d}) - std::max({a, b, c, d})) / 2;
@@ -2001,6 +2007,29 @@ std::optional<DecodeResult> ToResult(
     };
 }
 
+// A torn QR often fails payload correction while both version fields
+// remain intact. Match the BCH codeword for the sampled dimensions exactly.
+// This is only a routing hint: only ToResult can return a payload.
+bool HasQrVersionFields(const ZXing::Barcode& probe)
+{
+    if (probe.error() != ZXing::Error::Checksum) return false;
+    const auto matrix = probe.symbol();
+    const int n = matrix.width();
+    if (n != matrix.height() || n < 45 || n > 177 || (n - 17) % 4) return false;
+    const int version = (n - 17) / 4;
+    int remainder = version << 12;
+    for (int i = 5; i >= 0; --i) {
+        if (remainder & (1 << (i + 12))) remainder ^= 0x1f25 << i;
+    }
+    const int bits = (version << 12) | remainder;
+    for (int i = 0; i < 18; ++i) {
+        const int x = n - 11 + i % 3, y = i / 3;
+        const bool dark = (bits >> i) & 1;
+        if ((*matrix.data(x, y) == 0) != dark || (*matrix.data(y, x) == 0) != dark) return false;
+    }
+    return true;
+}
+
 bool ValidRegion(int32_t width, int32_t height, int32_t x, int32_t y, int32_t side)
 {
     if (x < 0 || y < 0 || side <= 0 || x >= width || y >= height) {
@@ -2378,19 +2407,29 @@ std::vector<DecodeResult> DecodeMultiFull(
     int32_t width,
     int32_t height,
     int32_t row_stride,
-    bool allow_qr_fallback)
+    bool allow_qr_fallback,
+    bool known_qr)
 {
     std::vector<DecodeResult> decoded;
     if (!ValidLuminanceGeometry(pixels, pixel_len, width, height, row_stride)) {
         return decoded;
     }
-    // Probe High-Speed AF-Grid first: if any valid AF2 AF-Grid tile decodes,
-    // return immediately (a single sender frame never mixes AF-Grid and QR, and
-    // skipping ZXing::ReadBarcodes avoids burning >1s trying QR on AF-Grid finders).
     const ZXing::ImageView view(pixels, width, height, ZXing::ImageFormat::Lum, row_stride);
-    auto afgrid_hits = AfGrid::DecodeInBounds(view, 0, 0, width, height, 1, MaxTrackedCodes);
-    if (!afgrid_hits.empty() || !allow_qr_fallback) {
-        return afgrid_hits;
+    // A sender never mixes carriers. On periodic QR re-lock skip the grid
+    // search. The caller clears its hint on a miss, allowing carrier changes.
+    // A 2x2 standard QR layout can generate many false grid candidates.
+    // Probe one quadrant with a little overlap for the central quiet zone.
+    // If correction fails, both version fields must still match exactly.
+    // Never forward an errored probe to a receiver.
+    if (!known_qr && allow_qr_fallback && std::min(width, height) >= 720 &&
+        std::max(width, height) <= 1920) {
+        const auto corner = view.cropped(0, 0, width / 2 + 32, height / 2 + 32);
+        const auto probe = ZXing::ReadBarcode(corner, ReaderOptionsFast().setReturnErrors(true));
+        known_qr = ToResult(probe).has_value() || HasQrVersionFields(probe);
+    }
+    if (!known_qr || !allow_qr_fallback) {
+        auto hits = AfGrid::DecodeInBounds(view, 0, 0, width, height, 1, MaxTrackedCodes);
+        if (!hits.empty() || !allow_qr_fallback) return hits;
     }
     for (const auto& barcode : ZXing::ReadBarcodes(view, ReaderOptions())) {
         if (auto result = ToResult(barcode)) {
@@ -2423,7 +2462,8 @@ std::vector<DecodeResult> DecodeMultiRegions(
     size_t hint_count,
     float margin_fraction,
     int grid_side,
-    bool backlogged)
+    bool backlogged,
+    bool known_qr)
 {
     std::vector<DecodeResult> decoded;
     if (!ValidLuminanceGeometry(pixels, pixel_len, width, height, row_stride) ||
@@ -2449,12 +2489,13 @@ std::vector<DecodeResult> DecodeMultiRegions(
     constexpr float tight_margin_fraction = 0.12F;
     decoded.reserve(hint_count);
     bool prefer_wide = false;
-    // Only shed retries on known dense AF-Grid frames. Discovery, QR
-    // and normal-load decoding retain their complete search paths.
-    const bool quick = backlogged && grid_side >= 125 && hint_count >= 9;
+    // Four large codes can also saturate the queue during a display refresh.
+    // Keep the exhaustive recovery paths when the queue drains.
+    const bool quick = backlogged && grid_side >= 125 && hint_count >= 4;
     int retries_left = 4;
+    bool pan_checked = false;
     bool prefer_afgrid = grid_side > 0;
-    bool prefer_qr = false;
+    bool prefer_qr = known_qr;
     AfGrid::HybridBlockGrid shared_grid;
     bool shared_grid_ready = false;
     const auto ensure_shared_grid = [&]() -> const AfGrid::HybridBlockGrid& {
@@ -2482,6 +2523,11 @@ std::vector<DecodeResult> DecodeMultiRegions(
         }
 
         const int32_t qr_side = std::max(bbox[2] - bbox[0], bbox[3] - bbox[1]);
+        // Do not wait for a backlog to limit repeated searches on large
+        // four-up phone captures. Keep small, blurred tiles eligible for
+        // upsampling when there is spare capacity.
+        const bool quick_qr = known_qr && ((backlogged && hint_count >= 4) ||
+                                           (hint_count == 4 && qr_side >= 300));
         const auto crop = [&](float fraction) {
             return ExpandBbox(full, bbox, static_cast<int32_t>(qr_side * static_cast<double>(fraction)));
         };
@@ -2623,24 +2669,42 @@ std::vector<DecodeResult> DecodeMultiRegions(
                 continue;
             }
         }
-        // Try ZXing fast + TryHarder before probing AF-Grid so Standard QR frames
-        // never pay AF-Grid scan cost on tilted/blurred ROIs; once any tile decodes
-        // as QR (`prefer_qr`), skip AF-Grid entirely on the remaining tiles.
-        bool found = prefer_wide
-            ? read(wide, fast_options)
+        // Probe AF-Grid between fast and TryHarder only for an unknown carrier.
+        // A tracked QR frame may have a blurred first tile.
+        bool found;
+        if (quick_qr) {
+            // Keep one multiscale search per tile. For smaller regions,
+            // stop on a damaged symbol and retry with the wider pan window.
+            const int span = std::max(tight[2] - tight[0], tight[3] - tight[1]);
+            if (span > options.downscaleThreshold() && !prefer_wide) {
+                found = read(tight, options);
+                // Check once for a pan beyond the tight margin. A successful
+                // wide read propagates its offset to the remaining tiles.
+                if (!found && !pan_checked && decoded.empty() && tight != wide) {
+                    pan_checked = true;
+                    found = read(wide, fast_options);
+                }
+            } else {
+                found = read(tight, ReaderOptions(false).setReturnErrors(true))
+                    || (tight != wide && read(wide, fast_options));
+            }
+        } else if (prefer_wide) {
+            found = read(wide, fast_options)
                 || (!prefer_qr && !prefer_afgrid && try_afgrid())
                 || read(wide, options)
-                || (tight != wide && read(tight, options))
-            : (tight != wide && read(tight, fast_options))
+                || (tight != wide && read(tight, options));
+        } else {
+            found = (tight != wide && read(tight, fast_options))
                 || (!prefer_qr && !prefer_afgrid && try_afgrid())
                 || (tight != wide && read(tight, options))
                 || read(wide, options);
+        }
         if (found && !prefer_afgrid) {
             prefer_qr = true;
         }
         // Remote-desktop / VM scaling & H.264 blur fallback: 2x upsample + light
         // unsharp mask on small blurred ROIs recovers downscaled or compressed QRs.
-        if (!found && qr_side <= 440) {
+        if (!found && !quick_qr && qr_side <= 440) {
             const int rw = tight[2] - tight[0];
             const int rh = tight[3] - tight[1];
             if (rw >= 48 && rh >= 48 && rw <= 520 && rh <= 520) {

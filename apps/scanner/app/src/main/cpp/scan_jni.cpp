@@ -12,6 +12,13 @@
 namespace {
 // A miss clears the hint so a new layout or carrier can lock immediately.
 thread_local int last_grid_side = 0;
+thread_local bool last_was_qr = false;
+
+void RememberCarrier(const std::vector<AirFerryZxing::DecodeResult>& results)
+{
+    last_grid_side = results.empty() ? 0 : results.front().grid_side;
+    last_was_qr = !results.empty() && last_grid_side == 0;
+}
 
 struct PinnedY {
     JNIEnv* env;
@@ -91,6 +98,13 @@ void WriteBbox(JNIEnv* env, jintArray target, const AirFerryZxing::Bbox& bbox)
 }  // namespace
 
 extern "C" {
+
+// Read on the same decode worker, before it processes another frame.
+JNIEXPORT jboolean JNICALL
+Java_com_airferry_app_scan_ZxingDecoder_lastWasGrid(JNIEnv*, jobject)
+{
+    return last_grid_side > 0 ? JNI_TRUE : JNI_FALSE;
+}
 
 JNIEXPORT jint JNICALL
 Java_com_airferry_app_scan_ZxingDecoder_track(
@@ -182,8 +196,8 @@ Java_com_airferry_app_scan_ZxingDecoder_decodeMultiY(
         if (!pinned) return nullptr;
         auto results = AirFerryZxing::DecodeMultiFull(
             reinterpret_cast<const uint8_t*>(pinned->bytes), pinned->len,
-            width, height, row_stride);
-        last_grid_side = results.empty() ? 0 : results.front().grid_side;
+            width, height, row_stride, last_grid_side == 0, last_was_qr);
+        RememberCarrier(results);
         return ToJavaMulti(env, results);
     } catch (...) {
         return nullptr;
@@ -213,8 +227,8 @@ Java_com_airferry_app_scan_ZxingDecoder_decodeMultiYTracked(
                     width, height, row_stride,
                     reinterpret_cast<const int32_t*>(hint_values),
                     static_cast<size_t>(hint_count), margin_fraction,
-                    hint_count >= 6 ? last_grid_side : 0, backlogged == JNI_TRUE);
-                last_grid_side = results.empty() ? 0 : results.front().grid_side;
+                    last_grid_side, backlogged == JNI_TRUE, last_was_qr);
+                RememberCarrier(results);
             }
         } catch (...) {
             env->ReleaseIntArrayElements(hints, hint_values, JNI_ABORT);
