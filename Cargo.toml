@@ -20,7 +20,7 @@ edition = "2021"
 # Locked deps: zrip 0.8.6 requires 1.89; raptorq 2.0.1 & blake3 1.8.6 use
 # Rust edition 2024 (>= 1.85).
 rust-version = "1.89"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/UR-SillyB/AirFerry"
 description = "Fully offline optical file transfer: browser sender <-> Android scanner via QR video stream."
 

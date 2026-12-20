@@ -124,4 +124,6 @@ AirFerry/
 
 ## 许可证
 
-MIT
+本项目当前采用 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`），详见 [LICENSE](LICENSE)。该协议属于源代码可用（Source-available）协议，除排除条款所列主体（Anthropic / Claude 等）外允许自由使用、修改、分发和商用。
+
+在此变更前已发布的版本，以及外部贡献者在原 MIT 协议下提交的既有代码（如 `caesarvan` #17、`uiharuayako` #10），仍保留原 **MIT License**（见 [LICENSE-MIT](LICENSE-MIT) 与 [NOTICE](NOTICE)）。

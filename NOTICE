@@ -1,0 +1,21 @@
+AirFerry Licensing Notice
+=========================
+
+Starting from this commit, AirFerry is licensed under the MIT + NO CLAUDE License
+(MITNC-1.0, SPDX: LicenseRef-MITNC-1.0). See LICENSE for the full terms.
+
+Prior Releases & External Contributions
+---------------------------------------
+Versions of AirFerry published prior to this license change remain available
+under the original MIT License (preserved in LICENSE-MIT).
+
+In addition, prior contributions submitted by external contributors under the
+original MIT License retain their MIT licensing terms:
+
+- caesarvan — commit 1d2d543 (PR #17: native iOS receiver app under apps/ios/)
+- uiharuayako — commit 9a75ec2 (PR #10: Python MP4 sender under apps/python/)
+
+Third-Party Dependencies
+------------------------
+Vendored and external third-party components (such as core/qr-protocol/vendor/fast_qr)
+remain under their respective upstream licenses.
